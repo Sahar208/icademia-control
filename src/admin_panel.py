@@ -114,6 +114,7 @@ def issue_token(sym):
 
 live_students, live_teachers = {}, {}
 live_used = {}            # sym -> {comp: (used, ts)} כפי שדווח ע"י מורים
+live_overflow = {}        # sym -> {comp: (overflow, ts)} - מחשבים פעילים מעבר למכסת הרישיון, כפי שדווח ע"י מורים
 live_marked = {}          # sym -> {student comp: ts} מחשבי תלמידים שדווחו עם lic_mark
 teacher_ver = {}
 udp_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -140,6 +141,12 @@ def used_seats(sym):
         t_live = sum(1 for ts in live_teachers.get(sym, {}).values() if now - ts < 120)
         return max(fresh) + max(0, t_live - 1)
     return sum(1 for ts in live_marked.get(sym, {}).values() if now - ts < 86400)
+
+def overflow_seats(sym):
+    """מחשבים מחוברים כרגע מעבר למכסת הרישיון של בית הספר, כפי שדווח ע"י המורה/ים (ערך הכי גבוה = הכי אמין)."""
+    now = time.time()
+    fresh = [v for (v, ts) in live_overflow.get(sym, {}).values() if now - ts < 120]
+    return max(fresh) if fresh else 0
 
 def publish_token(sym, stable=False):
     inf = schools_db.get(sym)
@@ -393,6 +400,9 @@ def open_details(sym=None):
     on_t = get_active_dict(live_teachers, sym); on_s = get_active_dict(live_students, sym)
     for tc in sorted(inf.get("reg_teachers", [])): lb.insert(tk.END, f"👩‍🏫 מורה: {tc}   [{'🟢 אונליין' if tc in on_t else '⚪ כבוי'}]")
     for sc in sorted(inf.get("reg_students", [])): lb.insert(tk.END, f"👨‍🎓 תלמיד: {sc}   [{'🟢 אונליין' if sc in on_s else '⚪ כבוי'}]")
+    ovf = overflow_seats(sym)
+    if ovf > 0:
+        tk.Label(w, text=f"⚠️ {ovf} מחשב/ים אונליין כרגע ללא מושב פנוי ברישיון - לרשימה המדויקת: אצל המורה, כפתור 🔑 רישיון.", fg="#991b1b", font=("Segoe UI", 9, "bold"), wraplength=540, justify="right").pack(pady=4)
     tk.Label(w, text="ניהול המושבים עצמו נעשה אצל המורה (🔑 רישיון ← שחרר מושב).", fg="#64748b", font=("Segoe UI", 9)).pack(pady=6)
 
 ctx = tk.Menu(app, tearoff=0, font=("Segoe UI", 9, "bold"))
@@ -418,14 +428,19 @@ def refresh():
             reg_t, reg_s = len(inf.get("reg_teachers", [])), len(inf.get("reg_students", []))
             on_t, on_s = len(get_active_dict(live_teachers, sym)), len(get_active_dict(live_students, sym))
             used = used_seats(sym); seats = int(inf.get("seats", 0)) if inf.get("token") else 0
+            ovf = overflow_seats(sym)
             if not inf.get("token"): status = "🟡 ניסיון בלבד"
             elif is_school_valid(inf): status = "🟢 פעיל"
             elif not inf.get("active", True): status = "🔴 מבוטל"
             else: status = "🔴 פג תוקף"
-            vals = (sym, inf.get("name", ""), seats if inf.get("token") else "—", f"{used}" + (f" / {seats}" if inf.get("token") else ""),
+            used_txt = f"{used}" + (f" / {seats}" if inf.get("token") else "")
+            if ovf > 0: used_txt += f"  ⚠️ +{ovf}"
+            vals = (sym, inf.get("name", ""), seats if inf.get("token") else "—", used_txt,
                     f"👩‍🏫 {reg_t} (חי: {on_t})", f"👨‍🎓 {reg_s} (חי: {on_s})", inf.get("expiry", "") if inf.get("token") else "—", inf.get("serial", 0) or "—", status)
-            if sym in ex: tree.item(sym, values=vals)
-            else: tree.insert("", tk.END, iid=sym, values=vals)
+            tag = ("ovf",) if ovf > 0 else ()
+            if sym in ex: tree.item(sym, values=vals, tags=tag)
+            else: tree.insert("", tk.END, iid=sym, values=vals, tags=tag)
+        tree.tag_configure("ovf", background="#fef2f2")
         for s_ in saved:
             if s_ in schools_db: tree.selection_add(s_)
     except Exception: pass
@@ -453,6 +468,7 @@ def handle_admin_pkt(raw_str):
                 live_teachers.setdefault(sym, {})[comp] = now
                 register_computer_seat(sym, comp, "teacher")
                 if "lic_used" in d: live_used.setdefault(sym, {})[comp] = (int(d.get("lic_used", 0)), now)
+                if "lic_overflow" in d: live_overflow.setdefault(sym, {})[comp] = (int(d.get("lic_overflow", 0)), now)
                 for stu_c in d.get("connected_students", []):
                     live_students.setdefault(sym, {})[stu_c] = now
                     register_computer_seat(sym, stu_c, "student")

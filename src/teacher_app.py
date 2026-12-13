@@ -157,6 +157,8 @@ def compute_sos_pin(ch):
 #  אחרים באותו בית ספר (ואדמין) יכולים לספור את המושבים שנתפסו.
 # ---------------------------------------------------------------------
 LIC = core.LicenseManager(os.path.join(TDATA_DIR, "license_v2.json"), PUBKEY, lambda: SCHOOL_SYMBOL, TRIAL_EXPIRY, TRIAL_SEATS)
+SEAT_STALE_SECONDS = 26 * 3600   # מחשב (או מורה) שלא נראה מעבר לזמן הזה משחרר אוטומטית את המושב שלו לתור הבא -
+                                  # כך "תלמיד שהתחבר אתמול ולא היום" לא תופס מושב לנצח, ומחשב עודף יכול לקבל אותו היום.
 seat_lock = threading.RLock()
 seats = {}                      # comp -> {"ts": first_seen, "seen": last_seen}
 _last_mark_sent = {}
@@ -198,10 +200,19 @@ def ensure_teacher_seat():
 def licensed_set():
     cur = LIC.current()
     if not cur["valid"]: return set()
+    now = time.time()
     with seat_lock:
-        order = sorted(((c, v) for c, v in seats.items() if not c.startswith("T:")), key=lambda kv: (kv[1]["ts"], kv[0]))
-        n_teachers = sum(1 for c in seats if c.startswith("T:"))
+        order = sorted(((c, v) for c, v in seats.items() if not c.startswith("T:") and now - v["seen"] < SEAT_STALE_SECONDS),
+                        key=lambda kv: (kv[1]["ts"], kv[0]))
+        n_teachers = sum(1 for c, v in seats.items() if c.startswith("T:") and now - v["seen"] < SEAT_STALE_SECONDS)
     return {c for c, _ in order[:max(0, cur["seats"] - n_teachers)]}      # מושבי מורים נגרעים מהמכסה של התלמידים
+
+def lic_overflow():
+    """כמה מחשבים פעילים (נראו לאחרונה) מעבר למספר המושבים ברישיון - מחשבים שהמורה לא יכול לשלוט בהם."""
+    now = time.time()
+    with seat_lock:
+        fresh = sum(1 for c, v in seats.items() if not c.startswith("T:") and now - v["seen"] < SEAT_STALE_SECONDS)
+    return max(0, fresh - len(licensed_set()))
 
 def lic_usage():
     cur = LIC.current()
@@ -638,7 +649,7 @@ def teacher_heartbeat_loop():
             except Exception: pass
             _u, _c = lic_usage()
             pkt.update({"lic_id": _c["id"], "lic_seats": _c["seats"], "lic_used": _u, "lic_serial": _c["serial"], "lic_expires": _c["expires"],
-                        "seat_list": sorted(licensed_set())})
+                        "seat_list": sorted(licensed_set()), "lic_overflow": lic_overflow()})
             cloud_post("telemetry", pkt)
         except Exception: pass
         time.sleep(8.0)
@@ -964,17 +975,32 @@ def open_license_dialog():
     for c_, t_, wd in (("n", "#", 40), ("comp", "מחשב", 150), ("name", "תלמיד", 150), ("state", "סטטוס", 110), ("seen", "נראה לאחרונה", 150)):
         lt.heading(c_, text=t_); lt.column(c_, width=wd, anchor="center")
     lt.pack(fill=tk.BOTH, expand=True, padx=14, pady=4)
+    overflow_lbl = tk.Label(w, text="", bg=C["panel"], font=("Segoe UI", 10, "bold"), justify="right"); overflow_lbl.pack(padx=14, pady=(0, 2), anchor="e")
     def _fill():
-        cur = LIC.current(); used, _ = lic_usage()
+        cur = LIC.current(); used, _ = lic_usage(); ovf = lic_overflow()
         src = "חתום ע\"י היוצר" if cur["source"] == "signed" else "ניסיון מובנה"
         st = "✅ פעיל" if cur["valid"] else f"⛔ {cur['reason']}"
         info.config(text=f"{st}   |   מושבים: {used} נספרו מתוך {cur['seats']}   |   בתוקף עד {cur['expires']}")
         sub.config(text=f"בית ספר: {cur['school'] or SCHOOL_NAME} ({SCHOOL_SYMBOL}) · סוג: {src} · מזהה {cur['id']} · serial {cur['serial']}")
+        if ovf > 0:
+            overflow_lbl.config(text=f"⚠️ {ovf} מחשב/ים פעילים מעבר למכסת הרישיון - לא ניתן לשלוט בהם או לשייך לכיתה עד שיתפנה מושב (הגדל רישיון, או שחרר מושב ממחשב שלא בשימוש)", fg=C["bad"])
+        else:
+            overflow_lbl.config(text="✅ כל המחשבים הפעילים מכוסים ברישיון", fg=C["ok"])
         lt.delete(*lt.get_children())
         lic = licensed_set()
+        now = time.time()
         with seat_lock: order = sorted(seats.items(), key=lambda kv: (kv[1]["ts"], kv[0]))
         for i, (c_, rec) in enumerate(order, 1):
-            lt.insert("", tk.END, iid=c_, values=(i, ("👩‍🏫 מורה: " + c_[2:]) if c_.startswith("T:") else c_, "" if c_.startswith("T:") else active_students.get(c_, {}).get("student_name", ""), "✅ מושב מורה" if c_.startswith("T:") else ("✅ מורשה" if c_ in lic else "⛔ אין מושב"), time.strftime("%d/%m %H:%M", time.localtime(rec["seen"]))))
+            is_teacher, stale = c_.startswith("T:"), (now - rec["seen"] >= SEAT_STALE_SECONDS)
+            if is_teacher: state = "✅ מושב מורה"
+            elif stale: state = "⚪ לא פעיל (מושב שוחרר אוטומטית)"
+            elif c_ in lic: state = "✅ מורשה"
+            else: state = "⛔ אין מושב פנוי"
+            tag = "ovf" if (not is_teacher and not stale and c_ not in lic) else ("stale" if stale and not is_teacher else "")
+            lt.insert("", tk.END, iid=c_, tags=(tag,) if tag else (),
+                      values=(i, ("👩‍🏫 מורה: " + c_[2:]) if is_teacher else c_, "" if is_teacher else active_students.get(c_, {}).get("student_name", ""), state, time.strftime("%d/%m %H:%M", time.localtime(rec["seen"]))))
+        lt.tag_configure("ovf", background="#fee2e2")
+        lt.tag_configure("stale", background="#f1f5f9", foreground="#94a3b8")
     def _release():
         for c_ in lt.selection():
             if c_ != teacher_seat_key(): release_seat(c_)
@@ -1362,16 +1388,23 @@ def build_dashboard():
         cvs.pack(side=tk.LEFT, fill=tk.BOTH, expand=True); sb.pack(side=tk.RIGHT, fill=tk.Y)
         vars_map = {c: tk.BooleanVar(value=(ch in active_students.get(c, {}).get("classes", []))) for c in st_map}
         rows = {}
+        lic_now = licensed_set()
+        n_ovf = sum(1 for c in st_map if c not in lic_now)
+        ovf_note = tk.Label(sel_f, text=(f"⚠️ {n_ovf} מחשבים ללא מושב ברישיון (מסומנים באדום) - שיוך שלהם לא ישלח" if n_ovf else ""), bg="#ffffff", fg=C["bad"], font=("Segoe UI", 9, "bold"))
+        ovf_note.pack(side=tk.LEFT, padx=6)
         def _build_rows():
             for w in lf.winfo_children(): w.destroy()
             rows.clear()
             for c, num in st_map.items():
                 inf = active_students.get(c, {})
-                row = tk.Frame(lf, bg="#f8fafc"); row.pack(fill=tk.X, pady=3)
-                tk.Checkbutton(row, variable=vars_map[c], bg="#f8fafc").pack(side=tk.RIGHT)
+                is_lic = c in lic_now
+                row_bg = "#f8fafc" if is_lic else "#fef2f2"
+                row = tk.Frame(lf, bg=row_bg); row.pack(fill=tk.X, pady=3)
+                tk.Checkbutton(row, variable=vars_map[c], bg=row_bg, state=("normal" if is_lic else "disabled")).pack(side=tk.RIGHT)
                 cur_c = ",".join(inf.get("classes", [])) or "לא משויך"
-                lbl_text = f"עמדה {num} | {inf.get('student_name') or c} ({c} - {inf.get('net_type','')} {inf.get('lan_ip','')})  [{cur_c}]"
-                tk.Label(row, text=lbl_text, bg="#f8fafc", font=("Segoe UI", 10, "bold"), anchor="e", justify="right").pack(side=tk.RIGHT, padx=6, fill=tk.X, expand=True)
+                ovf_note_txt = "" if is_lic else "  ⛔ אין מושב ברישיון"
+                lbl_text = f"עמדה {num} | {inf.get('student_name') or c} ({c} - {inf.get('net_type','')} {inf.get('lan_ip','')})  [{cur_c}]{ovf_note_txt}"
+                tk.Label(row, text=lbl_text, bg=row_bg, fg=("#1e293b" if is_lic else "#991b1b"), font=("Segoe UI", 10, "bold"), anchor="e", justify="right").pack(side=tk.RIGHT, padx=6, fill=tk.X, expand=True)
                 rows[c] = (row, (inf.get("student_name") or "") + " " + c)
         _build_rows()
         def _apply_filter(*_a):
@@ -1383,13 +1416,14 @@ def build_dashboard():
         def _select_visible(val):
             q = search_var.get().strip().lower()
             for c, (row, hay) in rows.items():
-                if not q or q in hay.lower(): vars_map[c].set(val)
+                if (not q or q in hay.lower()) and (not val or c in lic_now): vars_map[c].set(val)
         mkbtn(sel_f, "☑️ בחר הכל (בתצוגה)", "#e0f2fe", "#0369a1", lambda: _select_visible(True), font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=3)
         mkbtn(sel_f, "⬜ נקה הכל (בתצוגה)", "#f1f5f9", "#475569", lambda: _select_visible(False), font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=3)
         def _save_pair():
             for c, v in vars_map.items():
                 was_in = ch in active_students.get(c, {}).get("classes", [])
                 if v.get():
+                    if c not in lic_now: continue      # ⛔ אין מושב - הצ'קבוקס מנוטרל ממילא, אבל נשמור גם כאן ליתר ביטחון
                     broadcast_cmd({"command": "ASSIGN_CLASS", "targets": [c], "class_name": ch})
                     active_students.get(c, {}).setdefault("classes", [])
                     if ch not in active_students[c]["classes"]: active_students[c]["classes"].append(ch)
