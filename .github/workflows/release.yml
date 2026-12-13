@@ -58,17 +58,60 @@ jobs:
           python prep.py
           python -m py_compile student_agent.py teacher_app.py admin_panel.py icad_core.py icad_exam.py publish.py
 
+      - name: Write version info (helps antivirus heuristics trust the file - a real publisher name/version beats an "unknown" binary)
+        shell: python
+        run: |
+          import os
+          tmpl = '''VSVersionInfo(
+            ffi=FixedFileInfo(filevers=(29,0,0,0), prodvers=(29,0,0,0), mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0,0)),
+            kids=[StringFileInfo([StringTable('040904B0',[
+              StringStruct('CompanyName', 'iCademiA'),
+              StringStruct('FileDescription', '%(desc)s'),
+              StringStruct('FileVersion', '29.0.0.0'),
+              StringStruct('InternalName', '%(name)s'),
+              StringStruct('OriginalFilename', '%(name)s.exe'),
+              StringStruct('ProductName', 'iCademiA Control'),
+              StringStruct('ProductVersion', '29.0.0.0'),
+              StringStruct('LegalCopyright', 'iCademiA')])]),
+            VarFileInfo([VarStruct('Translation', [1033, 1200])])])'''
+          for name, desc in [("StudentAgent","iCademiA Control - Student Agent"), ("TeacherApp","iCademiA Control - Teacher"), ("AdminPanel","iCademiA Control - Admin")]:
+              open("src/%s_version.txt" % name, "w", encoding="utf-8").write(tmpl % {"desc": desc, "name": name})
+
       - name: Build executables
         shell: bash
         working-directory: src
         run: |
           python -m pip install --quiet pyinstaller pillow
           mkdir -p ../pkg/01_Teacher_Station ../pkg/02_Admin_Station ../pkg/03_Student_Install
-          pyinstaller --noconsole --onefile --clean --distpath ../pkg/03_Student_Install --name StudentAgent student_agent.py
-          pyinstaller --noconsole --onefile --clean --distpath ../pkg/01_Teacher_Station --name TeacherApp teacher_app.py
-          pyinstaller --noconsole --onefile --clean --distpath ../pkg/02_Admin_Station --name AdminPanel admin_panel.py
+          # --noupx: PyInstaller auto-compresses with UPX if it finds it on PATH; UPX packing is exactly the
+          # kind of self-modifying-looking binary that triggers antivirus heuristics, so we disable it explicitly.
+          pyinstaller --noconsole --onefile --clean --noupx --version-file StudentAgent_version.txt --distpath ../pkg/03_Student_Install --name StudentAgent student_agent.py
+          pyinstaller --noconsole --onefile --clean --noupx --version-file TeacherApp_version.txt --distpath ../pkg/01_Teacher_Station --name TeacherApp teacher_app.py
+          pyinstaller --noconsole --onefile --clean --noupx --version-file AdminPanel_version.txt --distpath ../pkg/02_Admin_Station --name AdminPanel admin_panel.py
           cp ../installers/install_teacher.bat ../pkg/01_Teacher_Station/
           cp ../installers/install_silent.bat ../installers/uninstall.bat ../pkg/03_Student_Install/
+
+      - name: Code-sign executables (skipped automatically until a certificate secret is added - see README)
+        shell: pwsh
+        env:
+          SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrEmpty($env:SIGN_PFX_BASE64)) {
+            Write-Host "No SIGN_PFX_BASE64 secret set - shipping unsigned (see README 'Code signing' section to remove the Defender/SmartScreen warning)."
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "icad_sign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_PFX_BASE64))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+            Where-Object { $_.FullName -match "x64" } | Select-Object -First 1 -ExpandProperty FullName
+          $targets = @("pkg\03_Student_Install\StudentAgent.exe", "pkg\01_Teacher_Station\TeacherApp.exe", "pkg\02_Admin_Station\AdminPanel.exe")
+          foreach ($t in $targets) {
+            & $signtool sign /f $pfx /p $env:SIGN_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /d "iCademiA Control" $t
+            if ($LASTEXITCODE -ne 0) { throw "signing failed for $t" }
+          }
+          Remove-Item $pfx -Force
+          Write-Host "Signed all 3 executables."
 
       - name: Create signed manifest
         shell: bash
