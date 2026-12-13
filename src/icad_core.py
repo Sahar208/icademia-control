@@ -111,6 +111,50 @@ def b64u(b):
 def b64u_d(s):
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
+KNOWN_SCHOOLS = [          # (סמל מוסד, שם) – רשימת בתי ספר מובנית; אפשר להוסיף עוד (נשמר מקומית)
+    ("313783", "בית ספר יסודי ע\"ש יצחק רבין"),
+    ("311225", "בית ספר גלילות"),
+    ("311217", "בית ספר בית יהושע"),
+    ("384420", "בית ספר כנפי נשרים"),
+    ("340091", "תיכון מקיף נשר"),
+    ("313676", "רמות יצחק א'"),
+    ("344291", "חט\"ב עתידים"),
+    ("344333", "חט\"ב שורשים"),
+]
+
+def schools_all(custom_path=None):
+    """הרשימה המובנית + בתי ספר שנוספו ידנית (custom_path = קובץ JSON {סמל: שם}). מחזיר רשימת (סמל, שם)."""
+    out = list(KNOWN_SCHOOLS); seen = {a for a, _ in out}
+    try:
+        d = json.loads(open(custom_path, "r", encoding="utf-8").read()) if custom_path and os.path.exists(custom_path) else {}
+        for sy, nm in d.items():
+            if str(sy).isdigit() and str(nm).strip() and sy not in seen:
+                out.append((str(sy), str(nm).strip())); seen.add(sy)
+    except Exception:
+        pass
+    return out
+
+def school_add(custom_path, sym, name):
+    """מוסיף/מעדכן בית ספר ברשימה האישית. מחזיר True אם נשמר."""
+    sym, name = str(sym).strip(), str(name).strip()
+    if not sym.isdigit() or not name:
+        return False
+    try:
+        d = json.loads(open(custom_path, "r", encoding="utf-8").read()) if os.path.exists(custom_path) else {}
+    except Exception:
+        d = {}
+    if any(sym == a and name == b for a, b in KNOWN_SCHOOLS) or d.get(sym) == name:
+        return False
+    if sym in dict(KNOWN_SCHOOLS):
+        return False
+    d[sym] = name
+    try:
+        os.makedirs(os.path.dirname(custom_path) or ".", exist_ok=True)
+        open(custom_path, "w", encoding="utf-8").write(json.dumps(d, ensure_ascii=False, indent=1))
+        return True
+    except Exception:
+        return False
+
 def keys_default_path():
     base = os.environ.get("ICAD_KEYS_DIR") or os.path.join(os.environ.get("ProgramData", os.path.expanduser("~")), "iCademiaKeys")
     return os.path.join(base, "keys.json")

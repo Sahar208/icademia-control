@@ -289,8 +289,18 @@ def license_dialog(sym=None):
     def row(label, init):
         tk.Label(w, text=label, bg="#ffffff", fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=24)
         e = tk.Entry(w, font=("Segoe UI", 12), justify="center", relief="solid", bd=1); e.insert(0, str(init)); e.pack(fill=tk.X, padx=24, pady=(0, 6)); return e
-    e_name = row("שם בית הספר:", cur.get("name", ""))
+    CUSTOM_SCHOOLS = os.path.join(DATA_DIR, "custom_schools.json")
+    _sch = core.schools_all(CUSTOM_SCHOOLS)
+    tk.Label(w, text="שם בית הספר (בחר מהרשימה או הקלד חדש):", bg="#ffffff", fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=24)
+    e_name = ttk.Combobox(w, values=[f"{nm} ({sy})" for sy, nm in _sch], font=("Segoe UI", 12), justify="center")
+    e_name.set(cur.get("name", "")); e_name.pack(fill=tk.X, padx=24, pady=(0, 6))
     e_sym = row("סמל מוסד:", cur.get("symbol", ""))
+    def _pick(ev=None):
+        v = e_name.get()
+        for sy, nm in _sch:
+            if v == f"{nm} ({sy})":
+                e_name.set(nm); e_sym.delete(0, tk.END); e_sym.insert(0, sy); break
+    e_name.bind("<<ComboboxSelected>>", _pick)
     e_seats = row("מספר רישיונות (מחשבי תלמידים):", cur.get("seats", 60))
     e_exp = row("תוקף עד (YYYY-MM-DD):", cur.get("expiry", DEFAULT_EXPIRY))
     act = tk.BooleanVar(value=cur.get("active", True))
@@ -301,6 +311,8 @@ def license_dialog(sym=None):
         try: n = int(e_seats.get()); datetime.date.fromisoformat(e_exp.get().strip())
         except Exception: messagebox.showerror("שגיאה", "מספר רישיונות או תאריך לא תקינים", parent=w); return
         if not nm or not sy.isdigit(): messagebox.showerror("שגיאה", "חובה שם בית ספר וסמל מוסד (ספרות)", parent=w); return
+        try: core.school_add(CUSTOM_SCHOOLS, sy, nm)
+        except Exception: pass
         d = schools_db.setdefault(sy, {"symbol": sy, "reg_teachers": [], "reg_students": [], "serial": 0, "token": ""})
         d.update({"name": nm, "symbol": sy, "seats": n, "expiry": e_exp.get().strip(), "active": bool(act.get())})
         tok = issue_token(sy)

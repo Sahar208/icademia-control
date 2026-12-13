@@ -23,7 +23,7 @@ try:
 except Exception:
     HAS_PIL = False
 
-NESHER_SCHOOLS = []      # אין רשימת בתי ספר מובנית – הסמל והשם מוזנים ידנית (ונזכרים מהכניסה הקודמת)
+NESHER_SCHOOLS = list(core.KNOWN_SCHOOLS)      # רשימה מובנית; נבחר ברשימה = הסמל מתמלא לבד. אפשר להוסיף עוד (ראה "➕"). בלי בחירה – אין סמל
 
 # ---------- פלטת צבעים אחידה ----------
 C = dict(bg="#eef2f7", panel="#ffffff", line="#dbe3ee", ink="#0f172a", mute="#64748b",
@@ -1048,18 +1048,38 @@ tk.Frame(login_f, bg=C["wifi"], height=6).pack(fill=tk.X)
 tk.Label(login_f, text="iCademiA Control", fg=C["brand"], bg="#ffffff", font=("Segoe UI", 20, "bold")).pack(pady=(18, 0))
 tk.Label(login_f, text=f"עמדת מורה · v{TEACHER_VERSION}", fg=C["mute"], bg="#ffffff", font=("Segoe UI", 9)).pack(pady=(0, 10))
 tk.Label(login_f, text="שם בית הספר (אופציונלי):", bg="#ffffff", fg="#475569", font=("Segoe UI", 10, "bold")).pack()
-school_choices = [f"{nm} ({sy})" for sy, nm in NESHER_SCHOOLS]
-sn_e = ttk.Combobox(login_f, values=school_choices, font=("Segoe UI", 11), justify="center", width=26)
+CUSTOM_SCHOOLS_FILE = os.path.join(TDATA_DIR, "custom_schools.json")
+NESHER_SCHOOLS = core.schools_all(CUSTOM_SCHOOLS_FILE)
+def _school_choices(): return [f"{nm} ({sy})" for sy, nm in NESHER_SCHOOLS]
+sn_e = ttk.Combobox(login_f, values=_school_choices(), font=("Segoe UI", 11), justify="center", width=32)
 _saved_school = _load_json(os.path.join(TDATA_DIR, "last_school.json"), {})
 sn_e.set(_saved_school.get("name", "")); sn_e.pack(pady=3)
-tk.Label(login_f, text="סמל מוסד (אופציונלי – נדרש רק לרישיון חתום):", bg="#ffffff", fg="#475569", font=("Segoe UI", 10, "bold")).pack()
+tk.Label(login_f, text="סמל מוסד (מתמלא לבד כשבוחרים בית ספר; אפשר גם להקליד):", bg="#ffffff", fg="#475569", font=("Segoe UI", 10, "bold")).pack()
 sy_e = tk.Entry(login_f, font=("Segoe UI", 12), justify="center", width=18, relief="solid", bd=1); sy_e.insert(0, _saved_school.get("symbol", "")); sy_e.pack(pady=3)
 def _on_sch_pick(e=None):
     v = sn_e.get()
     for sy, nm in NESHER_SCHOOLS:
-        if sy in v or nm in v:
-            sy_e.delete(0, tk.END); sy_e.insert(0, sy); break
+        if v == f"{nm} ({sy})" or v.strip() == nm:
+            sy_e.delete(0, tk.END); sy_e.insert(0, sy); sn_e.set(nm); break
 sn_e.bind("<<ComboboxSelected>>", _on_sch_pick)
+def _on_sym_type(e=None):
+    v = sy_e.get().strip()
+    for sy, nm in NESHER_SCHOOLS:
+        if sy == v and not sn_e.get().strip():
+            sn_e.set(nm); break
+sy_e.bind("<KeyRelease>", _on_sym_type)
+def _add_school():
+    nm, sy = sn_e.get().strip(), sy_e.get().strip()
+    for a, b in NESHER_SCHOOLS:
+        if nm == f"{b} ({a})": nm = b
+    if not nm or not sy.isdigit():
+        messagebox.showinfo("הוספת בית ספר", "כתוב שם בית ספר בשדה הראשון וסמל מוסד (ספרות) בשני, ואז לחץ שוב.", parent=app); return
+    if core.school_add(CUSTOM_SCHOOLS_FILE, sy, nm):
+        NESHER_SCHOOLS[:] = core.schools_all(CUSTOM_SCHOOLS_FILE); sn_e["values"] = _school_choices()
+        messagebox.showinfo("נוסף", f"נשמר: {nm} ({sy})", parent=app)
+    else:
+        messagebox.showinfo("הוספת בית ספר", "בית הספר כבר קיים ברשימה.", parent=app)
+tk.Button(login_f, text="➕ הוסף בית ספר לרשימה", bg="#e2e8f0", fg="#334155", relief="flat", cursor="hand2", font=("Segoe UI", 9), command=_add_school).pack(pady=(0, 6))
 tk.Label(login_f, text="סיסמת מורה (1234):", bg="#ffffff", fg="#475569", font=("Segoe UI", 10, "bold")).pack()
 ep = tk.Entry(login_f, show="*", font=("Segoe UI", 13), justify="center", width=18, relief="solid", bd=1); ep.pack(pady=4); ep.focus()
 
@@ -1642,6 +1662,10 @@ def do_login(e=None):
         else:
             SCHOOL_NAME = raw_s or SCHOOL_NAME
         SCHOOL_SYMBOL = sy_e.get().strip()
+        try:
+            if SCHOOL_SYMBOL.isdigit() and SCHOOL_NAME and SCHOOL_SYMBOL not in dict(NESHER_SCHOOLS):
+                core.school_add(CUSTOM_SCHOOLS_FILE, SCHOOL_SYMBOL, SCHOOL_NAME)     # סמל חדש + שם – נזכר לפעם הבאה
+        except Exception: pass
         if not SCHOOL_SYMBOL:
             _ks = [k for k in LIC.known_symbols() if k]
             if len(_ks) == 1: SCHOOL_SYMBOL = _ks[0]          # רישיון חתום יחיד שהוטמע – מאמצים את הסמל שלו
