@@ -749,6 +749,12 @@ def _relay_fetch(host, ver, role="student"):
         return None
     return f_retry
 
+def _update_log(msg):
+    try:
+        with open(os.path.join(DATA_DIR, "update_error.log"), "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception: pass
+
 def student_update_worker(blob, relay_host):
     """blob = manifest חתום מהמורה; None = בדיקה מול ה-URL."""
     if not PUBKEY or TARGET_EXE is None or not UPD.try_begin(): return
@@ -763,9 +769,11 @@ def student_update_worker(blob, relay_host):
             ok = UPD.stage_from_relay(man, "student", _relay_fetch(relay_host, man["version"]), chunk=512 * 1024)
         if not ok and base:
             ok = UPD.stage_from_base(man, "student", base)
-        if not ok: return
+        if not ok:
+            _update_log("staging failed (relay/url) for version %s" % man.get("version"))
+            return
         try_apply_staged()
-    except Exception: pass
+    except Exception as e: _update_log("update error: %r" % (e,))
     finally: UPD.end()
 
 def system_idle_for_update():

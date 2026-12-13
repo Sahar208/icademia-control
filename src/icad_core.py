@@ -450,6 +450,14 @@ UPDATER_BAT = """@echo off
 chcp 65001 >nul
 set "NEW=%~1"
 set "TARGET=%~2"
+set "LOG=%TEMP%\\icad_update.log"
+echo [%date% %time%] update start: %NEW% -^> %TARGET% >> "%LOG%"
+rem PyInstaller onefile: the new exe must not inherit the old process' temp-dir variables
+set "_MEIPASS2="
+set "_PYI_APPLICATION_HOME_DIR="
+set "_PYI_ARCHIVE_FILE="
+set "_PYI_PARENT_PROCESS_LEVEL="
+set "PYINSTALLER_RESET_ENVIRONMENT=1"
 set /a TRIES=0
 :retry
 ping -n 3 127.0.0.1 >nul
@@ -458,13 +466,26 @@ if not errorlevel 1 goto done
 set /a TRIES+=1
 taskkill /f /im "%~nx2" >nul 2>&1
 if %TRIES% lss 45 goto retry
+echo [%date% %time%] FAILED to replace target after %TRIES% tries >> "%LOG%"
 exit /b 1
 :done
-start "" "%TARGET%"
-ping -n 2 127.0.0.1 >nul
+echo [%date% %time%] replaced OK, waiting for old temp dir cleanup >> "%LOG%"
+ping -n 6 127.0.0.1 >nul
+start "" /d "%~dp2" "%TARGET%"
+echo [%date% %time%] started new exe >> "%LOG%"
+ping -n 3 127.0.0.1 >nul
 del /f /q "%NEW%" >nul 2>&1
 del /f /q "%~f0" >nul 2>&1
 """
+
+def clean_env():
+    """סביבה נקייה להפעלת exe חדש מתוך תהליך PyInstaller (אחרת: 'Failed to load Python DLL' / שגיאת _MEI)."""
+    env = dict(os.environ)
+    for k in list(env):
+        if k.startswith("_PYI") or k == "_MEIPASS2":
+            env.pop(k, None)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
 
 def apply_update_and_exit(new_exe, target_exe, exit_fn=None):
     """מפעיל סקריפט שמחליף את ה-exe אחרי שהתהליך הנוכחי נסגר, מפעיל מחדש, ויוצא."""
@@ -474,10 +495,10 @@ def apply_update_and_exit(new_exe, target_exe, exit_fn=None):
     args = ["cmd.exe", "/c", bat, new_exe, target_exe]
     flags = 0x08000000 | 0x00000200            # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     try:
-        subprocess.Popen(args, creationflags=flags | 0x01000000, close_fds=True,
+        subprocess.Popen(args, creationflags=flags | 0x01000000, close_fds=True, env=clean_env(),
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)   # + BREAKAWAY_FROM_JOB
     except Exception:
-        subprocess.Popen(args, creationflags=flags, close_fds=True,
+        subprocess.Popen(args, creationflags=flags, close_fds=True, env=clean_env(),
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(0.4)
     (exit_fn or (lambda: os._exit(0)))()
@@ -770,7 +791,7 @@ def self_install(exe_name, install_dir, version):
                 time.sleep(1.0)
     if ok and os.path.exists(target):
         try:
-            subprocess.Popen([target], cwd=install_dir, close_fds=True, creationflags=0x08000000 | 0x00000008,
+            subprocess.Popen([target], cwd=install_dir, close_fds=True, env=clean_env(), creationflags=0x08000000 | 0x00000008,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             time.sleep(0.5)
             os._exit(0)
