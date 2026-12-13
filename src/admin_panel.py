@@ -135,7 +135,10 @@ def register_computer_seat(sym, comp, role="student"):
 def used_seats(sym):
     now = time.time()
     fresh = [u for (u, ts) in live_used.get(sym, {}).values() if now - ts < 120]
-    if fresh: return max(fresh)
+    if fresh:
+        # כל מורה מדווח את הספירה שלו (תלמידים מסומנים + המחשב שלו); מורים נוספים בבית הספר = עוד מושב לכל אחד
+        t_live = sum(1 for ts in live_teachers.get(sym, {}).values() if now - ts < 120)
+        return max(fresh) + max(0, t_live - 1)
     return sum(1 for ts in live_marked.get(sym, {}).values() if now - ts < 86400)
 
 def publish_token(sym, stable=False):

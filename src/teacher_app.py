@@ -182,12 +182,26 @@ def save_seats():
 def is_school_licensed():
     return LIC.current()["valid"]
 
+def teacher_seat_key():
+    return "T:" + str(TEACHER_COMP)
+
+def ensure_teacher_seat():
+    """מחשב המורה עצמו תופס מושב קבוע (בנוסף לתלמידים): כיתה של 30 תלמידים = 31 מושבים מהרישיון."""
+    if not SCHOOL_SYMBOL or not LIC.current()["valid"]: return
+    k = teacher_seat_key(); now = time.time()
+    with seat_lock:
+        rec = seats.get(k)
+        if rec is None: seats[k] = {"ts": now, "seen": now}; save_seats()
+        elif now - rec["seen"] > 60: rec["seen"] = now; save_seats()
+        else: rec["seen"] = now
+
 def licensed_set():
     cur = LIC.current()
     if not cur["valid"]: return set()
     with seat_lock:
-        order = sorted(seats.items(), key=lambda kv: (kv[1]["ts"], kv[0]))
-    return {c for c, _ in order[:cur["seats"]]}
+        order = sorted(((c, v) for c, v in seats.items() if not c.startswith("T:")), key=lambda kv: (kv[1]["ts"], kv[0]))
+        n_teachers = sum(1 for c in seats if c.startswith("T:"))
+    return {c for c, _ in order[:max(0, cur["seats"] - n_teachers)]}      # מושבי מורים נגרעים מהמכסה של התלמידים
 
 def lic_usage():
     cur = LIC.current()
@@ -620,6 +634,8 @@ def teacher_heartbeat_loop():
                 "school_symbol": SCHOOL_SYMBOL, "school_name": SCHOOL_NAME,
                 "version": TEACHER_VERSION, "connected_students": list(active_students.keys()), "ts": time.time()
             }
+            try: ensure_teacher_seat()
+            except Exception: pass
             _u, _c = lic_usage()
             pkt.update({"lic_id": _c["id"], "lic_seats": _c["seats"], "lic_used": _u, "lic_serial": _c["serial"], "lic_expires": _c["expires"],
                         "seat_list": sorted(licensed_set())})
@@ -907,7 +923,7 @@ def adopt_symbol_from(p):
     sym = str(p.get("sym", "")) if isinstance(p, dict) else ""
     if sym and not SCHOOL_SYMBOL:
         SCHOOL_SYMBOL = sym
-        load_seats()
+        load_seats(); ensure_teacher_seat()
         try: open(os.path.join(TDATA_DIR, "last_school.json"), "w", encoding="utf-8").write(json.dumps({"name": SCHOOL_NAME, "symbol": SCHOOL_SYMBOL}, ensure_ascii=False))
         except Exception: pass
         return True
@@ -958,9 +974,10 @@ def open_license_dialog():
         lic = licensed_set()
         with seat_lock: order = sorted(seats.items(), key=lambda kv: (kv[1]["ts"], kv[0]))
         for i, (c_, rec) in enumerate(order, 1):
-            lt.insert("", tk.END, iid=c_, values=(i, c_, active_students.get(c_, {}).get("student_name", ""), "✅ מורשה" if c_ in lic else "⛔ אין מושב", time.strftime("%d/%m %H:%M", time.localtime(rec["seen"]))))
+            lt.insert("", tk.END, iid=c_, values=(i, ("👩‍🏫 מורה: " + c_[2:]) if c_.startswith("T:") else c_, "" if c_.startswith("T:") else active_students.get(c_, {}).get("student_name", ""), "✅ מושב מורה" if c_.startswith("T:") else ("✅ מורשה" if c_ in lic else "⛔ אין מושב"), time.strftime("%d/%m %H:%M", time.localtime(rec["seen"]))))
     def _release():
-        for c_ in lt.selection(): release_seat(c_)
+        for c_ in lt.selection():
+            if c_ != teacher_seat_key(): release_seat(c_)
         _fill()
     bf = tk.Frame(w, bg=C["panel"]); bf.pack(pady=8)
     mkbtn(bf, "♻️ שחרר מושב (למחשבים שיצאו מהשירות)", "#fef3c7", "#92400e", _release, padx=12, pady=4).pack(side=tk.RIGHT, padx=4)
@@ -1671,7 +1688,7 @@ def do_login(e=None):
             if len(_ks) == 1: SCHOOL_SYMBOL = _ks[0]          # רישיון חתום יחיד שהוטמע – מאמצים את הסמל שלו
         try: open(os.path.join(TDATA_DIR, "last_school.json"), "w", encoding="utf-8").write(json.dumps({"name": SCHOOL_NAME, "symbol": SCHOOL_SYMBOL}, ensure_ascii=False))
         except Exception: pass
-        load_seats()
+        load_seats(); ensure_teacher_seat()
         threading.Thread(target=lic_poll_loop, daemon=True).start()
         threading.Thread(target=update_loop, daemon=True).start()
         threading.Thread(target=teacher_heartbeat_loop, daemon=True).start()
