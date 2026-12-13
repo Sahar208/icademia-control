@@ -944,7 +944,7 @@ def create_pill_window():
                 pill.deiconify()
                 pill.attributes("-alpha", 0.96)
                 pill.attributes("-topmost", True)
-                if not pill_collapsed: pill.geometry(f"{pw}x{ph}+{px}+{PILL_Y}")
+                if not pill_collapsed: fit_pill()
                 return
         except Exception: pass
     if pill_collapsed:
@@ -964,15 +964,25 @@ def create_pill_window():
     pill.overrideredirect(True)
     pill.attributes("-topmost", True)
     pill.attributes("-alpha", 0.96)
-    pill.geometry(f"{PILL_W}x{PILL_H}+{PILL_X}+{PILL_Y}")
     pill.configure(bg="#ffffff", highlightbackground="#0284c7", highlightthickness=2)
-    pill_lbl = tk.Label(pill, text="", fg="#0f172a", bg="#ffffff", font=("Segoe UI", 8, "bold"))
-    pill_lbl.pack(side=tk.RIGHT, padx=6)
+    # הכפתורים נארזים קודם (שמאל) כדי שהטקסט הארוך לא ידחוק אותם החוצה
     tk.Button(pill, text="✕ הסתר", bg="#f1f5f9", fg="#475569", font=("Segoe UI", 8, "bold"), bd=0, padx=5, command=hide_pill_manually).pack(side=tk.LEFT, padx=3, pady=3)
     tk.Button(pill, text="— מזער", bg="#e2e8f0", fg="#334155", font=("Segoe UI", 8, "bold"), bd=0, padx=5, command=lambda: set_pill_collapsed(True)).pack(side=tk.LEFT, padx=2, pady=3)
-    help_btn = tk.Button(pill, text="✋ עזרה", bg="#f59e0b", fg="white", font=("Segoe UI", 8, "bold"), bd=0, padx=6, command=toggle_help_btn)
+    help_btn = tk.Button(pill, text="✋ עזרה", bg="#f59e0b", fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=8, command=toggle_help_btn)
     help_btn.pack(side=tk.LEFT, padx=2, pady=3)
     tk.Button(pill, text="פרטים", bg="#e0f2fe", fg="#0369a1", font=("Segoe UI", 8, "bold"), bd=0, padx=6, command=lambda: open_name_input_dialog(False)).pack(side=tk.LEFT, padx=2, pady=3)
+    pill_lbl = tk.Label(pill, text="", fg="#0f172a", bg="#ffffff", font=("Segoe UI", 8, "bold"))
+    pill_lbl.pack(side=tk.RIGHT, padx=6)
+    fit_pill()
+
+def fit_pill():
+    """גודל התגית נקבע לפי התוכן ונצמד לפינה הימנית-תחתונה; אף כפתור לא נחתך."""
+    if pill is None or pill_collapsed: return
+    try:
+        pill.update_idletasks()
+        w_ = min(pill.winfo_reqwidth(), sw_init - 20); h_ = max(pill.winfo_reqheight(), PILL_H)
+        pill.geometry(f"{w_}x{h_}+{max(0, sw_init - w_ - 14)}+{PILL_Y}")
+    except Exception: pass
 
 def update_pill():
     try: refresh_lock_help()
@@ -989,7 +999,8 @@ def update_pill():
         try: globals()["mini_help"].config(text=("✋ בטל עזרה" if help_requested else "✋ עזרה"), bg=("#dc2626" if help_requested else "#f59e0b"))
         except Exception: pass
     if pill_lbl is not None:
-        pill_lbl.config(text=f"{dot} iCademiA v{AGENT_VERSION} | {disp}{lk} ({COMPUTER_NAME}) | { ','.join(assigned_classes) }")
+        pill_lbl.config(text=f"{dot} iCademiA v{AGENT_VERSION} | {str(disp)[:22]}{lk} | { ','.join(assigned_classes)[:30] }")
+        fit_pill()
     if help_btn is not None:
         help_btn.config(text="✋ בטל עזרה" if help_requested else "✋ עזרה", bg="#dc2626" if help_requested else "#f59e0b")
 
