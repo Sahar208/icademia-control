@@ -1,0 +1,967 @@
+# -*- coding: utf-8 -*-
+import tkinter as tk
+from tkinter import ttk, messagebox
+import socket, json, threading, time, os, sys, queue, webbrowser, ctypes, subprocess, base64, io, shutil, datetime, ssl, re, urllib.request
+import random
+from concurrent.futures import ThreadPoolExecutor
+import icad_core as core
+from icad_exam import ExamGuard, KeyHook, lock_key_blocked
+
+def _cfg(v, d):
+    return d if str(v).startswith("__ICAD_") else v
+
+# ---- מוחלפים אוטומטית ע"י prep.py בזמן הבנייה ----
+APP_VERSION = _cfg("__ICAD_VERSION__", "28.0")
+PUBKEY = _cfg("__ICAD_PUBKEY__", "")
+UPDATE_URL = _cfg("__ICAD_UPDATE_URL__", "")
+TRIAL_EXPIRY = _cfg("__ICAD_TRIAL_EXPIRY__", "2027-06-30")
+TRIAL_SEATS = int(_cfg("__ICAD_TRIAL_SEATS__", "40"))
+NO_WIN = 0x08000000  # CREATE_NO_WINDOW – בלי הבהוב חלוני CMD
+
+def run_hidden(cmd, capture=False, wait=False):
+    try:
+        if capture:
+            return subprocess.check_output(cmd, shell=True, stderr=subprocess.DEVNULL, creationflags=NO_WIN).decode("utf-8", errors="ignore")
+        if wait:
+            subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WIN)
+        else:
+            subprocess.Popen(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WIN)
+    except Exception:
+        pass
+    return ""
+
+try:
+    run_hidden(f'taskkill /f /fi "PID ne {os.getpid()}" /im StudentAgent.exe', wait=True)
+except Exception:
+    pass
+
+_single_instance_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+_bound = False
+for _i in range(6):
+    try:
+        _single_instance_sock.bind(("127.0.0.1", 44591)); _bound = True; break
+    except Exception:
+        time.sleep(0.5)
+if not _bound:
+    sys.exit(0)
+
+try:
+    from PIL import ImageGrab, Image
+    HAS_PIL = True
+except Exception:
+    HAS_PIL = False
+
+COMPUTER_NAME = socket.gethostname()
+# פורט ייעודי. בכוונה לא 11100 – זה הפורט של Veyon והאזנה עליו גורמת להתנגשות.
+CTRL_PORT = 44557
+UDP_STUDENT_PORT, UDP_TEACHER_PORT = 44556, 44555
+DATA_DIR = os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "iCademiaAgent")
+os.makedirs(DATA_DIR, exist_ok=True)
+
+CLASSES_FILE = os.path.join(DATA_DIR, "assigned_classes.json")
+NAME_FILE = os.path.join(DATA_DIR, "student_name.txt")
+NAME_LOCK_FILE = os.path.join(DATA_DIR, "name_locked.txt")
+PILL_HIDE_FILE = os.path.join(DATA_DIR, "pill_hidden.txt")
+SCHOOL_NAME_FILE = os.path.join(DATA_DIR, "school_name.txt")
+SCHOOL_SYMBOL_FILE = os.path.join(DATA_DIR, "school_symbol.txt")
+LICENSE_FILE = os.path.join(DATA_DIR, "license_state.json")
+OTA_VER_FILE = os.path.join(DATA_DIR, "ota_live_version.txt")
+TEACHER_HOSTS_FILE = os.path.join(DATA_DIR, "teacher_hosts.json")
+TEACHER_IP_FILE = os.path.join(DATA_DIR, "teacher_ip.txt")   # אופציונלי: כתובות מורה ידניות, אחת בכל שורה
+
+TARGET_EXE = None
+try:
+    if getattr(sys, 'frozen', False):
+        # הרצה ידנית מכל מקום = התקנה: מעתיק ל-DATA_DIR, סוגר מופע ישן, מפעיל משם ויוצא
+        TARGET_EXE = core.self_install("StudentAgent.exe", DATA_DIR, APP_VERSION)
+        if not core.single_instance("iCademiaStudentAgent"):
+            os._exit(0)                                   # כבר רץ מופע אחד
+        import winreg
+        _k = winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run")
+        winreg.SetValueEx(_k, "iCademiaStudentAgent", 0, winreg.REG_SZ, '"' + TARGET_EXE + '"')
+        winreg.CloseKey(_k)
+        # שומר-ראש: אם הסוכן נסגר (למשל ע"י תלמיד במנהל המשימות) – חוזר תוך ~2 דקות. בדיקה זולה ב-WMI, בלי חלון.
+        try:
+            _vbs = os.path.join(DATA_DIR, "watchdog.vbs")
+            open(_vbs, "w", encoding="utf-8").write(
+                'Set w = GetObject("winmgmts:\\\\.\\root\\cimv2")\r\n'
+                'Set l = w.ExecQuery("select * from Win32_Process where Name=\'StudentAgent.exe\'")\r\n'
+                'If l.Count = 0 Then CreateObject("WScript.Shell").Run """" & "' + TARGET_EXE + '" & """", 0, False\r\n')
+            _q = subprocess.run(["schtasks", "/query", "/tn", "iCademiaWatchdog"], capture_output=True, creationflags=0x08000000)
+            if _q.returncode != 0:
+                subprocess.run(["schtasks", "/create", "/tn", "iCademiaWatchdog", "/tr", 'wscript.exe //B //Nologo "' + _vbs + '"', "/sc", "minute", "/mo", "2", "/f"],
+                               capture_output=True, creationflags=0x08000000)
+        except Exception:
+            pass
+except Exception:
+    pass
+
+def _read(path, default=""):
+    try: return open(path, "r", encoding="utf-8").read().strip()
+    except Exception: return default
+
+AGENT_VERSION = APP_VERSION          # הגרסה האמיתית של ה-exe (בלי תוויות OTA מזויפות)
+# אין סמל מוסד ברירת-מחדל: ריק = מקבל פקודות מכל מורה; הסמל נלמד רק מהמורה שהזין אותו
+SCHOOL_NAME = _read(SCHOOL_NAME_FILE, "")
+SCHOOL_SYMBOL = _read(SCHOOL_SYMBOL_FILE, "")
+try: assigned_classes = json.loads(open(CLASSES_FILE, "r", encoding="utf-8").read())
+except Exception: assigned_classes = ["כיתה ח1"]
+student_name = _read(NAME_FILE, "")
+name_locked = _read(NAME_LOCK_FILE, "0") == "1"
+pill_hidden = _read(PILL_HIDE_FILE, "0") == "1"
+PILL_COLLAPSE_FILE = os.path.join(DATA_DIR, "pill_collapsed.txt")
+pill_collapsed = _read(PILL_COLLAPSE_FILE, "0") == "1"
+LIC = core.LicenseManager(os.path.join(DATA_DIR, "license_v2.json"), PUBKEY, lambda: SCHOOL_SYMBOL, TRIAL_EXPIRY, TRIAL_SEATS)
+MARK_FILE = os.path.join(DATA_DIR, "license_mark.json")
+try: lic_mark = json.loads(open(MARK_FILE, "r", encoding="utf-8").read())
+except Exception: lic_mark = None
+try: known_teachers = set(json.loads(open(TEACHER_HOSTS_FILE, "r", encoding="utf-8").read()))
+except Exception: known_teachers = set()
+for _ln in _read(TEACHER_IP_FILE, "").splitlines():
+    _ln = _ln.strip()
+    if _ln and not _ln.startswith("#"): known_teachers.add(_ln)
+
+def get_my_lan_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        try: return socket.gethostbyname(socket.gethostname())
+        except Exception: return "127.0.0.1"
+
+MY_LAN_IP = get_my_lan_ip()
+
+def broadcast_targets():
+    s = {"255.255.255.255", "127.0.0.1"}
+    p = MY_LAN_IP.split(".")
+    if len(p) == 4: s.add(".".join(p[:3] + ["255"]))
+    return s
+
+_ssl_ctx = ssl.create_default_context()
+_ssl_ctx.check_hostname = False
+_ssl_ctx.verify_mode = ssl.CERT_NONE
+PLAIN_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0",
+    "Content-Type": "text/plain; charset=utf-8"
+}
+
+def cloud_room(suffix, back=0):
+    return f"ic274_{SCHOOL_SYMBOL}_{suffix}_{int(time.time() // 600) - back}"
+
+def cloud_rooms(suffix):
+    # חלון נוכחי + קודם, כדי שהודעות לא יאבדו בגבול 10 הדקות
+    return [cloud_room(suffix, 0), cloud_room(suffix, 1)]
+
+def wrap_cloud_msg(payload_dict):
+    return ("ICAD_PKT:" + json.dumps(payload_dict, ensure_ascii=False)).encode("utf-8")
+
+def unwrap_cloud_msg(txt):
+    if not txt: return None
+    s = txt.strip()
+    if s.startswith("ICAD_PKT:"): s = s[9:].strip()
+    if s.startswith("{"): return s
+    return None
+
+def recv_all(sock, limit=12 * 1024 * 1024):
+    chunks, total = [], 0
+    try:
+        while True:
+            d = sock.recv(65536)
+            if not d: break
+            chunks.append(d); total += len(d)
+            if total > limit: break
+    except Exception:
+        pass
+    return b"".join(chunks)
+
+def tcp_exchange(host, raw_bytes, connect_timeout=1.0, io_timeout=4.0):
+    try:
+        cs = socket.create_connection((host, CTRL_PORT), timeout=connect_timeout)
+        try:
+            cs.settimeout(io_timeout)
+            cs.sendall(raw_bytes)
+            try: cs.shutdown(socket.SHUT_WR)
+            except Exception: pass
+            resp = recv_all(cs).decode("utf-8", errors="ignore")
+        finally:
+            cs.close()
+        return resp if resp.startswith("{") else None
+    except Exception:
+        return None
+
+def is_license_valid():
+    return LIC.current()["valid"]
+
+def save_mark():
+    try: open(MARK_FILE, "w", encoding="utf-8").write(json.dumps(lic_mark, ensure_ascii=False))
+    except Exception: pass
+
+def detect_net_type():
+    out = run_hidden("netsh wlan show interfaces", capture=True)
+    # "disconnected" מכיל "connected" – לכן בודקים שורת מצב מדויקת
+    if re.search(r"^\s*(State|מצב)\s*:\s*(connected|מחובר)\s*$", out, re.I | re.M): return "Wi-Fi"
+    return "קווי"
+
+NET_TYPE = detect_net_type()
+help_requested = False
+help_ticket_id = ""
+help_seq = 0
+broadcast_active_flag = False
+sos_challenge = str(int(time.time()) % 8999 + 1000)
+used_sos, seen_cmd_ids = set(), set()
+cmd_lock = threading.Lock()
+last_msg_text = ""
+last_msg_time = 0.0
+last_url_opened = ""
+last_url_time = 0.0
+
+class SYSTEM_POWER_STATUS(ctypes.Structure):
+    _fields_ = [("ACLineStatus", ctypes.c_byte), ("BatteryFlag", ctypes.c_byte), ("BatteryLifePercent", ctypes.c_byte), ("SystemStatusFlag", ctypes.c_byte), ("BatteryLifeTime", ctypes.c_ulong), ("BatteryFullLifeTime", ctypes.c_ulong)]
+
+def get_battery_pct():
+    try:
+        st = SYSTEM_POWER_STATUS()
+        if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(st)):
+            p = int(st.BatteryLifePercent)
+            if 0 <= p <= 100: return p
+    except Exception: pass
+    return 100
+
+def compute_sos_pin(ch):
+    h = 0
+    for c in f"{ch}-ICAD-SOS": h = (h * 31 + ord(c)) % 900000
+    return str(100000 + h)
+
+def get_active_window_title():
+    try:
+        hwnd = ctypes.windll.user32.GetForegroundWindow()
+        ln = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
+        buf = ctypes.create_unicode_buffer(ln + 1)
+        ctypes.windll.user32.GetWindowTextW(hwnd, buf, ln + 1)
+        return buf.value.strip() or "שולחן עבודה"
+    except Exception: return "שולחן עבודה"
+
+def capture_screen_b64(w=128, h=72):
+    if not HAS_PIL: return ""
+    try:
+        img = ImageGrab.grab().resize((w, h), Image.Resampling.BILINEAR)
+        buf = io.BytesIO(); img.save(buf, format="PNG", optimize=True)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception: return ""
+
+_thumb_lock = threading.Lock()
+_thumb_cache = {"t": 0.0, "v": ""}
+def cached_thumb():
+    # תמונה אחת לכל 1.5 שניות גם אם המורה שואל הרבה פעמים
+    with _thumb_lock:
+        if time.time() - _thumb_cache["t"] > 1.5:
+            _thumb_cache["v"] = capture_screen_b64(128, 72); _thumb_cache["t"] = time.time()
+        return _thumb_cache["v"]
+
+def show_taskbar(visible=True):
+    try:
+        u32 = ctypes.windll.user32
+        for c in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"]:
+            h = u32.FindWindowW(c, None)
+            if h: u32.ShowWindow(h, 5 if visible else 0)
+    except Exception: pass
+
+cmd_queue = queue.Queue()
+tx_queue = queue.Queue()
+tcp_pool = ThreadPoolExecutor(max_workers=8)
+overlay_lock = None
+broadcast_win = None
+broadcast_lbl = None
+pairing_badge_win = None
+active_msg_win = None
+active_name_win = None
+minimized_hwnds = []
+
+def _exam_ended(reason):
+    send_instant_status_ping()
+
+exam_guard = ExamGuard(DATA_DIR, on_end=_exam_ended)
+
+udp_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try: udp_tx.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+except Exception: pass
+
+def build_status_dict(include_thumb=True):
+    return {
+        "type": "telemetry", "role": "student", "version": AGENT_VERSION,
+        "school_symbol": SCHOOL_SYMBOL, "school_name": SCHOOL_NAME,
+        "computer": COMPUTER_NAME, "lan_ip": MY_LAN_IP, "net_type": NET_TYPE,
+        "student_name": student_name, "name_locked": name_locked,
+        "help_requested": help_requested, "help_ticket_id": help_ticket_id, "help_seq": help_seq,
+        "battery": get_battery_pct(), "classes": assigned_classes,
+        "active_window": get_active_window_title(),
+        "is_locked": overlay_lock is not None, "exam_mode": exam_guard.active,
+        "lic_mark": lic_mark, "lic_valid": is_license_valid(),
+        "thumb_b64": cached_thumb() if include_thumb else "",
+        "ts": time.time()
+    }
+
+def start_student_tcp_server():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        # בכוונה בלי SO_REUSEADDR: ב-Windows הוא מאפשר לגנוב פורט מתוכנה אחרת
+        s.bind(("0.0.0.0", CTRL_PORT))
+        s.listen(20)
+    except Exception:
+        return
+    def _handle_client(c_sock, c_ip):
+        try:
+            c_sock.settimeout(3.5)
+            data = recv_all(c_sock).decode("utf-8", errors="ignore")
+            if data: handle_incoming(data, c_ip)
+            c_sock.sendall(json.dumps(build_status_dict(include_thumb=True), ensure_ascii=False).encode("utf-8"))
+        except Exception: pass
+        finally:
+            try: c_sock.close()
+            except Exception: pass
+    def _accept_loop():
+        while True:
+            try:
+                conn, addr = s.accept()
+                threading.Thread(target=_handle_client, args=(conn, addr[0]), daemon=True).start()
+            except Exception:
+                time.sleep(0.2)
+    threading.Thread(target=_accept_loop, daemon=True).start()
+
+def _push_to_teacher(host, raw_bytes):
+    resp = tcp_exchange(host, raw_bytes, 1.0)
+    if resp: handle_incoming(resp, host)
+
+def tx_worker_loop():
+    global MY_LAN_IP, NET_TYPE
+    last_cloud_ts = 0.0
+    last_net_ts = time.time()
+    while True:
+        try:
+            pkt, urgent_cloud = tx_queue.get(timeout=2.2)
+        except Exception:
+            pkt = build_status_dict(include_thumb=True)
+            urgent_cloud = False
+
+        now = time.time()
+        if now - last_net_ts > 30:
+            last_net_ts = now
+            MY_LAN_IP = get_my_lan_ip(); NET_TYPE = detect_net_type()
+            pkt["lan_ip"] = MY_LAN_IP; pkt["net_type"] = NET_TYPE
+
+        raw_bytes = json.dumps(pkt, ensure_ascii=False).encode("utf-8")
+
+        if len(raw_bytes) < 60000:
+            for dst in (broadcast_targets() | set(known_teachers)):
+                try: udp_tx.sendto(raw_bytes, (dst, UDP_TEACHER_PORT))
+                except Exception: pass
+
+        for thost in list(known_teachers):
+            if thost not in ("255.255.255.255", "127.0.0.1"):
+                tcp_pool.submit(_push_to_teacher, thost, raw_bytes)
+
+        now = time.time()
+        if urgent_cloud or (now - last_cloud_ts >= 6.8):
+            last_cloud_ts = now
+            try:
+                cloud_pkt = dict(pkt)
+                cloud_pkt["thumb_b64"] = capture_screen_b64(84, 48)
+                req = urllib.request.Request(f"https://ntfy.sh/{cloud_room('telemetry')}", data=wrap_cloud_msg(cloud_pkt), method="POST", headers=PLAIN_HEADERS)
+                urllib.request.urlopen(req, timeout=3.5, context=_ssl_ctx).read()
+            except Exception: pass
+
+def cloud_command_poll_loop():
+    seen_ids = set()
+    while True:
+        for room in cloud_rooms("commands"):
+            try:
+                url = f"https://ntfy.sh/{room}/json?poll=1&since=20s"
+                req = urllib.request.Request(url, headers=PLAIN_HEADERS)
+                lines = urllib.request.urlopen(req, timeout=4.5, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines()
+                for ln in lines:
+                    if not ln.strip(): continue
+                    ev = json.loads(ln)
+                    eid = ev.get("id")
+                    if eid and eid not in seen_ids:
+                        seen_ids.add(eid)
+                        m = unwrap_cloud_msg(ev.get("message", ""))
+                        if m: handle_incoming(m)
+            except Exception: pass
+        if len(seen_ids) > 4000: seen_ids.clear()
+        time.sleep(5.5)
+
+def send_to_teacher(payload, urgent=True):
+    payload["lan_ip"] = MY_LAN_IP
+    payload["computer"] = COMPUTER_NAME
+    try: tx_queue.put_nowait((payload, urgent))
+    except Exception: pass
+
+def send_instant_status_ping():
+    send_to_teacher(build_status_dict(include_thumb=False), urgent=True)
+
+def start_strict_exam(url, minutes=90, allow_extra=""):
+    if not is_license_valid(): return
+    exam_guard.start(url, minutes, allow_extra)
+
+def stop_strict_exam():
+    if exam_guard.active:
+        exam_guard.stop("teacher")
+
+def update_teacher_broadcast_frame(img_b64):
+    global broadcast_win, broadcast_lbl
+    if not broadcast_active_flag or not is_license_valid(): return
+    if broadcast_win is None:
+        broadcast_win = tk.Toplevel(root)
+        broadcast_win.overrideredirect(True); broadcast_win.attributes("-topmost", True)
+        sw, sh = broadcast_win.winfo_screenwidth(), broadcast_win.winfo_screenheight()
+        broadcast_win.geometry(f"{sw}x{sh}+0+0"); broadcast_win.configure(bg="#0f172a")
+        tk.Label(broadcast_win, text="📺 שידור חי ממסך המורה (iCademiA)", fg="white", bg="#0284c7", font=("Arial", 14, "bold"), pady=6).pack(fill=tk.X)
+        broadcast_lbl = tk.Label(broadcast_win, bg="#0f172a"); broadcast_lbl.pack(fill=tk.BOTH, expand=True)
+    if img_b64 and broadcast_lbl is not None:
+        try: p = tk.PhotoImage(data=img_b64); broadcast_lbl.config(image=p); broadcast_lbl.image = p
+        except Exception: pass
+
+def stop_teacher_broadcast_view():
+    global broadcast_win, broadcast_lbl, broadcast_active_flag
+    broadcast_active_flag = False
+    if broadcast_win is not None:
+        try: broadcast_win.destroy()
+        except Exception: pass
+        broadcast_win = None; broadcast_lbl = None
+
+def show_lock():
+    global overlay_lock, sos_challenge
+    if not is_license_valid() or overlay_lock is not None: return
+    sos_challenge = str(int(time.time()) % 8999 + 1000)
+    overlay_lock = tk.Toplevel(root)
+    overlay_lock.overrideredirect(True); overlay_lock.attributes("-topmost", True)
+    sw, sh = overlay_lock.winfo_screenwidth(), overlay_lock.winfo_screenheight()
+    vx, vy = 0, 0
+    try:                                   # כל המסכים (גם מסך שני / מקרן), לא רק הראשי
+        u = ctypes.windll.user32
+        vx, vy, vw, vh = u.GetSystemMetrics(76), u.GetSystemMetrics(77), u.GetSystemMetrics(78), u.GetSystemMetrics(79)
+        if vw > 0 and vh > 0: sw, sh = vw, vh
+    except Exception: pass
+    overlay_lock.geometry(f"{sw}x{sh}+{vx}+{vy}"); overlay_lock.configure(bg="#0f172a")
+    try: overlay_lock.focus_force()
+    except Exception: pass
+    f = tk.Frame(overlay_lock, bg="#0f172a"); f.place(relx=0.5, rely=0.5, anchor="center")
+    tk.Label(f, text=f"iCademiA – {SCHOOL_NAME}", fg="#38bdf8", bg="#0f172a", font=("Arial", 22, "bold")).pack(pady=8)
+    tk.Label(f, text="עיניים למורה\nהמסך נעול כעת", fg="white", bg="#0f172a", font=("Arial", 42, "bold")).pack(pady=12)
+    sf = tk.Frame(f, bg="#1e293b", padx=16, pady=12); sf.pack(pady=18)
+    tk.Label(sf, text=f"קוד אתגר SOS: {sos_challenge}", fg="#fbbf24", bg="#1e293b", font=("Arial", 12, "bold")).pack(pady=4)
+    ent = tk.Entry(sf, font=("Arial", 13), justify="center", width=16); ent.pack(pady=4)
+    def try_sos():
+        c = ent.get().strip()
+        if c == compute_sos_pin(sos_challenge) and c not in used_sos:
+            used_sos.add(c); hide_lock()
+    tk.Button(sf, text="🆘 שחרר בקוד SOS", bg="#ea580c", fg="white", font=("Arial", 10, "bold"), command=try_sos).pack(pady=4)
+
+def hide_lock():
+    global overlay_lock
+    if overlay_lock is not None:
+        try: overlay_lock.destroy()
+        except Exception: pass
+        overlay_lock = None
+
+def show_pairing_badge(num):
+    global pairing_badge_win
+    hide_pairing_badge()
+    w = tk.Toplevel(root); pairing_badge_win = w
+    w.overrideredirect(True); w.attributes("-topmost", True)
+    w.geometry("210x210+50+50"); w.configure(bg="#0f172a", highlightbackground="#fbbf24", highlightthickness=3)
+    tk.Label(w, text="עמדת תלמיד מס'", fg="#e2e8f0", bg="#0f172a", font=("Arial", 12, "bold")).pack(pady=8)
+    tk.Label(w, text=str(num), fg="#fbbf24", bg="#0f172a", font=("Arial", 54, "bold")).pack()
+    tk.Label(w, text=COMPUTER_NAME, fg="#94a3b8", bg="#0f172a", font=("Arial", 9)).pack(pady=4)
+    tk.Button(w, text="✕ סגור", bg="#334155", fg="white", font=("Arial", 9, "bold"), bd=0, command=hide_pairing_badge).pack(pady=4)
+
+def hide_pairing_badge():
+    global pairing_badge_win
+    if pairing_badge_win is not None:
+        try: pairing_badge_win.destroy()
+        except Exception: pass
+        pairing_badge_win = None
+
+def open_name_input_dialog(force=False):
+    global active_name_win
+    if name_locked and not force:
+        messagebox.showinfo("שם נעול", f"השם שלך ({student_name}) ננעל לעריכה ע\"י המורה.")
+        return
+    if active_name_win is not None:
+        try:
+            if active_name_win.winfo_exists(): active_name_win.lift(); return
+        except Exception: pass
+    w = tk.Toplevel(root); active_name_win = w
+    w.title("פרטי תלמיד ושיוך לכיתה"); w.attributes("-topmost", True); w.geometry("380x280+350+210"); w.configure(bg="#ffffff")
+    tk.Label(w, text=f"{SCHOOL_NAME} ({SCHOOL_SYMBOL})", fg="#0369a1", bg="#f0f9ff", font=("Arial", 10, "bold")).pack(fill=tk.X, pady=4)
+    tk.Label(w, text="שם מלא של התלמיד:", fg="#475569", bg="#ffffff", font=("Arial", 10, "bold")).pack(pady=4)
+    e = tk.Entry(w, font=("Arial", 12), justify="center", width=24); e.insert(0, student_name); e.pack(pady=2)
+    cf = tk.Frame(w, bg="#ffffff"); cf.pack(pady=6)
+    g_var, n_var = tk.StringVar(value="ח"), tk.StringVar(value="1")
+    ttk.Combobox(cf, textvariable=n_var, values=[str(i) for i in range(1,15)], width=5, state="readonly").pack(side=tk.LEFT, padx=4)
+    ttk.Combobox(cf, textvariable=g_var, values=["ה","ו","ז","ח","ט","י","יא","יב"], width=5, state="readonly").pack(side=tk.LEFT, padx=4)
+    def sv():
+        global student_name, active_name_win
+        val = e.get().strip()
+        if val:
+            student_name = val
+            c_ch = f"כיתה {g_var.get()}{n_var.get()}"
+            if c_ch not in assigned_classes:
+                assigned_classes.append(c_ch)
+                open(CLASSES_FILE, "w", encoding="utf-8").write(json.dumps(assigned_classes, ensure_ascii=False))
+            open(NAME_FILE, "w", encoding="utf-8").write(student_name)
+        update_pill(); active_name_win = None; w.destroy()
+        send_instant_status_ping()
+    tk.Button(w, text="✅ שמור פרטים", bg="#0284c7", fg="white", font=("Arial", 11, "bold"), width=20, command=sv).pack(pady=10)
+
+def open_teacher_message_popup(text):
+    global active_msg_win, last_msg_text, last_msg_time
+    if not is_license_valid(): return
+    now = time.time()
+    if text == last_msg_text and (now - last_msg_time) < 4.0:
+        return
+    last_msg_text = text
+    last_msg_time = now
+    if active_msg_win is not None:
+        try:
+            if active_msg_win.winfo_exists(): active_msg_win.destroy()
+        except Exception: pass
+    w = tk.Toplevel(root); active_msg_win = w
+    w.title("הודעה מהמורה"); w.attributes("-topmost", True); w.geometry("420x240+350+240"); w.configure(bg="#ffffff")
+    tk.Label(w, text="📩 הודעה מהמורה:", fg="#0284c7", bg="#ffffff", font=("Arial", 13, "bold")).pack(pady=8)
+    tk.Label(w, text=text, fg="#0f172a", bg="#f1f5f9", font=("Arial", 12), wraplength=380, padx=12, pady=10).pack(pady=4, fill=tk.X, padx=15)
+    rep = tk.Entry(w, font=("Arial", 11), justify="right"); rep.pack(fill=tk.X, padx=20, pady=6)
+    def send_rep():
+        global active_msg_win
+        if rep.get().strip():
+            send_to_teacher({"type": "student_chat", "msg_id": f"{COMPUTER_NAME}-{int(time.time()*1000)}", "computer": COMPUTER_NAME, "student_name": student_name or COMPUTER_NAME, "text": rep.get().strip()}, urgent=True)
+        active_msg_win = None; w.destroy()
+    tk.Button(w, text="שלח תגובה למורה", bg="#10b981", fg="white", font=("Arial", 10, "bold"), command=send_rep).pack(pady=6)
+
+def _remember_teacher(ip):
+    if ip and ip not in ("127.0.0.1", "0.0.0.0", "255.255.255.255") and ip not in known_teachers:
+        known_teachers.add(ip)
+        try: open(TEACHER_HOSTS_FILE, "w", encoding="utf-8").write(json.dumps(list(known_teachers)))
+        except Exception: pass
+
+def handle_incoming(raw_str, sender_ip=None):
+    global SCHOOL_NAME, SCHOOL_SYMBOL, student_name, name_locked, pill_hidden, help_requested, help_ticket_id, help_seq, broadcast_active_flag, lic_mark, last_url_opened, last_url_time
+    try: payload = json.loads(raw_str)
+    except Exception: return
+    if not isinstance(payload, dict): return
+
+    # מורים נלמדים רק מהודעות שנראות כמו הודעת מורה (לא מכל מי שנוקש על הפורט)
+    if payload.get("teacher_ip") or payload.get("command"):
+        _remember_teacher(sender_ip)
+    for k_host in (payload.get("teacher_ip"), payload.get("teacher_host")):
+        _remember_teacher(k_host)
+
+    # סמל מוסד: אם לא הוגדר אצל התלמיד – מאמצים את הסמל שהמורה הזין (ונשמר). בלי ברירת מחדל קבועה.
+    _psym = str(payload.get("school_symbol") or "")
+    if not SCHOOL_SYMBOL and _psym and payload.get("role") != "student" and (payload.get("teacher_ip") or payload.get("command")):
+        SCHOOL_SYMBOL = _psym
+        try: open(SCHOOL_SYMBOL_FILE, "w", encoding="utf-8").write(SCHOOL_SYMBOL)
+        except Exception: pass
+
+    if payload.get("role") == "teacher" and payload.get("type") == "telemetry":
+        return
+    if payload.get("command") == "PING_STUDENT":
+        send_instant_status_ping()
+        return
+
+    c0 = payload.get("command")
+    if c0 == "LICENSE_STATE":      # פרוטוקול ישן – מתעלמים (הרישוי עבר לטוקנים חתומים)
+        return
+
+    if c0 == "LICENSE_TOKEN":      # רישיון חתום מהאדמין (דרך המורה/ענן) – מתלבש על הקיים אם serial גבוה יותר
+        ok, _ = LIC.offer(payload.get("token", ""))
+        if ok:
+            if not is_license_valid(): cmd_queue.put(("UNLOCK", None))
+            cmd_queue.put(("UPDATE_PILL", None)); send_instant_status_ping()
+        return
+
+    if c0 == "LICENSE_MARK":       # "סימון" מושב: המורה מודיע שהמחשב הזה נספר ברישיון שלו
+        tgt = payload.get("targets")
+        if isinstance(tgt, list) and COMPUTER_NAME not in tgt and "ALL" not in tgt: return
+        tok = payload.get("token", "")
+        if tok: LIC.offer(tok)
+        m = {"id": str(payload.get("id", "")), "sym": str(payload.get("sym", "")), "ts": float(payload.get("ts", time.time())), "teacher": sender_ip or ""}
+        if m["sym"] and m["sym"] == str(SCHOOL_SYMBOL):
+            lic_mark = m; save_mark()
+            cmd_queue.put(("UPDATE_PILL", None)); send_instant_status_ping()
+        return
+
+    if c0 == "LICENSE_UNMARK":
+        tgt = payload.get("targets")
+        if isinstance(tgt, list) and COMPUTER_NAME in tgt:
+            lic_mark = None; save_mark(); send_instant_status_ping()
+        return
+
+    if c0 == "UPDATE_AVAILABLE":   # הודעת עדכון חתומה; האימות נעשה מול המפתח הציבורי המוטבע
+        threading.Thread(target=student_update_worker, args=(payload.get("manifest"), payload.get("relay") or sender_ip), daemon=True).start()
+        return
+
+    if c0 == "OTA_UPDATE":         # "בדוק עדכון עכשיו"
+        if payload.get("target_role") in ("student", "both", None):
+            sym = payload.get("school_symbol")
+            if not sym or not SCHOOL_SYMBOL or str(sym) == str(SCHOOL_SYMBOL):
+                threading.Thread(target=student_update_worker, args=(None, None), daemon=True).start()
+        return
+
+    if payload.get("target_role") == "teacher": return
+    if payload.get("school_symbol") and SCHOOL_SYMBOL and str(payload.get("school_symbol")) != str(SCHOOL_SYMBOL):
+        return
+    if payload.get("school_name"):
+        SCHOOL_NAME = payload.get("school_name")
+        try: open(SCHOOL_NAME_FILE, "w", encoding="utf-8").write(SCHOOL_NAME)
+        except Exception: pass
+
+    cid = payload.get("cmd_id")
+    # מניעת "הפעלה חוזרת" של פקודה ישנה (למשל LOCK שנשארה בתשובת המורה)
+    if cid and payload.get("ts") and abs(time.time() - float(payload.get("ts"))) > 300:
+        return
+    if cid and payload.get("command") != "TEACHER_SCREEN_FRAME":
+        with cmd_lock:
+            if cid in seen_cmd_ids:
+                return
+            seen_cmd_ids.add(cid)
+
+    cmd = payload.get("command")
+    targets = payload.get("targets")
+    if isinstance(targets, list) and COMPUTER_NAME not in targets and "ALL" not in targets: return
+
+    if not is_license_valid():
+        if cmd in ("UNLOCK", "EXIT_EXAM", "STOP_TEACHER_BROADCAST", "CLEAR_HELP"): cmd_queue.put(("UNLOCK", None))
+        return
+
+    if cmd == "LOCK": cmd_queue.put(("LOCK", None))
+    elif cmd == "UNLOCK": cmd_queue.put(("UNLOCK", None))
+    elif cmd == "START_TEACHER_BROADCAST": broadcast_active_flag = True
+    elif cmd == "TEACHER_SCREEN_FRAME":
+        if broadcast_active_flag: cmd_queue.put(("BROADCAST_FRAME", payload.get("image_b64", "")))
+    elif cmd == "STOP_TEACHER_BROADCAST":
+        broadcast_active_flag = False
+        cmd_queue.put(("STOP_BROADCAST", None))
+    elif cmd == "HIDE_PILL":
+        pill_hidden = True
+        try: open(PILL_HIDE_FILE, "w", encoding="utf-8").write("1")
+        except Exception: pass
+        cmd_queue.put(("UPDATE_PILL", None))
+    elif cmd == "SHOW_PILL":
+        pill_hidden = False
+        try: open(PILL_HIDE_FILE, "w", encoding="utf-8").write("0")
+        except Exception: pass
+        cmd_queue.put(("UPDATE_PILL", None))
+    elif cmd == "CLEAR_HELP":
+        help_requested = False
+        help_ticket_id = ""
+        help_seq += 1
+        cmd_queue.put(("UPDATE_PILL", None))
+        send_instant_status_ping()
+    elif cmd == "SHOW_PAIRING":
+        num = payload.get("station_numbers", {}).get(COMPUTER_NAME)
+        if num is not None: cmd_queue.put(("SHOW_PAIRING", num))
+    elif cmd == "DISMISS_PAIRING": cmd_queue.put(("DISMISS_PAIRING", None))
+    elif cmd == "ASSIGN_CLASS":
+        nc = payload.get("class_name")
+        if nc and nc not in assigned_classes:
+            assigned_classes.append(nc)
+            open(CLASSES_FILE, "w", encoding="utf-8").write(json.dumps(assigned_classes, ensure_ascii=False))
+        cmd_queue.put(("DISMISS_PAIRING", None)); cmd_queue.put(("UPDATE_PILL", None))
+        send_instant_status_ping()
+    elif cmd == "UNASSIGN_CLASS":
+        rc = payload.get("class_name")
+        if rc in assigned_classes:
+            assigned_classes.remove(rc)
+            open(CLASSES_FILE, "w", encoding="utf-8").write(json.dumps(assigned_classes, ensure_ascii=False))
+        cmd_queue.put(("UPDATE_PILL", None))
+        send_instant_status_ping()
+    elif cmd == "ASK_NAME": cmd_queue.put(("ASK_NAME", False))
+    elif cmd == "SET_NAME":
+        if "student_name" in payload and payload.get("student_name").strip():
+            student_name = payload.get("student_name").strip()
+            open(NAME_FILE, "w", encoding="utf-8").write(student_name)
+        if "name_locked" in payload:
+            name_locked = bool(payload.get("name_locked"))
+            open(NAME_LOCK_FILE, "w", encoding="utf-8").write("1" if name_locked else "0")
+        cmd_queue.put(("UPDATE_PILL", None))
+        send_instant_status_ping()
+    elif cmd == "OPEN_URL" and payload.get("url"):
+        u = payload.get("url")
+        now_u = time.time()
+        with cmd_lock:
+            if u == last_url_opened and (now_u - last_url_time) < 4.0:
+                return
+            last_url_opened = u
+            last_url_time = now_u
+        webbrowser.open(u)
+    elif cmd == "START_EXAM" and payload.get("url"):
+        try: mins = int(payload.get("minutes", 90))
+        except Exception: mins = 90
+        cmd_queue.put(("START_EXAM", (payload.get("url"), mins, str(payload.get("allow", "")))))
+    elif cmd == "EXIT_EXAM": cmd_queue.put(("EXIT_EXAM", None))
+    elif cmd == "TEACHER_MSG" and payload.get("text"): cmd_queue.put(("TEACHER_MSG", payload.get("text")))
+    elif cmd == "REQUEST_SCREEN":
+        b64 = capture_screen_b64(480, 270)
+        if b64: send_to_teacher({"type": "screen_frame", "computer": COMPUTER_NAME, "image_b64": b64}, urgent=True)
+    elif cmd == "SHUTDOWN": run_hidden("shutdown /s /t 3")
+    elif cmd == "RESTART": run_hidden("shutdown /r /t 3")
+
+# ---------------------------------------------------------------------
+#  עדכון אוטומטי של סוכן התלמיד
+#   1. מורה (או URL) מודיע על גרסה חדשה → manifest חתום ב-Ed25519 מאומת מול המפתח המוטבע
+#   2. הקובץ יורד מהמורה (TCP 44557, בלי אינטרנט) ואם נכשל – מה-URL; מאומת SHA-256
+#   3. מוחלף רק כשהמחשב לא נעול / במבחן / בשידור, ע"י סקריפט נפרד שמפעיל מחדש
+# ---------------------------------------------------------------------
+UPD = core.UpdateClient(DATA_DIR, PUBKEY, APP_VERSION)
+UPDATE_URL_FILE = os.path.join(DATA_DIR, "update_url.txt")
+
+def _update_base():
+    return _read(UPDATE_URL_FILE, "") or UPDATE_URL
+
+def _relay_fetch(host, ver, role="student"):
+    def f(off, ln):
+        raw = json.dumps({"command": "FETCH_UPDATE", "role": role, "version": ver, "offset": off, "length": ln, "ts": time.time()}).encode("utf-8")
+        try:
+            cs = socket.create_connection((host, CTRL_PORT), timeout=3.0)
+            try:
+                cs.settimeout(25.0); cs.sendall(raw)
+                try: cs.shutdown(socket.SHUT_WR)
+                except Exception: pass
+                resp = recv_all(cs, 6 * 1024 * 1024).decode("utf-8", errors="ignore")
+            finally: cs.close()
+            d = json.loads(resp)
+            if d.get("ok"): return d["b64"], int(d["total"])
+        except Exception: pass
+        return None
+    def f_retry(off, ln):
+        for i in range(6):                      # המורה עמוס (הרבה תלמידים במקביל) – מנסים שוב עם השהיה אקראית
+            r = f(off, ln)
+            if r: return r
+            time.sleep(1.0 + random.random() * 3.0)
+        return None
+    return f_retry
+
+def student_update_worker(blob, relay_host):
+    """blob = manifest חתום מהמורה; None = בדיקה מול ה-URL."""
+    if not PUBKEY or TARGET_EXE is None or not UPD.try_begin(): return
+    try:
+        man = core.open_blob(blob, PUBKEY) if blob else None
+        base = _update_base()
+        if man is None and base: man = core.fetch_manifest(base, PUBKEY)
+        if not man or not UPD.newer(man, "student"): return
+        ok = UPD.staged_ok(man, "student")
+        if not ok and relay_host:
+            time.sleep(random.random() * 20)    # פיזור עומס: לא כל הכיתה מושכת באותה שנייה
+            ok = UPD.stage_from_relay(man, "student", _relay_fetch(relay_host, man["version"]), chunk=512 * 1024)
+        if not ok and base:
+            ok = UPD.stage_from_base(man, "student", base)
+        if not ok: return
+        try_apply_staged()
+    except Exception: pass
+    finally: UPD.end()
+
+def system_idle_for_update():
+    return overlay_lock is None and not exam_guard.active and broadcast_win is None and not broadcast_active_flag
+
+def try_apply_staged():
+    st = UPD.best_staged("student")
+    if not st or TARGET_EXE is None or not system_idle_for_update(): return False
+    if not UPD.may_apply(st[0]): return False
+    core.apply_update_and_exit(st[1], TARGET_EXE)   # לא חוזר
+    return True
+
+def update_poll_loop():
+    time.sleep(45)
+    UPD.cleanup(keep_roles=())
+    last_poll = 0.0
+    while True:
+        try:
+            if time.time() - last_poll > 3 * 3600 and _update_base():
+                last_poll = time.time()
+                student_update_worker(None, None)
+            else:
+                try_apply_staged()          # אם משהו ממתין (נדחה בגלל נעילה/מבחן)
+        except Exception: pass
+        time.sleep(30)
+
+_lock_tick = [0]
+def keep_lock_on_top():
+    """מסך נעול חייב להישאר מעל הכל: מרים אותו מחדש כל ~0.5 שנ' (אם משהו קפץ מעליו)."""
+    if overlay_lock is None: return
+    _lock_tick[0] += 1
+    if _lock_tick[0] % 3: return
+    try:
+        overlay_lock.attributes("-topmost", True); overlay_lock.lift()
+        if _lock_tick[0] % 12 == 0: overlay_lock.focus_force()
+    except Exception: pass
+
+def process_gui():
+    keep_lock_on_top()
+    if not is_license_valid() and (overlay_lock is not None or exam_guard.active or broadcast_win is not None):
+        hide_lock(); stop_strict_exam(); stop_teacher_broadcast_view(); update_pill()
+    while not cmd_queue.empty():
+        act, d = cmd_queue.get()
+        try:
+            if act == "LOCK": show_lock()
+            elif act == "UNLOCK": hide_lock(); stop_strict_exam(); stop_teacher_broadcast_view()
+            elif act == "BROADCAST_FRAME": update_teacher_broadcast_frame(d)
+            elif act == "STOP_BROADCAST": stop_teacher_broadcast_view()
+            elif act == "SHOW_PAIRING": show_pairing_badge(d)
+            elif act == "DISMISS_PAIRING": hide_pairing_badge()
+            elif act == "ASK_NAME": open_name_input_dialog(d)
+            elif act == "UPDATE_PILL": update_pill()
+            elif act == "START_EXAM": start_strict_exam(*d)
+            elif act == "EXIT_EXAM": stop_strict_exam()
+            elif act == "TEACHER_MSG": open_teacher_message_popup(d)
+        except Exception: pass
+    root.after(150, process_gui)
+
+def udp_listener():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("0.0.0.0", UDP_STUDENT_PORT))
+        while True:
+            data, addr = s.recvfrom(65500)
+            try: handle_incoming(data.decode("utf-8"), addr[0])
+            except Exception: pass
+    except Exception: pass
+
+def toggle_help_btn():
+    global help_requested, help_ticket_id, help_seq
+    help_seq += 1
+    help_requested = not help_requested
+    if help_requested:
+        help_ticket_id = f"HT-{COMPUTER_NAME}-{int(time.time()*1000)}"
+    else:
+        help_ticket_id = ""
+    update_pill()
+    send_instant_status_ping()
+    if help_requested:
+        send_to_teacher({"type": "student_chat", "msg_id": f"HELP-{COMPUTER_NAME}-{int(time.time()*1000)}", "help_ticket_id": help_ticket_id, "help_seq": help_seq, "computer": COMPUTER_NAME, "student_name": student_name or COMPUTER_NAME, "text": "✋ מבקש/ת עזרה מהמורה!"}, urgent=True)
+    else:
+        send_to_teacher({"type": "student_chat", "msg_id": f"UNHELP-{COMPUTER_NAME}-{int(time.time()*1000)}", "help_ticket_id": "", "help_seq": help_seq, "computer": COMPUTER_NAME, "student_name": student_name or COMPUTER_NAME, "text": "ביטל/ה את בקשת העזרה"}, urgent=True)
+
+def set_pill_collapsed(v):
+    """מזעור התגית לנקודה קטנה בפינה (לחיצה עליה מרחיבה חזרה)."""
+    global pill_collapsed
+    pill_collapsed = bool(v)
+    try: open(PILL_COLLAPSE_FILE, "w", encoding="utf-8").write("1" if pill_collapsed else "0")
+    except Exception: pass
+    destroy_pill_window(); update_pill()
+
+def hide_pill_manually():
+    global pill_hidden
+    pill_hidden = True
+    try: open(PILL_HIDE_FILE, "w", encoding="utf-8").write("1")
+    except Exception: pass
+    root.after(15, destroy_pill_window)
+
+def hotkey_watcher():
+    global pill_hidden
+    u32 = ctypes.windll.user32
+    while True:
+        try:
+            if (u32.GetAsyncKeyState(0x11) & 0x8000) and (u32.GetAsyncKeyState(0x12) & 0x8000) and (u32.GetAsyncKeyState(0x49) & 0x8000):
+                pill_hidden = not pill_hidden
+                try: open(PILL_HIDE_FILE, "w", encoding="utf-8").write("1" if pill_hidden else "0")
+                except Exception: pass
+                cmd_queue.put(("UPDATE_PILL", None))
+                time.sleep(0.8)
+        except Exception: pass
+        time.sleep(0.18)
+
+root = tk.Tk(); root.withdraw()
+sw_init, sh_init = root.winfo_screenwidth(), root.winfo_screenheight()
+PILL_W, PILL_H = 510, 32
+PILL_X, PILL_Y = max(10, sw_init - 525), max(10, sh_init - 82)
+pill = None
+pill_lbl = None
+help_btn = None
+mini_btn = None
+MINI_W, MINI_H = 64, 28
+
+def destroy_pill_window():
+    global pill, pill_lbl, help_btn, mini_btn
+    if pill is not None:
+        w_ref = pill
+        pill = None; pill_lbl = None; help_btn = None; mini_btn = None
+        try:
+            for ch in w_ref.winfo_children(): ch.destroy()
+        except Exception: pass
+        try:
+            w_ref.attributes("-topmost", False)
+            w_ref.attributes("-alpha", 0.0)
+            w_ref.geometry("1x1+-9999+-9999")
+            w_ref.withdraw()
+            w_ref.update_idletasks()
+            w_ref.destroy()
+        except Exception: pass
+
+def create_pill_window():
+    global pill, pill_lbl, help_btn, mini_btn
+    pw, ph = (MINI_W, MINI_H) if pill_collapsed else (PILL_W, PILL_H)
+    px = (sw_init - MINI_W - 14) if pill_collapsed else PILL_X
+    if pill is not None:
+        try:
+            if pill.winfo_exists():
+                pill.deiconify()
+                pill.attributes("-alpha", 0.96)
+                pill.attributes("-topmost", True)
+                pill.geometry(f"{pw}x{ph}+{px}+{PILL_Y}")
+                return
+        except Exception: pass
+    if pill_collapsed:
+        pill = tk.Toplevel(root)
+        pill.overrideredirect(True); pill.attributes("-topmost", True); pill.attributes("-alpha", 0.92)
+        pill.geometry(f"{pw}x{ph}+{px}+{PILL_Y}")
+        pill.configure(bg="#ffffff", highlightbackground="#0284c7", highlightthickness=2)
+        mini_btn = tk.Button(pill, text="🟢 iC", bg="#ffffff", fg="#0f172a", font=("Segoe UI", 8, "bold"), bd=0, command=lambda: set_pill_collapsed(False))
+        mini_btn.pack(fill=tk.BOTH, expand=True)
+        return
+    pill = tk.Toplevel(root)
+    pill.overrideredirect(True)
+    pill.attributes("-topmost", True)
+    pill.attributes("-alpha", 0.96)
+    pill.geometry(f"{PILL_W}x{PILL_H}+{PILL_X}+{PILL_Y}")
+    pill.configure(bg="#ffffff", highlightbackground="#0284c7", highlightthickness=2)
+    pill_lbl = tk.Label(pill, text="", fg="#0f172a", bg="#ffffff", font=("Segoe UI", 8, "bold"))
+    pill_lbl.pack(side=tk.RIGHT, padx=6)
+    tk.Button(pill, text="✕ הסתר", bg="#f1f5f9", fg="#475569", font=("Segoe UI", 8, "bold"), bd=0, padx=5, command=hide_pill_manually).pack(side=tk.LEFT, padx=3, pady=3)
+    tk.Button(pill, text="— מזער", bg="#e2e8f0", fg="#334155", font=("Segoe UI", 8, "bold"), bd=0, padx=5, command=lambda: set_pill_collapsed(True)).pack(side=tk.LEFT, padx=2, pady=3)
+    help_btn = tk.Button(pill, text="✋ עזרה", bg="#f59e0b", fg="white", font=("Segoe UI", 8, "bold"), bd=0, padx=6, command=toggle_help_btn)
+    help_btn.pack(side=tk.LEFT, padx=2, pady=3)
+    tk.Button(pill, text="פרטים", bg="#e0f2fe", fg="#0369a1", font=("Segoe UI", 8, "bold"), bd=0, padx=6, command=lambda: open_name_input_dialog(False)).pack(side=tk.LEFT, padx=2, pady=3)
+
+def update_pill():
+    if pill_hidden:
+        destroy_pill_window()
+        return
+    create_pill_window()
+    disp = student_name if student_name else COMPUTER_NAME
+    lk = " 🔒" if name_locked else ""
+    dot = "🟢" if is_license_valid() else "🔴"
+    if mini_btn is not None:
+        mini_btn.config(text=("✋ iC" if help_requested else f"{dot} iC"), bg="#fde68a" if help_requested else "#ffffff")
+    if pill_lbl is not None:
+        pill_lbl.config(text=f"{dot} iCademiA v{AGENT_VERSION} | {disp}{lk} ({COMPUTER_NAME}) | { ','.join(assigned_classes) }")
+    if help_btn is not None:
+        help_btn.config(text="✋ בטל עזרה" if help_requested else "✋ עזרה", bg="#dc2626" if help_requested else "#f59e0b")
+
+update_pill()
+start_student_tcp_server()
+threading.Thread(target=udp_listener, daemon=True).start()
+threading.Thread(target=tx_worker_loop, daemon=True).start()
+threading.Thread(target=cloud_command_poll_loop, daemon=True).start()
+threading.Thread(target=hotkey_watcher, daemon=True).start()
+threading.Thread(target=update_poll_loop, daemon=True).start()
+lock_hook = KeyHook(lambda: overlay_lock is not None, blocker=lock_key_blocked)
+try: lock_hook.start()
+except Exception: pass
+try: exam_guard.resume_if_needed()
+except Exception: pass
+root.after(150, process_gui)
+root.mainloop()

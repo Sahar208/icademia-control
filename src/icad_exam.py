@@ -1,0 +1,571 @@
+# -*- coding: utf-8 -*-
+"""
+icad_exam – נעילת מבחן אמיתית (Windows).  שכבות הגנה:
+  1. Hook מקלדת ברמה נמוכה: חוסם Win, Alt+Tab, Alt+F4, Ctrl+W/T/N, F11/F12, Ctrl+Shift+Esc ועוד
+  2. מדיניות משתמש ברישום: ביטול Task Manager / נעילת תחנה / Logoff (נשחזר בסיום, גם אחרי קריסה/אתחול)
+  3. שמירת מצב לדיסק – אם התלמיד מאתחל את המחשב, המבחן ממשיך מיד עם עליית הסוכן
+  4. Edge בפרופיל ייעודי + פורט דיבוג מקומי: כל לשונית שמחוץ לדומיינים המותרים נסגרת אוטומטית
+  5. שומר חלונות: כל חלון אחר ממוזער, חלונות דפדפן נוספים נסגרים, חלון המבחן תמיד בחזית ו-TOPMOST
+  6. מגבלת זמן (שחרור אוטומטי) – כדי שמבחן לא יישאר תקוע אם נפלה הרשת
+"""
+import ctypes, json, os, re, shutil, socket, subprocess, threading, time, urllib.parse, urllib.request
+
+try:
+    import ctypes.wintypes as wt
+except Exception:
+    wt = None
+try:
+    import winreg
+except Exception:
+    winreg = None
+
+NO_WIN = 0x08000000
+IS_WIN = hasattr(ctypes, "WinDLL") and wt is not None
+
+# ---------------------------------------------------------------------
+#  רשימת הדומיינים המותרים (לוגיקה טהורה – נבדקת גם מחוץ ל-Windows)
+# ---------------------------------------------------------------------
+GOOGLE_SUFFIXES = ("google.com", "forms.gle", "gstatic.com", "googleusercontent.com", "googleapis.com",
+                   "recaptcha.net", "gvt1.com", "goo.gl")
+_SECOND = {"co", "org", "gov", "ac", "net", "muni", "k12", "edu", "com"}
+
+def registrable(host):
+    parts = host.split(".")
+    if len(parts) >= 3 and len(parts[-1]) == 2 and parts[-2] in _SECOND:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:]) if len(parts) >= 2 else host
+
+def build_allow(url, extra=""):
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    allow = set()
+    if host:
+        allow.add(registrable(host))
+    if any(host == g or host.endswith("." + g) for g in GOOGLE_SUFFIXES):
+        allow.update(GOOGLE_SUFFIXES)
+    for e in re.split(r"[,\s;]+", extra or ""):
+        e = e.strip().lower()
+        if not e:
+            continue
+        if "//" in e:
+            e = urllib.parse.urlparse(e).hostname or ""
+        e = e.lstrip("*.").split("/")[0]
+        if e:
+            allow.add(e)
+    return allow
+
+def url_allowed(url, allow):
+    u = (url or "").strip().lower()
+    if u == "about:blank" or u.startswith("chrome-error://"):
+        return True
+    p = urllib.parse.urlparse(u)
+    if p.scheme not in ("http", "https"):
+        return False
+    h = p.hostname or ""
+    return any(h == s or h.endswith("." + s) for s in allow)
+
+# ---------------------------------------------------------------------
+#  חסימת מקשים (לוגיקה טהורה)
+# ---------------------------------------------------------------------
+def key_blocked(vk, alt, ctrl, shift):
+    if vk in (0x5B, 0x5C, 0x5D, 0x7A, 0x7B, 0x2C):          # Win, Win, Apps, F11, F12, PrintScreen
+        return True
+    if alt and vk in (0x09, 0x1B, 0x73, 0x20, 0x24):         # Alt+Tab / Esc / F4 / Space / Home
+        return True
+    if ctrl and alt and vk == 0x09:                           # Ctrl+Alt+Tab
+        return True
+    if ctrl and vk in (0x1B, 0x57, 0x73, 0x54, 0x4E, 0x4C, 0x45, 0x4B, 0x4F, 0x55, 0x48, 0x4A, 0x09, 0x21, 0x22, 0x53, 0x50):
+        return True                                           # Esc W F4 T N L E K O U H J Tab PgUp PgDn S P
+    if ctrl and shift and vk in (0x1B, 0x4E, 0x49, 0x4A, 0x43, 0x2E, 0x54, 0x42, 0x4F, 0x4D, 0x44, 0x57):
+        return True                                           # Esc N I J C Del T B O M D W
+    return False
+
+# ---------------------------------------------------------------------
+#  WinAPI
+# ---------------------------------------------------------------------
+if IS_WIN:
+    U = ctypes.WinDLL("user32", use_last_error=True)
+    K = ctypes.WinDLL("kernel32", use_last_error=True)
+    try:
+        DWM = ctypes.WinDLL("dwmapi")
+    except Exception:
+        DWM = None
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
+    HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+
+    class KBDLL(ctypes.Structure):
+        _fields_ = [("vkCode", wt.DWORD), ("scanCode", wt.DWORD), ("flags", wt.DWORD), ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+    U.GetForegroundWindow.restype = wt.HWND
+    U.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
+    U.FindWindowW.restype = wt.HWND
+    U.SetForegroundWindow.argtypes = [wt.HWND]
+    U.BringWindowToTop.argtypes = [wt.HWND]
+    U.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+    U.IsWindow.argtypes = [wt.HWND]
+    U.IsWindowVisible.argtypes = [wt.HWND]
+    U.IsIconic.argtypes = [wt.HWND]
+    U.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+    U.GetWindowThreadProcessId.restype = wt.DWORD
+    U.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+    U.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+    U.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    U.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+    U.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
+    U.EnumWindows.argtypes = [WNDENUMPROC, wt.LPARAM]
+    U.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wt.HINSTANCE, wt.DWORD]
+    U.SetWindowsHookExW.restype = wt.HHOOK
+    U.CallNextHookEx.argtypes = [wt.HHOOK, ctypes.c_int, wt.WPARAM, wt.LPARAM]
+    U.CallNextHookEx.restype = ctypes.c_ssize_t
+    U.UnhookWindowsHookEx.argtypes = [wt.HHOOK]
+    U.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
+    U.PostThreadMessageW.argtypes = [wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM]
+    U.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    U.GetSystemMetrics.argtypes = [ctypes.c_int]
+    K.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+    K.GetModuleHandleW.restype = wt.HMODULE
+    K.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    K.OpenProcess.restype = wt.HANDLE
+    K.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+    K.CloseHandle.argtypes = [wt.HANDLE]
+    K.GetCurrentThreadId.restype = wt.DWORD
+
+SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow"}
+BROWSER_EXES = ("msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe")
+
+def lock_key_blocked(vk, alt, ctrl, shift):
+    """חסימה קלה למסך 'החשך' (LOCK): רק יציאה/מעבר חלונות – ההקלדה בשדה ה-SOS נשארת תקינה."""
+    if vk in (0x5B, 0x5C, 0x5D):
+        return True
+    if alt and vk in (0x09, 0x1B, 0x73, 0x20):
+        return True
+    if ctrl and vk == 0x1B:
+        return True
+    if ctrl and shift and vk == 0x1B:
+        return True
+    return False
+
+class KeyHook:
+    def __init__(self, is_active, blocker=None):
+        self.blocker = blocker or key_blocked
+        self.is_active = is_active
+        self.thread = None
+        self.tid = 0
+        self.hook = None
+        self._proc = None
+        self.ready = threading.Event()
+
+    def alive(self):
+        return self.thread is not None and self.thread.is_alive() and self.hook is not None
+
+    def start(self):
+        if not IS_WIN or self.alive():
+            return
+        self.ready.clear()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        self.ready.wait(3)
+
+    def _run(self):
+        self.tid = K.GetCurrentThreadId()
+
+        def proc(nCode, wParam, lParam):
+            try:
+                if nCode == 0 and self.is_active():
+                    k = ctypes.cast(lParam, ctypes.POINTER(KBDLL)).contents
+                    if not (k.flags & 0x10):                      # מתעלם מקלט "מוזרק" (שלנו)
+                        alt = bool(k.flags & 0x20)
+                        ctrl = bool(U.GetAsyncKeyState(0x11) & 0x8000)
+                        shift = bool(U.GetAsyncKeyState(0x10) & 0x8000)
+                        if self.blocker(k.vkCode, alt, ctrl, shift):
+                            return 1
+            except Exception:
+                pass
+            return U.CallNextHookEx(None, nCode, wParam, lParam)
+
+        self._proc = HOOKPROC(proc)
+        self.hook = U.SetWindowsHookExW(13, self._proc, K.GetModuleHandleW(None), 0)
+        self.ready.set()
+        msg = wt.MSG()
+        while U.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            pass
+        if self.hook:
+            U.UnhookWindowsHookEx(self.hook)
+            self.hook = None
+
+    def stop(self):
+        if IS_WIN and self.tid:
+            U.PostThreadMessageW(self.tid, 0x12, 0, 0)            # WM_QUIT
+            self.tid = 0
+
+# ---------------------------------------------------------------------
+#  מדיניות רישום (עם שחזור)
+# ---------------------------------------------------------------------
+_SYS = r"Software\Microsoft\Windows\CurrentVersion\Policies\System"
+_EXP = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
+POLICIES = [(_SYS, "DisableTaskMgr"), (_SYS, "DisableLockWorkstation"), (_SYS, "DisableChangePassword"), (_EXP, "NoLogoff")]
+
+def _reg_get(path, name):
+    try:
+        k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_READ)
+        try:
+            return winreg.QueryValueEx(k, name)[0]
+        finally:
+            winreg.CloseKey(k)
+    except Exception:
+        return None
+
+def _reg_set(path, name, val):
+    k = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_SET_VALUE)
+    try:
+        winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, int(val))
+    finally:
+        winreg.CloseKey(k)
+
+def _reg_del(path, name):
+    try:
+        k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_SET_VALUE)
+        try:
+            winreg.DeleteValue(k, name)
+        finally:
+            winreg.CloseKey(k)
+    except Exception:
+        pass
+
+def _find_edge():
+    for base in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA")):
+        if base:
+            p = os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe")
+            if os.path.exists(p):
+                return p
+    return shutil.which("msedge")
+
+def _free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+# ---------------------------------------------------------------------
+#  ExamGuard
+# ---------------------------------------------------------------------
+class ExamGuard:
+    def __init__(self, data_dir, on_end=None, own_pid=None):
+        self.data_dir = data_dir
+        self.state_file = os.path.join(data_dir, "exam_state.json")
+        self.profile_dir = os.path.join(data_dir, "exam_profile")
+        self.on_end = on_end
+        self.own_pid = own_pid or os.getpid()
+        self.active = False
+        self.url = ""
+        self.allow = set()
+        self.end = 0.0
+        self.port = 0
+        self.hwnd = None
+        self.prev = {}
+        self.minimized = []
+        self._stop = threading.Event()
+        self._thread = None
+        self._exe_cache = {}
+        self._launch_ts = 0.0
+        self._relaunches = 0
+        self.hook = KeyHook(lambda: self.active)
+
+    # ----- חיי המבחן -----
+    def remaining(self):
+        return max(0, int(self.end - time.time())) if self.end else 0
+
+    def resume_if_needed(self):
+        """לקרוא בעליית הסוכן: ממשיך מבחן שנקטע (אתחול/קריסה) או משחזר מדיניות שנשארה."""
+        try:
+            st = json.loads(open(self.state_file, "r", encoding="utf-8").read())
+        except Exception:
+            return False
+        self.prev = st.get("prev", {})
+        end = float(st.get("end", 0) or 0)
+        if end and time.time() > end:
+            self._restore_policies()
+            self._clear_state()
+            return False
+        self.start(st.get("url", ""), 0, st.get("allow_extra", ""), _resume_end=end)
+        return True
+
+    def start(self, url, minutes=0, allow_extra="", _resume_end=None):
+        if not url:
+            return
+        if self.active:
+            self._teardown(quiet=True)
+        self.url = url
+        self.allow_extra = allow_extra
+        self.allow = build_allow(url, allow_extra)
+        self.end = _resume_end if _resume_end is not None else (time.time() + float(minutes) * 60 if minutes and float(minutes) > 0 else 0.0)
+        self._stop.clear()
+        self._relaunches = 0
+        self.hwnd = None
+        self._exe_cache = {}
+        if IS_WIN:
+            self._apply_policies()
+        self._save_state()
+        self.active = True
+        if IS_WIN:
+            self._taskbar(False)
+            for exe in ("msedge.exe", "chrome.exe"):
+                subprocess.run(["taskkill", "/f", "/im", exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WIN)
+            time.sleep(0.4)
+            self._minimize_all()
+            self.hook.start()
+            self._launch_edge()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def stop(self, reason="teacher"):
+        self._teardown(quiet=False, reason=reason)
+
+    def _teardown(self, quiet=False, reason=""):
+        was = self.active
+        self.active = False
+        self._stop.set()
+        if IS_WIN:
+            self.hook.stop()
+            self._restore_policies()
+            self._taskbar(True)
+            for exe in ("msedge.exe",):
+                subprocess.run(["taskkill", "/f", "/im", exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WIN)
+            for h in self.minimized:
+                try:
+                    if U.IsWindow(h):
+                        U.ShowWindow(h, 9)
+                except Exception:
+                    pass
+        self.minimized = []
+        self._clear_state()
+        if was and not quiet and self.on_end:
+            try:
+                self.on_end(reason)
+            except Exception:
+                pass
+
+    # ----- מצב ומדיניות -----
+    def _save_state(self):
+        try:
+            os.makedirs(self.data_dir, exist_ok=True)
+            open(self.state_file, "w", encoding="utf-8").write(json.dumps(
+                {"url": self.url, "end": self.end, "allow_extra": getattr(self, "allow_extra", ""), "prev": self.prev}, ensure_ascii=False))
+        except Exception:
+            pass
+
+    def _clear_state(self):
+        try:
+            os.remove(self.state_file)
+        except Exception:
+            pass
+
+    def _apply_policies(self):
+        if winreg is None:
+            return
+        if not self.prev:                                           # שומרים מקור רק בפעם הראשונה (לא אחרי קריסה)
+            self.prev = {f"{p}|{n}": _reg_get(p, n) for p, n in POLICIES}
+        for p, n in POLICIES:
+            try:
+                _reg_set(p, n, 1)
+            except Exception:
+                pass
+
+    def _restore_policies(self):
+        if winreg is None:
+            return
+        for p, n in POLICIES:
+            old = self.prev.get(f"{p}|{n}")
+            try:
+                if old is None:
+                    _reg_del(p, n)
+                else:
+                    _reg_set(p, n, old)
+            except Exception:
+                pass
+        self.prev = {}
+
+    # ----- חלונות -----
+    def _taskbar(self, visible):
+        try:
+            for c in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+                h = U.FindWindowW(c, None)
+                if h:
+                    U.ShowWindow(h, 5 if visible else 0)
+        except Exception:
+            pass
+
+    def _cls(self, h):
+        buf = ctypes.create_unicode_buffer(128)
+        U.GetClassNameW(h, buf, 128)
+        return buf.value
+
+    def _pid(self, h):
+        pid = wt.DWORD(0)
+        U.GetWindowThreadProcessId(h, ctypes.byref(pid))
+        return pid.value
+
+    def _exe(self, pid):
+        if pid in self._exe_cache:
+            return self._exe_cache[pid]
+        name = ""
+        hp = K.OpenProcess(0x1000, False, pid)
+        if hp:
+            buf = ctypes.create_unicode_buffer(520)
+            size = wt.DWORD(520)
+            if K.QueryFullProcessImageNameW(hp, 0, buf, ctypes.byref(size)):
+                name = os.path.basename(buf.value).lower()
+            K.CloseHandle(hp)
+        self._exe_cache[pid] = name
+        return name
+
+    def _cloaked(self, h):
+        if DWM is None:
+            return False
+        v = ctypes.c_int(0)
+        try:
+            DWM.DwmGetWindowAttribute(wt.HWND(h), 14, ctypes.byref(v), 4)
+        except Exception:
+            return False
+        return v.value != 0
+
+    def _enum(self):
+        out = []
+
+        def cb(h, l):
+            if U.IsWindowVisible(h):
+                out.append(h)
+            return True
+        U.EnumWindows(WNDENUMPROC(cb), 0)
+        return out
+
+    def _big(self, h):
+        r = wt.RECT()
+        U.GetWindowRect(h, ctypes.byref(r))
+        sw, sh = U.GetSystemMetrics(0), U.GetSystemMetrics(1)
+        return (r.right - r.left) >= sw * 0.6 and (r.bottom - r.top) >= sh * 0.6
+
+    def _minimize_all(self):
+        self.minimized = []
+        for h in self._enum():
+            try:
+                if self._pid(h) == self.own_pid or self._cls(h) in SHELL_CLASSES or self._cloaked(h):
+                    continue
+                self.minimized.append(h)
+                U.ShowWindow(h, 6)
+            except Exception:
+                pass
+
+    def _launch_edge(self):
+        self._launch_ts = time.time()
+        self.port = _free_port()
+        edge = _find_edge()
+        os.makedirs(self.profile_dir, exist_ok=True)
+        if edge:
+            subprocess.Popen([edge, "--kiosk", self.url, "--edge-kiosk-type=fullscreen", "--no-first-run",
+                              "--no-default-browser-check", "--disable-session-crashed-bubble",
+                              "--user-data-dir=" + self.profile_dir, "--remote-debugging-port=%d" % self.port],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            self.port = 0
+            subprocess.Popen('start msedge --kiosk "%s" --edge-kiosk-type=fullscreen --no-first-run' % self.url, shell=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WIN)
+
+    def _is_browser_big(self, h):
+        return self._cls(h) == "Chrome_WidgetWin_1" and self._exe(self._pid(h)) in BROWSER_EXES and self._big(h)
+
+    def _force_foreground(self, h):
+        try:
+            if U.IsIconic(h):
+                U.ShowWindow(h, 9)
+            fg = U.GetForegroundWindow()
+            cur = K.GetCurrentThreadId()
+            fg_tid = U.GetWindowThreadProcessId(fg, None) if fg else 0
+            attach = bool(fg_tid) and fg_tid != cur
+            if attach:
+                U.AttachThreadInput(cur, fg_tid, True)
+            try:
+                U.SetWindowPos(h, ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)   # TOPMOST|NOSIZE|NOMOVE|SHOWWINDOW
+                U.BringWindowToTop(h)
+                U.SetForegroundWindow(h)
+            finally:
+                if attach:
+                    U.AttachThreadInput(cur, fg_tid, False)
+        except Exception:
+            pass
+
+    # ----- בדיקת לשוניות דרך פורט הדיבוג -----
+    def _check_tabs(self):
+        if not self.port:
+            return
+        base = "http://127.0.0.1:%d" % self.port
+        try:
+            tabs = [t for t in json.loads(urllib.request.urlopen(base + "/json/list", timeout=0.7).read().decode("utf-8", "ignore")) if t.get("type") == "page"]
+        except Exception:
+            return
+        bad = [t for t in tabs if not url_allowed(t.get("url", ""), self.allow)]
+        if not bad:
+            return
+        if len(bad) == len(tabs):                                    # אין לשונית תקינה – פותחים את המבחן מחדש לפני שסוגרים
+            try:
+                urllib.request.urlopen(urllib.request.Request(base + "/json/new?" + self.url, method="PUT"), timeout=1.5).read()
+            except Exception:
+                pass
+        for t in bad:
+            try:
+                urllib.request.urlopen(base + "/json/close/" + str(t.get("id")), timeout=1.0).read()
+            except Exception:
+                pass
+
+    # ----- לולאת השמירה -----
+    def _tick(self, n):
+        if self.end and time.time() > self.end:
+            self._teardown(quiet=False, reason="timeout")
+            return
+        if not self.hook.alive():
+            self.hook.start()
+        # איתור חלון המבחן
+        if not (self.hwnd and U.IsWindow(self.hwnd) and U.IsWindowVisible(self.hwnd)):
+            self.hwnd = None
+            for h in self._enum():
+                if self._is_browser_big(h) and not self._cloaked(h):
+                    self.hwnd = h
+                    break
+            if not self.hwnd and time.time() - self._launch_ts > 10 and self._relaunches < 6:
+                self._relaunches += 1
+                self._launch_edge()
+        for h in self._enum():
+            if h == self.hwnd:
+                continue
+            try:
+                if self._pid(h) == self.own_pid or self._cls(h) in SHELL_CLASSES or self._cloaked(h):
+                    continue
+                if self._cls(h) == "Chrome_WidgetWin_1" and self._exe(self._pid(h)) in BROWSER_EXES:
+                    if self._big(h):
+                        U.PostMessageW(h, 0x0010, 0, 0)               # WM_CLOSE – חלון דפדפן נוסף
+                    continue                                          # חלונות קטנים (תפריטים נפתחים) – לא נוגעים
+                if not U.IsIconic(h):
+                    U.ShowWindow(h, 6)
+                    if h not in self.minimized:
+                        self.minimized.append(h)               # כדי שנחזיר אותו בסיום המבחן
+            except Exception:
+                pass
+        if self.hwnd:
+            fg = U.GetForegroundWindow()
+            if fg != self.hwnd and not (fg and self._pid(fg) == self.own_pid):
+                self._force_foreground(self.hwnd)
+        if n % 15 == 0:
+            self._taskbar(False)
+        if n % 4 == 0:
+            self._check_tabs()
+
+    def _loop(self):
+        n = 0
+        while not self._stop.is_set() and self.active:
+            try:
+                if IS_WIN:
+                    self._tick(n)
+            except Exception:
+                pass
+            n += 1
+            time.sleep(0.15)

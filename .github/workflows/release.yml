@@ -1,0 +1,119 @@
+name: build-and-release
+# כל שינוי בקוד (src/) => בנייה אוטומטית ב-Windows, חתימה, ופרסום לענף release.
+# המורים והתלמידים מושכים משם את העדכון בעצמם. אין צורך במחשב מיוחד או בטוקן.
+on:
+  push:
+    branches: [main]
+    paths: ["src/**", "installers/**", ".github/workflows/release.yml"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Prepare config and signing key
+        shell: python
+        env:
+          ICAD_SEED: ${{ secrets.ICAD_SEED }}
+          REPO: ${{ github.repository }}
+        run: |
+          import json, os, sys, datetime
+          sys.path.insert(0, "src")
+          import icad_core as core
+          seed_hex = (os.environ.get("ICAD_SEED") or "").strip()
+          if len(seed_hex) != 64:
+              sys.exit("Missing secret ICAD_SEED (64 hex chars). See README step 3.")
+          seed = bytes.fromhex(seed_hex)
+          keys = {"seed": seed_hex, "pub": core.pubkey_from_seed(seed).hex()}
+          os.makedirs("keys", exist_ok=True)
+          json.dump(keys, open("keys/keys.json", "w"))
+          p = "src/build_config.json"
+          cfg = json.load(open(p, encoding="utf-8"))
+          now = datetime.datetime.utcnow()
+          cfg["version"] = "29.%s.%s" % (now.strftime("%y%m%d"), now.strftime("%H%M"))
+          cfg["update_url"] = "https://raw.githubusercontent.com/%s/release" % os.environ["REPO"]
+          json.dump(cfg, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+          print("version", cfg["version"], "pub", keys["pub"][:16], "...")
+
+      - name: Substitute keys and version into sources
+        shell: bash
+        working-directory: src
+        env:
+          ICAD_KEYS_FILE: ${{ github.workspace }}/keys/keys.json
+        run: |
+          python prep.py
+          python -m py_compile student_agent.py teacher_app.py admin_panel.py icad_core.py icad_exam.py publish.py
+
+      - name: Build executables
+        shell: bash
+        working-directory: src
+        run: |
+          python -m pip install --quiet pyinstaller pillow
+          mkdir -p ../pkg/01_Teacher_Station ../pkg/02_Admin_Station ../pkg/03_Student_Install
+          pyinstaller --noconsole --onefile --clean --distpath ../pkg/03_Student_Install --name StudentAgent student_agent.py
+          pyinstaller --noconsole --onefile --clean --distpath ../pkg/01_Teacher_Station --name TeacherApp teacher_app.py
+          pyinstaller --noconsole --onefile --clean --distpath ../pkg/02_Admin_Station --name AdminPanel admin_panel.py
+          cp ../installers/install_teacher.bat ../pkg/01_Teacher_Station/
+          cp ../installers/install_silent.bat ../installers/uninstall.bat ../pkg/03_Student_Install/
+
+      - name: Create signed manifest
+        shell: bash
+        working-directory: src
+        env:
+          ICAD_KEYS_FILE: ${{ github.workspace }}/keys/keys.json
+        run: python publish.py "$GITHUB_WORKSPACE/pkg"
+
+      - name: Verify manifest before publishing
+        shell: bash
+        working-directory: src
+        env:
+          ICAD_KEYS_FILE: ${{ github.workspace }}/keys/keys.json
+        run: |
+          python - <<'PY'
+          import json, os, hashlib, sys
+          import icad_core as core
+          rel = os.path.join(os.environ["GITHUB_WORKSPACE"], "pkg", "05_Update_Release")
+          keys = json.load(open(os.environ["ICAD_KEYS_FILE"]))
+          man = core.open_blob(json.load(open(os.path.join(rel, "manifest.json"))), keys["pub"])
+          assert man, "manifest signature invalid"
+          for role, f in man["files"].items():
+              h = hashlib.sha256(open(os.path.join(rel, f["file"]), "rb").read()).hexdigest()
+              assert h == f["sha256"], role
+          print("manifest OK", man["version"])
+          PY
+
+      - name: Publish to release branch
+        shell: bash
+        run: |
+          # keep licenses.json (written by the Admin app) across releases
+          git fetch --depth=1 origin release 2>/dev/null && git show FETCH_HEAD:licenses.json > pkg/05_Update_Release/licenses.json 2>/dev/null || true
+          cd pkg/05_Update_Release
+          git init -q
+          git checkout -q -b release
+          git add -A
+          git -c user.name="iCademiA build" -c user.email="build@users.noreply.github.com" commit -q -m "release ${GITHUB_SHA::7}"
+          git push --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" release:refs/heads/release
+
+      - name: Save USB package (for first-time installs)
+        uses: actions/upload-artifact@v4
+        with:
+          name: iCademia_USB_package
+          path: |
+            pkg/01_Teacher_Station
+            pkg/02_Admin_Station
+            pkg/03_Student_Install
+          retention-days: 30

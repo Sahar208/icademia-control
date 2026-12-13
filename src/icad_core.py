@@ -1,0 +1,735 @@
+# -*- coding: utf-8 -*-
+"""
+icad_core – ליבה משותפת למורה / תלמיד / אדמין
+  1. Ed25519 (RFC 8032) בפייתון טהור – בלי תלות בספריות חיצוניות
+  2. רישיונות חתומים (ICAD1 token) + LicenseManager עם "רישיון ניסיון" מובנה
+  3. עדכון אוטומטי: manifest חתום, הורדה עם אימות SHA-256, החלפת exe וחזרה לפעולה
+"""
+import base64, datetime, hashlib, json, os, re, secrets, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.request
+
+# =====================================================================
+#  1.  Ed25519
+# =====================================================================
+_p = 2 ** 255 - 19
+_q = 2 ** 252 + 27742317777372353535851937790883648493
+
+def _inv(x):
+    return pow(x, -1, _p)
+
+_d = -121665 * _inv(121666) % _p
+_I = pow(2, (_p - 1) // 4, _p)
+
+def _xrecover(y):
+    xx = (y * y - 1) * _inv(_d * y * y + 1)
+    x = pow(xx, (_p + 3) // 8, _p)
+    if (x * x - xx) % _p != 0:
+        x = (x * _I) % _p
+    if x % 2 != 0:
+        x = _p - x
+    return x
+
+_By = 4 * _inv(5) % _p
+_Bx = _xrecover(_By)
+_B = (_Bx % _p, _By % _p)
+
+def _edwards(P, Q):
+    x1, y1 = P
+    x2, y2 = Q
+    t = _d * x1 * x2 * y1 * y2
+    x3 = (x1 * y2 + x2 * y1) * _inv(1 + t)
+    y3 = (y1 * y2 + x1 * x2) * _inv(1 - t)
+    return (x3 % _p, y3 % _p)
+
+def _scalarmult(P, e):
+    Q = (0, 1)
+    while e:
+        if e & 1:
+            Q = _edwards(Q, P)
+        P = _edwards(P, P)
+        e >>= 1
+    return Q
+
+def _encodepoint(P):
+    x, y = P
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+def _isoncurve(P):
+    x, y = P
+    return (-x * x + y * y - 1 - _d * x * x * y * y) % _p == 0
+
+def _decodepoint(s):
+    y = int.from_bytes(s, "little") & ((1 << 255) - 1)
+    x = _xrecover(y)
+    if (x & 1) != (s[31] >> 7):
+        x = _p - x
+    P = (x, y)
+    if not _isoncurve(P):
+        raise ValueError("point not on curve")
+    return P
+
+def _H(m):
+    return hashlib.sha512(m).digest()
+
+def _clamp(h):
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= (1 << 254)
+    return a
+
+def pubkey_from_seed(seed32):
+    return _encodepoint(_scalarmult(_B, _clamp(_H(seed32))))
+
+def sign(seed32, msg):
+    h = _H(seed32)
+    a = _clamp(h)
+    A = _encodepoint(_scalarmult(_B, a))
+    r = int.from_bytes(_H(h[32:] + msg), "little") % _q
+    R = _encodepoint(_scalarmult(_B, r))
+    S = (r + int.from_bytes(_H(R + A + msg), "little") * a) % _q
+    return R + S.to_bytes(32, "little")
+
+def verify(pub32, msg, sig64):
+    try:
+        if len(sig64) != 64 or len(pub32) != 32:
+            return False
+        R = _decodepoint(sig64[:32])
+        A = _decodepoint(pub32)
+        S = int.from_bytes(sig64[32:], "little")
+        if S >= _q:
+            return False
+        h = int.from_bytes(_H(sig64[:32] + pub32 + msg), "little") % _q
+        return _scalarmult(_B, S) == _edwards(R, _scalarmult(A, h))
+    except Exception:
+        return False
+
+# =====================================================================
+#  2.  כלים: base64url, מפתחות, טוקנים חתומים
+# =====================================================================
+def b64u(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+def b64u_d(s):
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+def keys_default_path():
+    base = os.environ.get("ICAD_KEYS_DIR") or os.path.join(os.environ.get("ProgramData", os.path.expanduser("~")), "iCademiaKeys")
+    return os.path.join(base, "keys.json")
+
+def load_or_create_keys(path=None):
+    """המפתח הפרטי נשאר רק אצל המנהל. נוצר פעם אחת – ושומרים גיבוי של הקובץ!"""
+    path = path or keys_default_path()
+    try:
+        d = json.loads(open(path, "r", encoding="utf-8").read())
+        if len(bytes.fromhex(d["seed"])) == 32 and pubkey_from_seed(bytes.fromhex(d["seed"])).hex() == d["pub"]:
+            return d
+    except Exception:
+        pass
+    seed = secrets.token_bytes(32)
+    d = {"seed": seed.hex(), "pub": pubkey_from_seed(seed).hex(), "created": datetime.date.today().isoformat()}
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    open(path, "w", encoding="utf-8").write(json.dumps(d, indent=2))
+    return d
+
+def _canon(obj):
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+def make_token(seed, payload):
+    raw = _canon(payload)
+    return "ICAD1." + b64u(raw) + "." + b64u(sign(seed, raw))
+
+_tok_cache = {}
+def parse_token(token, pub_hex):
+    """מחזיר את תוכן הרישיון רק אם החתימה תקינה, אחרת None."""
+    try:
+        key = (token, pub_hex)
+        if key in _tok_cache:
+            return _tok_cache[key]
+        token = token.strip()
+        if token.startswith("ICAD2."):
+            res = _parse_compact(token, pub_hex)
+            if len(_tok_cache) > 200:
+                _tok_cache.clear()
+            _tok_cache[key] = res
+            return res
+        tag, a, b = token.split(".")
+        res = None
+        if tag == "ICAD1":
+            raw, sig = b64u_d(a), b64u_d(b)
+            if verify(bytes.fromhex(pub_hex), raw, sig):
+                res = json.loads(raw.decode("utf-8"))
+        if len(_tok_cache) > 200:
+            _tok_cache.clear()
+        _tok_cache[key] = res
+        return res
+    except Exception:
+        return None
+
+# ----- קוד קצר להקלדה (ICAD2): אותיות/ספרות Crockford, לא רגיש לאותיות גדולות/קטנות -----
+_B32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+_EPOCH = datetime.date(2020, 1, 1)
+
+def _b32e(data):
+    bits = "".join(format(b, "08b") for b in data)
+    bits += "0" * (-len(bits) % 5)
+    return "".join(_B32[int(bits[i:i + 5], 2)] for i in range(0, len(bits), 5))
+
+def _b32d(txt, nbytes):
+    bits = "".join(format(_B32.index(c), "05b") for c in txt)
+    return bytes(int(bits[i:i + 8], 2) for i in range(0, nbytes * 8, 8))
+
+COMPACT_BYTES = 14 + 64
+COMPACT_CHARS = (COMPACT_BYTES * 8 + 4) // 5
+
+def make_compact(seed, payload):
+    """אותו רישיון בפורמט קצר. מחזיר None אם הסמל אינו מספרי / ערכים חורגים."""
+    try:
+        sym = int(str(payload["sym"]))
+        exp = (datetime.date.fromisoformat(str(payload["expires"])) - _EPOCH).days
+        body = struct.pack(">BBIHHI", 2, 1 if payload.get("revoked") else 0, sym, int(payload["seats"]), exp, int(payload["serial"]))
+    except Exception:
+        return None
+    return "ICAD2." + _b32e(body + sign(seed, body))
+
+def _parse_compact(token, pub_hex):
+    try:
+        raw = _b32d(token[6:], COMPACT_BYTES)
+        body, sig = raw[:14], raw[14:]
+        if not verify(bytes.fromhex(pub_hex), body, sig):
+            return None
+        ver, flags, sym, seats, exp, serial = struct.unpack(">BBIHHI", body)
+        if ver != 2:
+            return None
+        return {"v": 2, "id": "L-%d" % sym, "serial": serial, "sym": str(sym), "school": "", "seats": seats,
+                "expires": (_EPOCH + datetime.timedelta(days=exp)).isoformat(), "revoked": bool(flags & 1), "issued": ""}
+    except Exception:
+        return None
+
+def pretty_compact(tok2):
+    body = tok2[6:]
+    return "ICAD2-" + "-".join(body[i:i + 5] for i in range(0, len(body), 5))
+
+def normalize_license_text(text):
+    """מקבל כל מה שהמורה הדביק/קרא מקובץ/הקליד (שורות שבורות ממייל, רווחים, מקפים, אותיות גדולות/קטנות, O/0, I/L/1)
+       ומחזיר טוקן קנוני (ICAD1.… או ICAD2.…) או None."""
+    t = str(text or "")
+    flat = re.sub(r"\s+", "", t)
+    m = re.search(r"ICAD1\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]{86}", flat)     # חתימת Ed25519 = 86 תווים בדיוק
+    if m:
+        return m.group(0)
+    up = re.sub(r"[^A-Za-z0-9]", "", t).upper()
+    i = up.find("ICAD2")
+    body = up[i + 5:] if i >= 0 else up
+    body = body.replace("O", "0").replace("I", "1").replace("L", "1").replace("U", "V")
+    if len(body) >= COMPACT_CHARS:
+        body = body[:COMPACT_CHARS] if i >= 0 else body[-COMPACT_CHARS:]
+        if all(c in _B32 for c in body):
+            return "ICAD2." + body
+    return None
+
+def sign_blob(seed, obj):
+    text = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return {"payload": text, "sig": b64u(sign(seed, text.encode("utf-8")))}
+
+def open_blob(blob, pub_hex):
+    try:
+        text = blob["payload"]
+        if verify(bytes.fromhex(pub_hex), text.encode("utf-8"), b64u_d(blob["sig"])):
+            return json.loads(text)
+    except Exception:
+        pass
+    return None
+
+# =====================================================================
+#  3.  רישיונות
+# =====================================================================
+class LicenseManager:
+    """
+    רישיון אפקטיבי = הטוקן החתום האחרון (serial הכי גבוה) של בית הספר; אם אין – רישיון ניסיון מובנה.
+    טוקן חדש "מתלבש" על הקיים (גם אם הוא מקטין / מבטל). אפשר לשמור טוקנים של כמה בתי ספר.
+    """
+    def __init__(self, path, pub_hex, symbol_fn, trial_expiry, trial_seats):
+        self.path, self.pub, self.symbol_fn = path, pub_hex, symbol_fn
+        self.trial_expiry, self.trial_seats = trial_expiry, int(trial_seats)
+        self._lock = threading.RLock()
+        self._data = {"tokens": {}, "max_seen": ""}
+        try:
+            d = json.loads(open(path, "r", encoding="utf-8").read())
+            if isinstance(d, dict):
+                self._data["tokens"] = dict(d.get("tokens", {}))
+                self._data["max_seen"] = str(d.get("max_seen", ""))
+        except Exception:
+            pass
+
+    def _save(self):
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            open(self.path, "w", encoding="utf-8").write(json.dumps(self._data, ensure_ascii=False))
+        except Exception:
+            pass
+
+    def today(self):
+        """תאריך אפקטיבי – מגן מפני החזרת שעון המחשב אחורה."""
+        real = datetime.date.today().isoformat()
+        with self._lock:
+            ms = self._data.get("max_seen", "")
+            if real > ms:
+                try:
+                    jump = (datetime.date.fromisoformat(real) - datetime.date.fromisoformat(ms)).days if ms else 0
+                except Exception:
+                    jump = 0
+                if not ms or jump <= 90:
+                    self._data["max_seen"] = real
+                    self._save()
+                    ms = real
+            return max(real, ms)
+
+    def current(self):
+        sym = str(self.symbol_fn())
+        now = self.today()
+        with self._lock:
+            tok = self._data["tokens"].get(sym, "")
+        p = parse_token(tok, self.pub) if tok else None
+        if p and str(p.get("sym")) == sym:
+            seats = int(p.get("seats", 0))
+            revoked = bool(p.get("revoked", False))
+            exp = str(p.get("expires", ""))
+            valid = (not revoked) and seats > 0 and exp >= now
+            return {"valid": valid, "id": p.get("id", ""), "seats": seats, "expires": exp, "serial": int(p.get("serial", 0)),
+                    "school": p.get("school", ""), "source": "signed", "token": tok, "revoked": revoked,
+                    "reason": "" if valid else ("בוטל" if revoked else ("פג תוקף" if exp < now else "אין מושבים"))}
+        valid = self.trial_expiry >= now
+        return {"valid": valid, "id": "TRIAL", "seats": self.trial_seats, "expires": self.trial_expiry, "serial": 0,
+                "school": "", "source": "trial", "token": "", "revoked": False, "reason": "" if valid else "פג תוקף ניסיון"}
+
+    def known_symbols(self):
+        with self._lock:
+            return list(self._data["tokens"].keys())
+
+    def offer(self, token):
+        """מקבל טוקן (מהאדמין / מהענן / מהדבקה). מחזיר (הצלחה, הודעה/payload)."""
+        token = normalize_license_text(token)
+        p = parse_token(token, self.pub) if token else None
+        if not p:
+            return False, "הקוד לא תקין – העתק את כל הקוד כמו שהוא (או טען את קובץ הרישיון)"
+        sym = str(p.get("sym"))
+        with self._lock:
+            cur = self._data["tokens"].get(sym)
+            cp = parse_token(cur, self.pub) if cur else None
+            if cp and int(p.get("serial", 0)) <= int(cp.get("serial", 0)):
+                return False, "כבר קיים רישיון חדש יותר (או זהה)"
+            self._data["tokens"][sym] = token
+            self._save()
+        return True, p
+
+# =====================================================================
+#  4.  עדכון אוטומטי
+# =====================================================================
+UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0"}
+_ssl = ssl.create_default_context()
+_ssl.check_hostname = False          # בתי ספר עם סינון TLS – האימות האמיתי הוא חתימה + SHA-256
+_ssl.verify_mode = ssl.CERT_NONE
+
+def vtuple(v):
+    nums = re.findall(r"\d+", str(v))[:4]
+    return tuple(int(x) for x in nums) or (0,)
+
+def is_url(base):
+    return str(base).lower().startswith(("http://", "https://"))
+
+def read_source(base, name, timeout=15, max_bytes=8 * 1024 * 1024):
+    if is_url(base):
+        url = base.rstrip("/") + "/" + name + "?_=" + str(int(time.time()))
+        return urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout, context=_ssl).read(max_bytes)
+    return open(os.path.join(base, name), "rb").read(max_bytes)
+
+def fetch_manifest(base, pub_hex):
+    try:
+        return open_blob(json.loads(read_source(base, "manifest.json").decode("utf-8")), pub_hex)
+    except Exception:
+        return None
+
+def fetch_license_bundle(base):
+    try:
+        d = json.loads(read_source(base, "licenses.json").decode("utf-8"))
+        return list((d.get("licenses") or {}).values())
+    except Exception:
+        return []
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def download_verified(base, fname, dest, sha256, size=0, timeout=30):
+    """מוריד (URL או תיקייה) → dest, מאמת SHA-256. מחזיר True/False."""
+    part = dest + ".part"
+    try:
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        if is_url(base):
+            url = base.rstrip("/") + "/" + fname
+            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout, context=_ssl) as r, open(part, "wb") as out:
+                while True:
+                    b = r.read(262144)
+                    if not b:
+                        break
+                    out.write(b)
+        else:
+            with open(os.path.join(base, fname), "rb") as r, open(part, "wb") as out:
+                while True:
+                    b = r.read(1 << 20)
+                    if not b:
+                        break
+                    out.write(b)
+        if file_sha256(part) != sha256.lower():
+            os.remove(part)
+            return False
+        if os.path.exists(dest):
+            os.remove(dest)
+        os.replace(part, dest)
+        return True
+    except Exception:
+        try:
+            os.remove(part)
+        except Exception:
+            pass
+        return False
+
+def read_chunk_b64(path, offset, length):
+    with open(path, "rb") as f:
+        f.seek(offset)
+        data = f.read(length)
+    return base64.b64encode(data).decode("ascii"), os.path.getsize(path)
+
+UPDATER_BAT = """@echo off
+chcp 65001 >nul
+set "NEW=%~1"
+set "TARGET=%~2"
+set /a TRIES=0
+:retry
+ping -n 3 127.0.0.1 >nul
+copy /y "%NEW%" "%TARGET%" >nul 2>&1
+if not errorlevel 1 goto done
+set /a TRIES+=1
+taskkill /f /im "%~nx2" >nul 2>&1
+if %TRIES% lss 45 goto retry
+exit /b 1
+:done
+start "" "%TARGET%"
+ping -n 2 127.0.0.1 >nul
+del /f /q "%NEW%" >nul 2>&1
+del /f /q "%~f0" >nul 2>&1
+"""
+
+def apply_update_and_exit(new_exe, target_exe, exit_fn=None):
+    """מפעיל סקריפט שמחליף את ה-exe אחרי שהתהליך הנוכחי נסגר, מפעיל מחדש, ויוצא."""
+    bat = os.path.join(tempfile.gettempdir(), "icad_upd_%d.bat" % os.getpid())
+    with open(bat, "w", encoding="utf-8", newline="") as f:
+        f.write(UPDATER_BAT.replace("\n", "\r\n"))
+    args = ["cmd.exe", "/c", bat, new_exe, target_exe]
+    flags = 0x08000000 | 0x00000200            # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    try:
+        subprocess.Popen(args, creationflags=flags | 0x01000000, close_fds=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)   # + BREAKAWAY_FROM_JOB
+    except Exception:
+        subprocess.Popen(args, creationflags=flags, close_fds=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.4)
+    (exit_fn or (lambda: os._exit(0)))()
+
+def dir_writable(path):
+    try:
+        os.makedirs(path, exist_ok=True)
+        t = os.path.join(path, ".w_%d" % os.getpid())
+        open(t, "w").write("x")
+        os.remove(t)
+        return True
+    except Exception:
+        return False
+
+# =====================================================================
+#  5.  לקוח עדכון משותף (מורה + תלמיד)
+# =====================================================================
+class UpdateClient:
+    """
+    מנהל קבצי עדכון שהורדו (staging) ומאומתים.  manifest חתום:
+      {"v":1,"version":"29.0","files":{"student":{"file":..,"sha256":..,"size":..},"teacher":{...}}}
+    """
+    def __init__(self, data_dir, pub_hex, version):
+        self.dir = os.path.join(data_dir, "update")
+        self.pub, self.version = pub_hex, str(version)
+        self._lock = threading.Lock()
+        self.busy = False
+        os.makedirs(self.dir, exist_ok=True)
+
+    def newer(self, man, role):
+        try:
+            return bool(man) and role in man.get("files", {}) and vtuple(man["version"]) > vtuple(self.version)
+        except Exception:
+            return False
+
+    def path_for(self, man, role):
+        return os.path.join(self.dir, "%s_%s.exe" % (role, man["version"]))
+
+    def staged_ok(self, man, role):
+        p = self.path_for(man, role)
+        try:
+            return os.path.exists(p) and file_sha256(p) == man["files"][role]["sha256"].lower()
+        except Exception:
+            return False
+
+    def stage_from_base(self, man, role, base):
+        if not self.newer(man, role):
+            return False
+        if self.staged_ok(man, role):
+            return True
+        f = man["files"][role]
+        return download_verified(base, f["file"], self.path_for(man, role), f["sha256"], f.get("size", 0))
+
+    def stage_from_relay(self, man, role, fetch_fn, chunk=1 << 20):
+        """fetch_fn(offset, length) -> (b64, total) או None. כותב ל-.part ומאמת SHA-256."""
+        if not self.newer(man, role):
+            return False
+        if self.staged_ok(man, role):
+            return True
+        dest = self.path_for(man, role)
+        part = dest + ".part"
+        try:
+            off, total = 0, None
+            with open(part, "wb") as out:
+                while total is None or off < total:
+                    r = fetch_fn(off, chunk)
+                    if not r:
+                        raise IOError("relay")
+                    b64, total = r
+                    data = base64.b64decode(b64)
+                    if not data:
+                        raise IOError("empty")
+                    out.write(data)
+                    off += len(data)
+            if file_sha256(part) != man["files"][role]["sha256"].lower():
+                raise IOError("sha")
+            if os.path.exists(dest):
+                os.remove(dest)
+            os.replace(part, dest)
+            return True
+        except Exception:
+            try:
+                os.remove(part)
+            except Exception:
+                pass
+            return False
+
+    def best_staged(self, role):
+        """הקובץ הממתין בגרסה הכי גבוהה שגבוהה מהנוכחית (ללא אימות hash – האימות נעשה בעת ההורדה)."""
+        best = None
+        try:
+            for fn in os.listdir(self.dir):
+                if fn.startswith(role + "_") and fn.endswith(".exe"):
+                    v = fn[len(role) + 1:-4]
+                    if vtuple(v) > vtuple(self.version) and (best is None or vtuple(v) > vtuple(best[0])):
+                        best = (v, os.path.join(self.dir, fn))
+        except Exception:
+            pass
+        return best
+
+    def cleanup(self, role=None, keep_roles=()):
+        """מוחק קבצי עדכון ישנים / חלקיים."""
+        try:
+            for fn in os.listdir(self.dir):
+                p = os.path.join(self.dir, fn)
+                if fn.endswith(".part"):
+                    if time.time() - os.path.getmtime(p) > 3600:
+                        os.remove(p)
+                    continue
+                if not fn.endswith(".exe"):
+                    continue
+                r, _, v = fn[:-4].partition("_")
+                if r in keep_roles:
+                    continue
+                if vtuple(v) <= vtuple(self.version):
+                    os.remove(p)
+        except Exception:
+            pass
+
+    def may_apply(self, ver, limit=3):
+        """הגנה מלולאת עדכון: לא מנסים להחליף יותר מ-3 פעמים לאותה גרסה."""
+        f = os.path.join(self.dir, "attempts.json")
+        try:
+            d = json.loads(open(f, "r", encoding="utf-8").read())
+        except Exception:
+            d = {}
+        n = int(d.get(str(ver), 0))
+        if n >= limit:
+            return False
+        d = {str(ver): n + 1}
+        try:
+            open(f, "w", encoding="utf-8").write(json.dumps(d))
+        except Exception:
+            pass
+        return True
+
+    def try_begin(self):
+        with self._lock:
+            if self.busy:
+                return False
+            self.busy = True
+            return True
+
+    def end(self):
+        with self._lock:
+            self.busy = False
+
+# =====================================================================
+#  6.  פרסום אוטומטי ל-GitHub (ענף release; קריאה דרך raw.githubusercontent.com)
+# =====================================================================
+def github_cfg_path():
+    return os.path.join(os.path.dirname(keys_default_path()), "github.json")
+
+def load_github_cfg():
+    """{"repo": "owner/name", "token": "..."} – נשמר מקומית ליד keys.json, לעולם לא נכנס לאפליקציות."""
+    try:
+        d = json.loads(open(github_cfg_path(), "r", encoding="utf-8").read())
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+def save_github_cfg(repo, token):
+    p = github_cfg_path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    open(p, "w", encoding="utf-8").write(json.dumps({"repo": repo.strip(), "token": token.strip()}))
+
+def github_raw_url(repo, branch="release"):
+    return "https://raw.githubusercontent.com/%s/%s" % (repo.strip("/"), branch)
+
+def _find_git():
+    import shutil
+    g = shutil.which("git")
+    if g:
+        return g
+    for c in (r"C:\Program Files\Git\cmd\git.exe", r"C:\Program Files (x86)\Git\cmd\git.exe"):
+        if os.path.exists(c):
+            return c
+    return None
+
+def github_push_release(repo, folder, token="", branch="release", remote=None):
+    """דוחף את תוכן התיקייה כקומיט יחיד (בלי היסטוריה → המאגר לא מתנפח). מחזיר (הצלחה, הודעה)."""
+    git = _find_git()
+    if not git:
+        return False, "git לא מותקן (התקן Git for Windows או הרץ: winget install Git.Git)"
+    tmp = tempfile.mkdtemp(prefix="icad_pub_")
+    try:
+        for fn in os.listdir(folder):
+            src = os.path.join(folder, fn)
+            if os.path.isfile(src):
+                import shutil
+                shutil.copy2(src, os.path.join(tmp, fn))
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        auth = []
+        if token:
+            auth = ["-c", "http.extraheader=AUTHORIZATION: basic " + base64.b64encode(("x-access-token:" + token).encode()).decode()]
+        def run(*a, timeout=600):
+            return subprocess.run([git] + list(a), cwd=tmp, env=env, capture_output=True, text=True, timeout=timeout)
+        for a in (("init", "-q"), ("checkout", "-q", "-b", branch), ("add", "-A"),
+                  ("-c", "user.name=iCademiA", "-c", "user.email=build@icademia.local", "commit", "-q", "-m", "release")):
+            r = run(*a)
+            if r.returncode != 0:
+                return False, (r.stderr or r.stdout).strip()[:300]
+        r = run(*auth, "push", "--force", remote or "https://github.com/%s.git" % repo.strip("/"), "%s:refs/heads/%s" % (branch, branch))
+        if r.returncode != 0:
+            return False, (r.stderr or r.stdout).strip()[:400]
+        return True, "ok"
+    except Exception as e:
+        return False, str(e)[:300]
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
+def github_put_file(repo, token, path, data, branch="release", message="update"):
+    """כותב/מחליף קובץ בודד בענף דרך ה-API (לרישיונות: בלי git). מחזיר (הצלחה, הודעה)."""
+    base = "https://api.github.com/repos/%s/contents/%s" % (repo.strip("/"), path)
+    hdr = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json", "User-Agent": "icademia"}
+    sha = None
+    try:
+        r = urllib.request.urlopen(urllib.request.Request(base + "?ref=" + branch, headers=hdr), timeout=15)
+        sha = json.loads(r.read().decode("utf-8")).get("sha")
+    except Exception:
+        pass
+    body = {"message": message, "content": base64.b64encode(data).decode("ascii"), "branch": branch}
+    if sha:
+        body["sha"] = sha
+    try:
+        req = urllib.request.Request(base, data=json.dumps(body).encode("utf-8"), method="PUT", headers=dict(hdr, **{"Content-Type": "application/json"}))
+        urllib.request.urlopen(req, timeout=30).read()
+        return True, "ok"
+    except Exception as e:
+        return False, str(e)[:200]
+
+# =====================================================================
+#  7.  התקנה עצמית (הרצה ידנית של ה-exe מכל מקום) + מופע יחיד
+# =====================================================================
+_mutex_handles = []
+
+def single_instance(name):
+    """True אם זה המופע הראשון (Windows). בשאר המערכות תמיד True."""
+    try:
+        import ctypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateMutexW.restype = ctypes.c_void_p
+        k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        h = k.CreateMutexW(None, False, "Global\\" + name)
+        if not h:
+            return True
+        _mutex_handles.append(h)
+        return ctypes.get_last_error() != 183          # ERROR_ALREADY_EXISTS
+    except Exception:
+        return True
+
+def _read_small(path):
+    try:
+        return open(path, "r", encoding="utf-8").read().strip()
+    except Exception:
+        return ""
+
+def self_install(exe_name, install_dir, version):
+    """
+    הרצה ידנית של ה-exe מ-USB / מהורדות / מכל תיקייה = התקנה: מעתיק ל-install_dir (מחליף גרסה ישנה,
+    סוגר מופע ישן שרץ), מפעיל משם ויוצא.  אם כבר רץ מהמקום המותקן – רק מעדכן קובץ גרסה.
+    מחזיר את הנתיב שבו הגרסה המותקנת יושבת (גם בהרצה מתוך קוד מקור / כשההעתקה נכשלה: None / sys.executable).
+    """
+    if not getattr(sys, "frozen", False):
+        return None
+    me = os.path.abspath(sys.executable)
+    target = os.path.join(install_dir, exe_name)
+    verf = os.path.join(install_dir, exe_name + ".ver")
+    os.makedirs(install_dir, exist_ok=True)
+    if me.lower() == os.path.abspath(target).lower():
+        try:
+            open(verf, "w", encoding="utf-8").write(str(version))
+        except Exception:
+            pass
+        return target
+    installed_newer = os.path.exists(target) and vtuple(_read_small(verf)) > vtuple(version)
+    ok = installed_newer
+    if not installed_newer:
+        import shutil
+        for _ in range(6):
+            try:
+                shutil.copy2(me, target)
+                open(verf, "w", encoding="utf-8").write(str(version))
+                ok = True
+                break
+            except Exception:
+                subprocess.run(["taskkill", "/f", "/im", exe_name, "/fi", "PID ne %d" % os.getpid()],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000)
+                time.sleep(1.0)
+    if ok and os.path.exists(target):
+        try:
+            subprocess.Popen([target], cwd=install_dir, close_fds=True, creationflags=0x08000000 | 0x00000008,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.5)
+            os._exit(0)
+        except Exception:
+            pass
+    return me            # לא הצלחנו להתקין – רצים במקום (עדכונים יחליפו את הקובץ הזה)

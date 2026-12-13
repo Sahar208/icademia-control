@@ -1,0 +1,24 @@
+@echo off
+chcp 65001 > nul
+net session >nul 2>&1
+if %errorLevel% neq 0 (
+    powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+    exit /b
+)
+set "PIN="
+for /f "usebackq delims=" %%A in (`powershell -NoProfile -Command "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.Interaction]::InputBox('Enter iCademiA uninstall code (0000):','iCademiA Control')"`) do set "PIN=%%A"
+if "%PIN%"=="" exit /b
+if not "%PIN%"=="0000" (
+    powershell -NoProfile -Command "Add-Type -AssemblyName PresentationFramework; [void][System.Windows.MessageBox]::Show('Wrong code!','iCademiA Control')"
+    exit /b
+)
+schtasks /delete /tn "iCademiaWatchdog" /f >nul 2>&1
+taskkill /f /im StudentAgent.exe >nul 2>&1
+reg delete "HKLM\Software\Microsoft\Windows\CurrentVersion\Run" /v "iCademiaStudentAgent" /f >nul 2>&1
+reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "iCademiaStudentAgent" /f >nul 2>&1
+netsh advfirewall firewall delete rule name="iCademia_Student_TCP" >nul 2>&1
+netsh advfirewall firewall delete rule name="iCademia_Student_UDP" >nul 2>&1
+timeout /t 1 >nul
+rd /s /q "%PUBLIC%\iCademiaAgent" >nul 2>&1
+powershell -NoProfile -Command "Add-Type -AssemblyName PresentationFramework; [void][System.Windows.MessageBox]::Show('iCademiA was removed successfully.','iCademiA Control')"
+exit /b

@@ -1,0 +1,1661 @@
+# -*- coding: utf-8 -*-
+import tkinter as tk
+from tkinter import ttk, messagebox, simpledialog
+import socket, json, threading, time, os, sys, queue, subprocess, base64, io, datetime, ssl, urllib.request, re, ipaddress, errno
+import random
+from concurrent.futures import ThreadPoolExecutor
+import icad_core as core
+
+def _cfg(v, d):
+    return d if str(v).startswith("__ICAD_") else v
+
+# ---- מוחלפים אוטומטית ע"י prep.py בזמן הבנייה ----
+APP_VERSION = _cfg("__ICAD_VERSION__", "28.0")
+PUBKEY = _cfg("__ICAD_PUBKEY__", "")
+UPDATE_URL = _cfg("__ICAD_UPDATE_URL__", "")
+TRIAL_EXPIRY = _cfg("__ICAD_TRIAL_EXPIRY__", "2027-06-30")
+TRIAL_SEATS = int(_cfg("__ICAD_TRIAL_SEATS__", "40"))
+DEFAULT_TEACHER_VER = APP_VERSION
+NO_WIN = 0x08000000
+try:
+    from PIL import ImageGrab, Image
+    HAS_PIL = True
+except Exception:
+    HAS_PIL = False
+
+NESHER_SCHOOLS = []      # אין רשימת בתי ספר מובנית – הסמל והשם מוזנים ידנית (ונזכרים מהכניסה הקודמת)
+
+# ---------- פלטת צבעים אחידה ----------
+C = dict(bg="#eef2f7", panel="#ffffff", line="#dbe3ee", ink="#0f172a", mute="#64748b",
+         brand="#0369a1", dark="#0b1220", dark2="#1e293b", ok="#059669", warn="#f59e0b", bad="#dc2626",
+         wifi="#0ea5e9", wired="#10b981", exam="#7e22ce", locked="#64748b", help="#ea580c")
+
+def _shade(hexcol, f):
+    h = hexcol.lstrip("#")
+    r, g, b = [int(h[i:i+2], 16) for i in (0, 2, 4)]
+    r, g, b = [max(0, min(255, int(v * f))) for v in (r, g, b)]
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+def mkbtn(parent, text, bg, fg, cmd, font=("Segoe UI", 9, "bold"), padx=8, pady=3, **kw):
+    b = tk.Button(parent, text=text, bg=bg, fg=fg, activebackground=_shade(bg, 0.9), activeforeground=fg,
+                  disabledforeground="#94a3b8", relief="flat", bd=0, font=font, padx=padx, pady=pady,
+                  cursor="hand2", command=cmd, **kw)
+    b.bind("<Enter>", lambda e: b.config(bg=_shade(bg, 0.93)) if str(b["state"]) != "disabled" else None)
+    b.bind("<Leave>", lambda e: b.config(bg=bg))
+    return b
+
+def chip(parent, text, bg=None, fg="#e2e8f0"):
+    return tk.Label(parent, text=text, bg=bg or C["dark2"], fg=fg, font=("Segoe UI", 9, "bold"), padx=9, pady=3)
+
+TEACHER_COMP = socket.gethostname()
+# פורט ייעודי – לא 11100 (Veyon). המורה יוזם חיבור TCP אל התלמידים בפורט הזה.
+CTRL_PORT = 44557
+UDP_TEACHER_PORT, UDP_STUDENT_PORT = 44555, 44556
+SCHOOL_SYMBOL, SCHOOL_NAME = "", ""      # בלי ברירת מחדל – רק מה שהוזן בכניסה
+teacher_broadcasting = False
+students_pill_hidden = False
+display_mode = "BOTH"
+
+def get_my_lan_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        try: return socket.gethostbyname(socket.gethostname())
+        except Exception: return "127.0.0.1"
+
+MY_TEACHER_IP = get_my_lan_ip()
+_ssl_ctx = ssl.create_default_context()
+_ssl_ctx.check_hostname = False
+_ssl_ctx.verify_mode = ssl.CERT_NONE
+PLAIN_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0",
+    "Content-Type": "text/plain; charset=utf-8"
+}
+cloud_state = {"rx": 0, "tx_ok": 0.0, "poll_ok": 0.0, "err": ""}
+
+def current_cloud_room(suffix, back=0):
+    return f"ic274_{SCHOOL_SYMBOL}_{suffix}_{int(time.time() // 600) - back}"
+
+def cloud_rooms(suffix):
+    return [current_cloud_room(suffix, 0), current_cloud_room(suffix, 1)]
+
+def wrap_cloud_msg(payload_dict):
+    return ("ICAD_PKT:" + json.dumps(payload_dict, ensure_ascii=False)).encode("utf-8")
+
+def unwrap_cloud_msg(txt):
+    if not txt: return None
+    s = txt.strip()
+    if s.startswith("ICAD_PKT:"): s = s[9:].strip()
+    if s.startswith("{"): return s
+    return None
+
+def cloud_post(suffix, payload):
+    try:
+        req = urllib.request.Request(f"https://ntfy.sh/{current_cloud_room(suffix)}", data=wrap_cloud_msg(payload), method="POST", headers=PLAIN_HEADERS)
+        urllib.request.urlopen(req, timeout=3.5, context=_ssl_ctx).read()
+        cloud_state["tx_ok"] = time.time()
+        return True
+    except Exception as e:
+        cloud_state["err"] = str(e)[:90]
+        return False
+
+TDATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", "."), "iCademiaTeacher")
+os.makedirs(TDATA_DIR, exist_ok=True)
+T_LIC_FILE = os.path.join(TDATA_DIR, "teacher_license_cache.json")
+T_VER_FILE = os.path.join(TDATA_DIR, "teacher_live_version.txt")
+T_CLS_FILE = os.path.join(TDATA_DIR, "teacher_classes_list.json")
+T_FAV_FILE = os.path.join(TDATA_DIR, "teacher_url_favorites.json")
+T_HOSTS_FILE = os.path.join(TDATA_DIR, "known_student_hosts.json")
+T_NETS_FILE = os.path.join(TDATA_DIR, "scan_networks.json")
+
+def _load_json(path, default):
+    try: return json.loads(open(path, "r", encoding="utf-8").read())
+    except Exception: return default
+
+TEACHER_VERSION = APP_VERSION
+classes_list = _load_json(T_CLS_FILE, ["כיתה ח1", "כיתה ח2", "כיתה ט1"])
+url_favorites = _load_json(T_FAV_FILE, [
+    {"title": "Google Classroom", "url": "https://classroom.google.com"},
+    {"title": "אופק - מטח", "url": "https://ofek.cet.ac.il"},
+    {"title": "משרד החינוך - הזדהות אחידה", "url": "https://lgn.edu.gov.il"},
+    {"title": "טופס מבחן מתוקשב", "url": "https://docs.google.com/forms"}
+])
+known_student_hosts = set(_load_json(T_HOSTS_FILE, []))
+# טווחי סריקה: ידניים (שהמורה הוסיף) + נלמדים (נראו אצל תלמידים). ברירת מחדל: רשת ה-Wi-Fi מהדוגמה.
+net_cfg = _load_json(T_NETS_FILE, {"manual": ["10.57.121.0/24"], "learned": []})
+net_cfg.setdefault("manual", []); net_cfg.setdefault("learned", [])
+
+def save_student_hosts():
+    try: open(T_HOSTS_FILE, "w", encoding="utf-8").write(json.dumps(list(known_student_hosts)))
+    except Exception: pass
+
+def save_net_cfg():
+    try: open(T_NETS_FILE, "w", encoding="utf-8").write(json.dumps(net_cfg, ensure_ascii=False))
+    except Exception: pass
+
+def save_classes_list():
+    try: open(T_CLS_FILE, "w", encoding="utf-8").write(json.dumps(classes_list, ensure_ascii=False))
+    except Exception: pass
+
+def save_url_favorites():
+    try: open(T_FAV_FILE, "w", encoding="utf-8").write(json.dumps(url_favorites, ensure_ascii=False))
+    except Exception: pass
+
+def compute_sos_pin(ch):
+    h = 0
+    for c in f"{ch}-ICAD-SOS": h = (h * 31 + ord(c)) % 900000
+    return str(100000 + h)
+
+# ---------------------------------------------------------------------
+#  רישוי: טוקן חתום (Ed25519) + מושבים.  "מושב" = מחשב תלמיד אחד.
+#  המורה מחזיק רשימת מושבים (comp -> ts ראשון); N הראשונים לפי זמן הם המורשים.
+#  כל תלמיד שמקבל מושב "מסומן" (LICENSE_MARK) ומדווח על הסימון בטלמטריה, כך שגם מורים
+#  אחרים באותו בית ספר (ואדמין) יכולים לספור את המושבים שנתפסו.
+# ---------------------------------------------------------------------
+LIC = core.LicenseManager(os.path.join(TDATA_DIR, "license_v2.json"), PUBKEY, lambda: SCHOOL_SYMBOL, TRIAL_EXPIRY, TRIAL_SEATS)
+seat_lock = threading.RLock()
+seats = {}                      # comp -> {"ts": first_seen, "seen": last_seen}
+_last_mark_sent = {}
+_seats_loaded_for = [None]
+
+def _seats_file():
+    return os.path.join(TDATA_DIR, f"seats_{SCHOOL_SYMBOL}.json")
+
+def load_seats():
+    with seat_lock:
+        seats.clear()
+        d = _load_json(_seats_file(), {})
+        now = time.time()
+        for c, v in (d.items() if isinstance(d, dict) else []):
+            if isinstance(v, dict) and now - float(v.get("seen", 0)) < 90 * 86400:
+                seats[c] = {"ts": float(v.get("ts", now)), "seen": float(v.get("seen", now))}
+        _seats_loaded_for[0] = SCHOOL_SYMBOL
+
+def save_seats():
+    try: open(_seats_file(), "w", encoding="utf-8").write(json.dumps(seats, ensure_ascii=False))
+    except Exception: pass
+
+def is_school_licensed():
+    return LIC.current()["valid"]
+
+def licensed_set():
+    cur = LIC.current()
+    if not cur["valid"]: return set()
+    with seat_lock:
+        order = sorted(seats.items(), key=lambda kv: (kv[1]["ts"], kv[0]))
+    return {c for c, _ in order[:cur["seats"]]}
+
+def lic_usage():
+    cur = LIC.current()
+    with seat_lock: used = len(seats)
+    return used, cur
+
+def release_seat(comp):
+    with seat_lock:
+        seats.pop(comp, None); save_seats()
+    _last_mark_sent.pop(comp, None)
+    _send_direct(comp, {"command": "LICENSE_UNMARK", "targets": [comp]})
+
+def _send_direct(comp, payload):
+    payload["ts"] = time.time()
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    ip = active_students.get(comp, {}).get("lan_ip", "")
+    if ip and _is_ipv4(ip): push_pool.submit(_push_tcp, ip, raw)
+    else: broadcast_cmd(payload, bypass_license=True)
+
+def note_seat(comp, payload):
+    """נקרא על כל טלמטריית תלמיד: מקצה מושב אם יש מקום, ושולח סימון אם חסר."""
+    cur = LIC.current()
+    if not cur["valid"]: return
+    now = time.time()
+    mk = payload.get("lic_mark")
+    with seat_lock:
+        rec = seats.get(comp)
+        if rec is None:
+            ts = now
+            if isinstance(mk, dict) and str(mk.get("sym")) == str(SCHOOL_SYMBOL):
+                try: ts = float(mk.get("ts", now))      # מאמצים סימון של מורה אחר
+                except Exception: ts = now
+            rec = seats[comp] = {"ts": ts, "seen": now}; save_seats()
+        elif now - rec["seen"] > 60:
+            rec["seen"] = now; save_seats()
+        else:
+            rec["seen"] = now
+        ts_seat = rec["ts"]
+    if comp in licensed_set():
+        good = isinstance(mk, dict) and str(mk.get("sym")) == str(SCHOOL_SYMBOL) and abs(float(mk.get("ts", 0)) - ts_seat) < 1.0
+        if not good and now - _last_mark_sent.get(comp, 0) > 45:
+            _last_mark_sent[comp] = now
+            _send_direct(comp, {"command": "LICENSE_MARK", "id": cur["id"], "sym": str(SCHOOL_SYMBOL), "ts": ts_seat, "token": cur["token"], "targets": [comp]})
+
+# ---------------------------------------------------------------------
+#  עדכון אוטומטי: מורה בודק manifest חתום, מוריד (ומאמת SHA-256) את ה-exe של המורה והתלמיד,
+#  מחיל את שלו בהפעלה הבאה / בלחיצה, ומפיץ את קובץ התלמיד לכיתה דרך TCP 44557 (בלי אינטרנט).
+# ---------------------------------------------------------------------
+UPD = core.UpdateClient(TDATA_DIR, PUBKEY, APP_VERSION)
+T_TARGET_EXE = sys.executable if getattr(sys, "frozen", False) else None
+UPDATE_SRC_FILE = os.path.join(TDATA_DIR, "update_url.txt")      # אפשר גם נתיב תיקייה מקומי/רשת
+upd_state = {"man": None, "blob": None, "msg": "", "last": 0.0, "staged_teacher": None}
+_last_upd_push = {}
+_fetch_sem = threading.Semaphore(6)
+
+def update_source():
+    try: v = open(UPDATE_SRC_FILE, "r", encoding="utf-8").read().strip()
+    except Exception: v = ""
+    return v or UPDATE_URL
+
+def check_updates(force_push=False):
+    base = update_source()
+    if not PUBKEY or not base:
+        upd_state["msg"] = "לא הוגדר מקור עדכונים"; return
+    if not UPD.try_begin(): return
+    try:
+        raw = None
+        try: raw = json.loads(core.read_source(base, "manifest.json").decode("utf-8"))
+        except Exception: pass
+        man = core.open_blob(raw, PUBKEY) if raw else None
+        upd_state["last"] = time.time()
+        if not man:
+            upd_state["msg"] = "אין גישה למקור העדכונים (או חתימה לא תקינה)"; return
+        upd_state["man"], upd_state["blob"] = man, raw
+        newer_t, newer_s = UPD.newer(man, "teacher"), UPD.newer(man, "student")
+        if newer_t and UPD.stage_from_base(man, "teacher", base): upd_state["staged_teacher"] = man["version"]
+        if newer_s: UPD.stage_from_base(man, "student", base)
+        upd_state["msg"] = f"גרסה אחרונה בשרת: {man['version']}" + (" · עדכון מוכן" if (newer_t or newer_s) else " · אתה מעודכן")
+    except Exception as e:
+        upd_state["msg"] = "שגיאת עדכון: " + str(e)[:60]
+    finally:
+        UPD.end()
+    push_student_updates(force=force_push)
+
+def push_student_updates(targets=None, force=False):
+    """מודיע לתלמידים שגרסתם ישנה ומציע להם למשוך מהמורה."""
+    man, blob = upd_state.get("man"), upd_state.get("blob")
+    if not man or "student" not in man.get("files", {}): return
+    have_file = UPD.staged_ok(man, "student")
+    now = time.time()
+    for comp, inf in list(active_students.items()):
+        if targets is not None and comp not in targets: continue
+        if now - inf.get("last_seen", 0) > 25: continue
+        if core.vtuple(inf.get("version", "0")) >= core.vtuple(man["version"]): continue
+        if not force and now - _last_upd_push.get(comp, 0) < 120: continue
+        _last_upd_push[comp] = now
+        _send_direct(comp, {"command": "UPDATE_AVAILABLE", "manifest": blob, "relay": MY_TEACHER_IP if have_file else ""})
+
+def update_loop():
+    time.sleep(15)
+    UPD.cleanup()
+    last_check = 0.0
+    while True:
+        try:
+            if time.time() - last_check > 1800:
+                last_check = time.time(); check_updates()
+            else:
+                push_student_updates()
+            st = UPD.best_staged("teacher")
+            upd_state["staged_teacher"] = st[0] if st else None
+        except Exception: pass
+        time.sleep(20)
+
+def apply_teacher_update_now():
+    st = UPD.best_staged("teacher")
+    if not st or T_TARGET_EXE is None: return False
+    if not UPD.may_apply(st[0]): return False
+    core.apply_update_and_exit(st[1], T_TARGET_EXE)
+    return True
+
+def serve_fetch_update(c_sock, req):
+    """תלמיד מבקש חתיכה מקובץ העדכון שהורדנו. מחזיר JSON עם base64."""
+    try:
+        c_sock.settimeout(30)
+        role, ver = str(req.get("role", "student")), str(req.get("version", ""))
+        path = os.path.join(UPD.dir, f"{role}_{ver}.exe")
+        if role != "student" or not os.path.isfile(path) or not _fetch_sem.acquire(blocking=False):
+            c_sock.sendall(b'{"ok":false}'); return
+        try:
+            off = max(0, int(req.get("offset", 0))); ln = min(max(1, int(req.get("length", 524288))), 1 << 20)
+            b64, total = core.read_chunk_b64(path, off, ln)
+            c_sock.sendall(json.dumps({"ok": True, "b64": b64, "total": total}).encode("ascii"))
+        finally:
+            _fetch_sem.release()
+    except Exception: pass
+
+# הרצה ידנית של TeacherApp.exe מכל מקום = התקנה (מעתיק ל-%LOCALAPPDATA%\\iCademiaTeacher, מחליף ישן, יוצר קיצור בשולחן העבודה)
+try:
+    if getattr(sys, "frozen", False):
+        _tgt = core.self_install("TeacherApp.exe", TDATA_DIR, APP_VERSION)
+        if _tgt: T_TARGET_EXE = _tgt
+        if not core.single_instance("iCademiaTeacherApp"): os._exit(0)
+        _lnk = os.path.join(TDATA_DIR, ".shortcut_done")
+        if not os.path.exists(_lnk):
+            subprocess.Popen(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
+                "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\iCademiA Teacher.lnk');"
+                "$s.TargetPath='" + os.path.join(TDATA_DIR, "TeacherApp.exe") + "';$s.WorkingDirectory='" + TDATA_DIR + "';$s.Save()"],
+                creationflags=NO_WIN, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            open(_lnk, "w").write("1")
+except Exception: pass
+
+# מחילים עדכון ממתין של המורה מיד בהפעלה (לפני שנפתח חלון)
+try:
+    _st0 = UPD.best_staged("teacher")
+    if _st0 and T_TARGET_EXE and UPD.may_apply(_st0[0]):
+        core.apply_update_and_exit(_st0[1], T_TARGET_EXE)
+except Exception: pass
+
+active_students, checked_computers = {}, set()
+incoming_chats, seen_msg_ids, live_frames, card_widgets = queue.Queue(), set(), {}, {}
+sticky_help_active = {}
+dismissed_help_tickets = set()
+cmd_tx_queue = queue.Queue()
+last_cmd_json = "{}"
+host_ok, host_fail = {}, {}
+scan_info = {"msg": "מתחיל סריקה…", "targets": 0, "cursor": 0}
+discover_now = threading.Event()
+push_pool = ThreadPoolExecutor(max_workers=48)
+scan_pool = ThreadPoolExecutor(max_workers=96)
+
+udp_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try: udp_tx.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+except Exception: pass
+
+# =====================  שכבת רשת  =====================
+def _is_ipv4(s):
+    try: return ipaddress.ip_address(s).version == 4
+    except Exception: return False
+
+def own_subnet24():
+    return ".".join(MY_TEACHER_IP.split(".")[:3]) + ".0/24"
+
+def parse_net_entry(txt):
+    t = (txt or "").strip()
+    if not t: return None
+    if t.endswith(".*"): t = t[:-2] + ".0/24"
+    try:
+        net = ipaddress.ip_network(t, strict=False)
+        if net.version != 4 or net.prefixlen < 16: return None
+        return str(net.network_address) if net.prefixlen == 32 else str(net)
+    except Exception:
+        return None
+
+def net_to_hosts(n):
+    try:
+        net = ipaddress.ip_network(n, strict=False)
+        if net.prefixlen < 16: return []
+        return [str(h) for h in (list(net.hosts()) or list(net))]
+    except Exception:
+        return []
+
+def add_known_host(ip):
+    if ip and _is_ipv4(ip) and not ip.startswith("127.") and ip != MY_TEACHER_IP and ip not in known_student_hosts:
+        known_student_hosts.add(ip); save_student_hosts()
+        learn_subnet(ip)
+
+def learn_subnet(ip):
+    if not _is_ipv4(ip) or ip.startswith("127."): return
+    cidr = ".".join(ip.split(".")[:3]) + ".0/24"
+    if cidr != own_subnet24() and cidr not in net_cfg["learned"] and cidr not in net_cfg["manual"]:
+        net_cfg["learned"].append(cidr); save_net_cfg()
+
+def broadcast_targets():
+    s = {"255.255.255.255", "127.0.0.1"}
+    for n in [own_subnet24()] + net_cfg["manual"] + net_cfg["learned"]:
+        if "/24" in n: s.add(".".join(n.split(".")[:3] + ["255"]))
+    return s
+
+def build_scan_targets():
+    out, seen = [], set()
+    for n in [own_subnet24()] + net_cfg["manual"] + net_cfg["learned"]:
+        for h in net_to_hosts(n):
+            if h not in seen and h != MY_TEACHER_IP:
+                seen.add(h); out.append(h)
+    return out
+
+def recv_all(sock, limit=12 * 1024 * 1024):
+    chunks, total = [], 0
+    try:
+        while True:
+            d = sock.recv(65536)
+            if not d: break
+            chunks.append(d); total += len(d)
+            if total > limit: break
+    except Exception:
+        pass
+    return b"".join(chunks)
+
+def tcp_exchange(host, raw_bytes, connect_timeout=1.0, io_timeout=4.0):
+    try:
+        cs = socket.create_connection((host, CTRL_PORT), timeout=connect_timeout)
+        try:
+            cs.settimeout(io_timeout)
+            cs.sendall(raw_bytes)
+            try: cs.shutdown(socket.SHUT_WR)
+            except Exception: pass
+            resp = recv_all(cs).decode("utf-8", errors="ignore")
+        finally:
+            cs.close()
+        return resp if resp.startswith("{") else None
+    except Exception:
+        return None
+
+def poll_host(h, raw, ct=1.0, track=True):
+    resp = tcp_exchange(h, raw, ct)
+    if resp:
+        host_ok[h] = time.time(); host_fail[h] = 0
+        handle_incoming(resp, h)
+        return True
+    if track: host_fail[h] = host_fail.get(h, 0) + 1
+    return False
+
+def start_teacher_tcp_server():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("0.0.0.0", CTRL_PORT))
+        s.listen(40)
+    except Exception:
+        return
+    def _h(c_sock, c_ip):
+        try:
+            c_sock.settimeout(3.5)
+            data = recv_all(c_sock).decode("utf-8", errors="ignore")
+            if data[:200].find('"FETCH_UPDATE"') >= 0:
+                try: req = json.loads(data)
+                except Exception: req = None
+                if isinstance(req, dict) and req.get("command") == "FETCH_UPDATE":
+                    serve_fetch_update(c_sock, req); return
+            if data: handle_incoming(data, c_ip)
+            c_sock.sendall(last_cmd_json.encode("utf-8"))
+        except Exception: pass
+        finally:
+            try: c_sock.close()
+            except Exception: pass
+    def _accept():
+        while True:
+            try:
+                conn, addr = s.accept()
+                threading.Thread(target=_h, args=(conn, addr[0]), daemon=True).start()
+            except Exception:
+                time.sleep(0.2)
+    threading.Thread(target=_accept, daemon=True).start()
+
+def _push_tcp(h, b):
+    resp = tcp_exchange(h, b, 1.0)
+    if resp: handle_incoming(resp, h)
+
+def command_tx_worker():
+    global last_cmd_json
+    while True:
+        payload = cmd_tx_queue.get()
+        raw_str = json.dumps(payload, ensure_ascii=False)
+        is_frame = payload.get("command") == "TEACHER_SCREEN_FRAME"
+        if not is_frame:
+            last_cmd_json = raw_str
+        raw_bytes = raw_str.encode("utf-8")
+        if len(raw_bytes) < 60000:
+            for dst in (broadcast_targets() | set(known_student_hosts)):
+                try: udp_tx.sendto(raw_bytes, (dst, UDP_STUDENT_PORT))
+                except Exception: pass
+        for shost in list(known_student_hosts):
+            push_pool.submit(_push_tcp, shost, raw_bytes)
+        if not is_frame:
+            push_pool.submit(cloud_post, "commands", payload)
+
+def broadcast_cmd(payload, bypass_license=False):
+    if not bypass_license and payload.get("command") not in ("UNLOCK", "EXIT_EXAM", "STOP_TEACHER_BROADCAST", "OTA_UPDATE", "HIDE_PILL", "SHOW_PILL", "CLEAR_HELP", "PING_STUDENT"):
+        if not is_school_licensed():
+            cur = LIC.current()
+            messagebox.showwarning("רישיון לא פעיל", f"הרישיון של בית הספר אינו פעיל ({cur['reason']}).\nלא ניתן לשלוט במחשבי התלמידים עד להטמעת רישיון חדש (כפתור 🔑 רישיון).")
+            return False
+        tg = payload.get("targets")
+        if isinstance(tg, list):
+            lic = licensed_set()
+            ok_t = [c for c in tg if c in lic]
+            if tg and not ok_t:
+                messagebox.showwarning("אין מושב", "המחשבים שנבחרו אינם כלולים במספר המושבים ברישיון.")
+                return False
+            payload["targets"] = ok_t
+    payload["cmd_id"] = f"cmd-{int(time.time()*1000)}-{id(payload)%999}"
+    payload["ts"] = time.time()
+    payload["school_symbol"] = SCHOOL_SYMBOL
+    payload["school_name"] = SCHOOL_NAME
+    payload["teacher_ip"] = MY_TEACHER_IP
+    payload["teacher_host"] = TEACHER_COMP
+    try: cmd_tx_queue.put_nowait(payload)
+    except Exception: pass
+    return True
+
+def clear_student_help_immediately(comp_list):
+    for c in comp_list:
+        old_tid = sticky_help_active.pop(c, None)
+        if old_tid: dismissed_help_tickets.add(old_tid)
+        if c in active_students:
+            tid2 = active_students[c].get("help_ticket_id", "")
+            if tid2: dismissed_help_tickets.add(tid2)
+            active_students[c]["help_requested"] = False
+            active_students[c]["help_ticket_id"] = ""
+    broadcast_cmd({"command": "CLEAR_HELP", "targets": comp_list}, bypass_license=True)
+
+def veyon_mesh_discovery_loop():
+    """גילוי + סקר מחשבים. המורה תמיד יוזם: עובד גם כש-Wi-Fi לא יכול ליזום אל הרשת הקווית."""
+    cycle = 0
+    while True:
+        try:
+            ping = json.dumps({"command": "PING_STUDENT", "teacher_ip": MY_TEACHER_IP, "teacher_host": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "ts": time.time()}).encode("utf-8")
+            arp_ips = set()
+            try:
+                out = subprocess.check_output("arp -a", shell=True, stderr=subprocess.DEVNULL, creationflags=NO_WIN).decode("utf-8", errors="ignore")
+                for ip in re.findall(r"(?:10|172|192)\.\d+\.\d+\.\d+", out):
+                    if not ip.endswith(".255") and not ip.endswith(".0") and ip != MY_TEACHER_IP: arp_ips.add(ip)
+            except Exception: pass
+
+            known = list(known_student_hosts)
+            for dst in broadcast_targets() | set(known):
+                try: udp_tx.sendto(ping, (dst, UDP_STUDENT_PORT))
+                except Exception: pass
+
+            futs = [scan_pool.submit(poll_host, h, ping, 0.8) for h in known]
+            futs += [scan_pool.submit(poll_host, h, ping, 0.4, False) for h in arp_ips if h not in known_student_hosts]
+            for f in futs:
+                try: f.result(timeout=8)
+                except Exception: pass
+
+            if cycle < 8 or cycle % 6 == 0 or discover_now.is_set():
+                if discover_now.is_set():
+                    scan_info["cursor"] = 0
+                targets = [t for t in build_scan_targets() if t not in known_student_hosts]
+                n = len(targets); scan_info["targets"] = n
+                found_before = len(known_student_hosts)
+                if n:
+                    chunk = min(n, 1024)
+                    start = scan_info["cursor"] % n
+                    batch = (targets + targets)[start:start + chunk]
+                    scan_info["cursor"] = (start + chunk) % n
+                    fs = [scan_pool.submit(poll_host, h, ping, 0.35, False) for h in batch]
+                    for f in fs:
+                        try: f.result(timeout=12)
+                        except Exception: pass
+                discover_now.clear()
+                new_found = len(known_student_hosts) - found_before
+                scan_info["msg"] = f"נסרקו {min(n,1024) if n else 0}/{n} כתובות" + (f" · נמצאו {new_found} חדשים" if new_found > 0 else "")
+        except Exception:
+            pass
+        cycle += 1
+        time.sleep(2.5)
+
+def cloud_telemetry_poll_loop():
+    seen_ids = set()
+    while True:
+        ok_any = False
+        for room in cloud_rooms("telemetry"):
+            try:
+                url = f"https://ntfy.sh/{room}/json?poll=1&since=25s"
+                req = urllib.request.Request(url, headers=PLAIN_HEADERS)
+                lines = urllib.request.urlopen(req, timeout=4.5, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines()
+                ok_any = True
+                for ln in lines:
+                    if not ln.strip(): continue
+                    ev = json.loads(ln)
+                    eid = ev.get("id")
+                    if eid and eid not in seen_ids:
+                        seen_ids.add(eid)
+                        m = unwrap_cloud_msg(ev.get("message", ""))
+                        if m:
+                            cloud_state["rx"] += 1
+                            handle_incoming(m)
+            except Exception as e:
+                cloud_state["err"] = str(e)[:90]
+        if ok_any: cloud_state["poll_ok"] = time.time()
+        if len(seen_ids) > 4000: seen_ids.clear()
+        time.sleep(5.5)
+
+def teacher_heartbeat_loop():
+    while True:
+        try:
+            pkt = {
+                "type": "telemetry", "role": "teacher", "computer": TEACHER_COMP,
+                "teacher_ip": MY_TEACHER_IP, "teacher_host": TEACHER_COMP,
+                "school_symbol": SCHOOL_SYMBOL, "school_name": SCHOOL_NAME,
+                "version": TEACHER_VERSION, "connected_students": list(active_students.keys()), "ts": time.time()
+            }
+            _u, _c = lic_usage()
+            pkt.update({"lic_id": _c["id"], "lic_seats": _c["seats"], "lic_used": _u, "lic_serial": _c["serial"], "lic_expires": _c["expires"],
+                        "seat_list": sorted(licensed_set())})
+            cloud_post("telemetry", pkt)
+        except Exception: pass
+        time.sleep(8.0)
+
+def capture_teacher_screen_b64():
+    if not HAS_PIL: return ""
+    try:
+        img = ImageGrab.grab().resize((760, 428), Image.Resampling.BILINEAR)
+        buf = io.BytesIO(); img.save(buf, format="PNG", optimize=True)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception: return ""
+
+def handle_incoming(raw_str, sender_ip=None):
+    global teacher_broadcasting
+    try: payload = json.loads(raw_str)
+    except Exception: return
+    if not isinstance(payload, dict): return
+
+    if payload.get("command") == "LICENSE_STATE": return       # פרוטוקול ישן
+    if payload.get("command") == "LICENSE_TOKEN":
+        ok, _ = LIC.offer(payload.get("token", ""))
+        return
+    if payload.get("command") == "OTA_UPDATE":
+        if payload.get("target_role") in ("teacher", "both") and str(payload.get("school_symbol") or SCHOOL_SYMBOL) == str(SCHOOL_SYMBOL):
+            threading.Thread(target=check_updates, daemon=True).start()
+        return
+
+    if payload.get("school_symbol") and str(payload.get("school_symbol")) != str(SCHOOL_SYMBOL):
+        return
+
+    ptype, comp = payload.get("type"), payload.get("computer")
+    if not comp or payload.get("role") == "teacher": return
+
+    # למידת רשתות: כל תלמיד שנראה (בכל ערוץ) מוסיף את כתובתו ואת תת-הרשת שלו לסריקה
+    for ip in (sender_ip, payload.get("lan_ip")):
+        if ip: add_known_host(ip)
+
+    if ptype == "telemetry":
+        if comp not in active_students: checked_computers.add(comp)
+        inc_tid = str(payload.get("help_ticket_id", ""))
+        inc_hlp = bool(payload.get("help_requested", False))
+
+        if inc_hlp and inc_tid and inc_tid not in dismissed_help_tickets:
+            sticky_help_active[comp] = inc_tid
+
+        is_hlp_now = comp in sticky_help_active
+        cur_tid_now = sticky_help_active.get(comp, "")
+
+        st_nm = payload.get("student_name") or comp
+        prev = active_students.get(comp, {})
+        new_thumb = payload.get("thumb_b64", "") or prev.get("thumb_b64", "")
+        active_students[comp] = {
+            "version": payload.get("version", "0"), "classes": payload.get("classes", []),
+            "net_type": payload.get("net_type", "קווי"),
+            "lan_ip": payload.get("lan_ip") or sender_ip or prev.get("lan_ip", ""),
+            "student_name": st_nm,
+            "name_locked": payload.get("name_locked", False),
+            "help_requested": is_hlp_now,
+            "help_ticket_id": cur_tid_now,
+            "battery": payload.get("battery", 100),
+            "active_window": payload.get("active_window", "שולחן עבודה"),
+            "is_locked": payload.get("is_locked", False), "exam_mode": payload.get("exam_mode", False),
+            "thumb_b64": new_thumb, "last_seen": time.time()
+        }
+        try: note_seat(comp, payload)
+        except Exception: pass
+    elif ptype == "student_chat":
+        mid = payload.get("msg_id")
+        if mid and mid in seen_msg_ids: return
+        if mid: seen_msg_ids.add(mid)
+        st_nm = payload.get("student_name") or comp
+        txt = payload.get("text", "")
+        if mid and str(mid).startswith("HELP-"):
+            tid = str(payload.get("help_ticket_id", f"HT-{comp}-{int(time.time()*1000)}"))
+            if tid not in dismissed_help_tickets:
+                sticky_help_active[comp] = tid
+                if comp not in active_students:
+                    active_students[comp] = {"version": "0", "classes": [classes_list[0]], "net_type": "קווי", "lan_ip": payload.get("lan_ip") or sender_ip or "", "student_name": st_nm, "name_locked": False, "help_requested": True, "help_ticket_id": tid, "battery": 100, "active_window": "", "is_locked": False, "exam_mode": False, "thumb_b64": "", "last_seen": time.time()}
+                else:
+                    active_students[comp]["help_requested"] = True
+                    active_students[comp]["help_ticket_id"] = tid
+        elif mid and str(mid).startswith("UNHELP-"):
+            old_tid = sticky_help_active.pop(comp, None)
+            if old_tid: dismissed_help_tickets.add(old_tid)
+            if comp in active_students:
+                tid2 = active_students[comp].get("help_ticket_id", "")
+                if tid2: dismissed_help_tickets.add(tid2)
+                active_students[comp]["help_requested"] = False
+                active_students[comp]["help_ticket_id"] = ""
+        incoming_chats.put((st_nm, comp, txt))
+    elif ptype == "screen_frame": live_frames[comp] = payload.get("image_b64", "")
+
+def udp_listener():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("0.0.0.0", UDP_TEACHER_PORT))
+        while True:
+            d, a = s.recvfrom(65500)
+            try: handle_incoming(d.decode("utf-8"), a[0])
+            except Exception: pass
+    except Exception: pass
+
+# =====================  חלון ראשי  =====================
+app = tk.Tk(); app.title(f"iCademiA Control v{TEACHER_VERSION} - עמדת מורה")
+sw_screen = app.winfo_screenwidth()
+sh_screen = app.winfo_screenheight()
+IS_COMPACT_14 = (sh_screen < 860 or sw_screen < 1440)
+win_w = min(sw_screen - 40, 1480)
+win_h = min(sh_screen - 60, 860)
+app.geometry(f"{win_w}x{win_h}+15+15")
+try: app.state("zoomed")
+except Exception: pass
+app.configure(bg=C["dark"])
+
+style = ttk.Style()
+try:
+    style.theme_use("clam")
+    style.configure("Treeview", font=("Segoe UI", 9), rowheight=22 if IS_COMPACT_14 else 26, background="#ffffff", fieldbackground="#ffffff", borderwidth=0)
+    style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"), background="#e2e8f0", foreground="#1e293b", relief="flat", padding=4)
+    style.map("Treeview", background=[("selected", "#bae6fd")], foreground=[("selected", "#0c4a6e")])
+    style.configure("TCombobox", padding=3)
+except Exception: pass
+
+start_teacher_tcp_server()
+threading.Thread(target=udp_listener, daemon=True).start()
+threading.Thread(target=command_tx_worker, daemon=True).start()
+
+# ---------- דיאלוג רשתות ----------
+def open_network_dialog():
+    w = tk.Toplevel(app); w.title("🌐 רשתות וכתובות IP – חיבור קווי ↔ אלחוטי"); w.geometry("660x600"); w.configure(bg=C["panel"])
+    tk.Label(w, text="🌐 טווחי רשת לסריקה", bg=C["panel"], fg=C["brand"], font=("Segoe UI", 14, "bold")).pack(pady=(14, 2))
+    expl = ("Broadcast לא עובר בין רשת קווית (10.37.x.x) לאלחוטית (10.57.x.x), לכן המורה סורק ישירות.\n"
+            "הוסף טווח כמו 10.57.121.0/24 או 10.57.121.* או כתובת בודדת. מחשב שעונה מוסיף את הרשת שלו אוטומטית (🧠 נלמד).")
+    tk.Label(w, text=expl, bg=C["panel"], fg=C["mute"], font=("Segoe UI", 9), wraplength=600, justify="right").pack(padx=18, pady=4)
+    lf = tk.Frame(w, bg=C["bg"], padx=6, pady=6); lf.pack(fill=tk.BOTH, expand=True, padx=18, pady=6)
+    lb = tk.Listbox(lf, font=("Consolas", 10), bd=0, highlightthickness=0, activestyle="none", selectbackground="#bae6fd", selectforeground="#0c4a6e")
+    lb.pack(fill=tk.BOTH, expand=True)
+    info = tk.Label(w, text="", bg=C["panel"], fg=C["mute"], font=("Segoe UI", 9, "bold")); info.pack()
+    def _fill():
+        lb.delete(0, tk.END)
+        lb.insert(tk.END, f"🏠 הרשת שלך (אוטומטי): {own_subnet24()}")
+        for n in net_cfg["manual"]: lb.insert(tk.END, f"✍️ ידני: {n}")
+        for n in net_cfg["learned"]: lb.insert(tk.END, f"🧠 נלמד: {n}")
+        info.config(text=f"מחשבים ידועים: {len(known_student_hosts)} | כתובות לסריקה: {len(build_scan_targets())} | {scan_info['msg']}")
+    _fill()
+    af = tk.Frame(w, bg=C["panel"]); af.pack(fill=tk.X, padx=18, pady=6)
+    e = tk.Entry(af, font=("Consolas", 11), justify="center", width=24); e.pack(side=tk.RIGHT, padx=4); e.insert(0, "10.57.")
+    def _add():
+        raw = e.get().strip()
+        n = parse_net_entry(raw)
+        if not n:
+            messagebox.showerror("כתובת לא תקינה", "פורמט נתמך: 10.57.121.0/24  |  10.57.121.*  |  10.57.121.5\n(טווח מינימלי /16)"); return
+        if "/" not in n and not raw.endswith(".*"):
+            if messagebox.askyesno("הוספת רשת", f"להוסיף את כל תת-הרשת של {n} (/24)?\nכן = כל הטווח  |  לא = רק המחשב הזה"):
+                n = ".".join(n.split(".")[:3]) + ".0/24"
+        if n not in net_cfg["manual"]:
+            net_cfg["manual"].append(n); save_net_cfg()
+        if n in net_cfg["learned"]: net_cfg["learned"].remove(n); save_net_cfg()
+        discover_now.set(); _fill()
+    def _remove():
+        sel = lb.curselection()
+        if not sel: return
+        item = lb.get(sel[0])
+        if item.startswith("🏠"): return
+        val = item.split(": ", 1)[1]
+        if item.startswith("✍️") and val in net_cfg["manual"]: net_cfg["manual"].remove(val)
+        if item.startswith("🧠") and val in net_cfg["learned"]: net_cfg["learned"].remove(val)
+        save_net_cfg(); _fill()
+    def _scan_now():
+        discover_now.set(); scan_info["msg"] = "סריקה מיידית התחילה…"; app.after(1500, _fill)
+    def _clear_hosts():
+        if messagebox.askyesno("איפוס", "למחוק את רשימת המחשבים הידועים? (הם יתגלו מחדש בסריקה)"):
+            known_student_hosts.clear(); save_student_hosts(); _fill()
+    mkbtn(af, "➕ הוסף", C["ok"], "white", _add, padx=12, pady=4).pack(side=tk.RIGHT, padx=3)
+    mkbtn(af, "🗑️ הסר נבחר", "#fee2e2", "#991b1b", _remove, padx=10, pady=4).pack(side=tk.RIGHT, padx=3)
+    bf = tk.Frame(w, bg=C["panel"]); bf.pack(fill=tk.X, padx=18, pady=(2, 14))
+    mkbtn(bf, "🔎 סרוק עכשיו", C["brand"], "white", _scan_now, padx=14, pady=5).pack(side=tk.RIGHT, padx=3)
+    mkbtn(bf, "♻️ אפס מחשבים ידועים", "#e2e8f0", "#334155", _clear_hosts, padx=10, pady=5).pack(side=tk.RIGHT, padx=3)
+    mkbtn(bf, "🩺 אבחון", "#ede9fe", "#5b21b6", lambda: open_diag_window(), padx=10, pady=5).pack(side=tk.LEFT, padx=3)
+
+# ---------- דיאלוג אבחון ----------
+def _port_state(host, timeout=1.2):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.settimeout(timeout)
+    try: err = s.connect_ex((host, CTRL_PORT))
+    except Exception: err = -1
+    finally:
+        try: s.close()
+        except Exception: pass
+    if err == 0: return "OPEN"
+    if err in (10061, errno.ECONNREFUSED): return "REFUSED"
+    return "TIMEOUT"
+
+def open_diag_window():
+    w = tk.Toplevel(app); w.title("🩺 אבחון רשת – iCademiA"); w.geometry("820x640"); w.configure(bg=C["dark"])
+    top = tk.Frame(w, bg=C["dark"]); top.pack(fill=tk.X, padx=12, pady=8)
+    txt = tk.Text(w, font=("Consolas", 10), wrap="word", bg="#0b1220", fg="#e2e8f0", padx=12, pady=8, bd=0, insertbackground="white")
+    txt.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 12))
+    txt.tag_config("ok", foreground="#34d399"); txt.tag_config("bad", foreground="#fb7185")
+    txt.tag_config("warn", foreground="#fbbf24"); txt.tag_config("h", foreground="#38bdf8", font=("Consolas", 11, "bold"))
+    state = {"lines": None}
+    def _run():
+        L = []
+        add = lambda t, tag="": L.append((t, tag))
+        add("== המחשב הזה ==", "h")
+        add(f"שם: {TEACHER_COMP} | IP: {MY_TEACHER_IP} | רשת: {own_subnet24()} | פורט בקרה TCP {CTRL_PORT}")
+        lst = _port_state("127.0.0.1", 0.5)
+        add("האזנה מקומית על הפורט: " + ("תקין" if lst == "OPEN" else "לא פעיל! (תוכנה אחרת תופסת את הפורט?)"), "ok" if lst == "OPEN" else "bad")
+        add("")
+        add("== ענן HTTPS 443 (ntfy.sh) ==", "h")
+        try:
+            urllib.request.urlopen(urllib.request.Request("https://ntfy.sh/v1/health", headers=PLAIN_HEADERS), timeout=4, context=_ssl_ctx).read()
+            add("נגיש ✔", "ok")
+        except Exception as e:
+            add(f"חסום או לא זמין ✖  ({str(e)[:70]})  – ייתכן שסינון האינטרנט חוסם. הפתרון האמיתי: לפתוח TCP {CTRL_PORT} בין הרשתות.", "warn")
+        add(f"חבילות ענן שהתקבלו: {cloud_state['rx']}")
+        add("")
+        add("== מחשבי תלמידים ידועים ==", "h")
+        hosts = sorted(known_student_hosts)
+        name_by_ip = {i.get("lan_ip"): (i.get("student_name") or c) for c, i in active_students.items()}
+        res = {}
+        with ThreadPoolExecutor(max_workers=32) as ex:
+            futs = {h: ex.submit(_port_state, h) for h in hosts}
+            for h, f in futs.items():
+                try: res[h] = f.result(timeout=6)
+                except Exception: res[h] = "TIMEOUT"
+        own_pref = ".".join(MY_TEACHER_IP.split(".")[:3]) + "."
+        stat = {"same": {"OPEN": 0, "REFUSED": 0, "TIMEOUT": 0}, "other": {"OPEN": 0, "REFUSED": 0, "TIMEOUT": 0}}
+        if not hosts: add("עדיין לא נמצא אף מחשב. הוסף טווח בכפתור 🌐 רשת ובדוק שה-StudentAgent רץ.", "warn")
+        for h in hosts:
+            st = res.get(h, "TIMEOUT")
+            stat["same" if h.startswith(own_pref) else "other"][st] += 1
+            age = (time.time() - host_ok[h]) if h in host_ok else None
+            age_s = f"{int(age)}s" if age is not None else "מעולם"
+            tag = "ok" if st == "OPEN" else ("warn" if st == "REFUSED" else "bad")
+            add(f"{h:<16} {st:<8} עדכון אחרון: {age_s:<7} {name_by_ip.get(h, '')}", tag)
+        add("")
+        add("== מסקנה ==", "h")
+        o, s_ = stat["other"], stat["same"]
+        if hosts and o["OPEN"] + s_["OPEN"] == len(hosts): add("הכול תקין – כל המחשבים עונים ✔", "ok")
+        if o["TIMEOUT"] and not o["OPEN"] and s_["OPEN"]:
+            add(f"מחשבים ברשתות אחרות נותנים TIMEOUT בזמן שבאותה רשת הכול עובד ← חומת אש / VLAN / בידוד לקוחות ב-AP חוסמים.\nבקש ממנהל הרשת: לאפשר TCP {CTRL_PORT} מהרשת הקווית לאלחוטית (או לבטל Client Isolation).", "bad")
+        if o["REFUSED"] or s_["REFUSED"]:
+            add("REFUSED = המחשב חי והרשת פתוחה, אבל StudentAgent לא רץ שם. הרץ install_silent.bat כמנהל.", "warn")
+        add("")
+        add("הערה: Veyon (11100) ו-iCademiA (44557) לא מתנגשים יותר.")
+        state["lines"] = L
+    def _start():
+        state["lines"] = None
+        txt.config(state="normal"); txt.delete("1.0", tk.END); txt.insert(tk.END, "בודק… (עד ~10 שניות)\n"); txt.config(state="disabled")
+        threading.Thread(target=_run, daemon=True).start()
+        _poll()
+    def _poll():
+        if not w.winfo_exists(): return
+        if state["lines"] is None:
+            w.after(250, _poll); return
+        txt.config(state="normal"); txt.delete("1.0", tk.END)
+        for t, tag in state["lines"]: txt.insert(tk.END, t + "\n", tag)
+        txt.config(state="disabled")
+    mkbtn(top, "🔄 בדוק שוב", C["brand"], "white", _start, padx=14, pady=5).pack(side=tk.RIGHT)
+    mkbtn(top, "🌐 ערוך טווחי רשת", "#1e293b", "#e2e8f0", open_network_dialog, padx=12, pady=5).pack(side=tk.RIGHT, padx=8)
+    _start()
+
+# ---------- קבלת רישיונות מהענן / מקובץ licenses.json ----------
+def lic_poll_loop():
+    time.sleep(8)
+    while True:
+        try:
+            base = update_source()
+            if base:
+                for tok in core.fetch_license_bundle(base): LIC.offer(tok)
+            req = urllib.request.Request(f"https://ntfy.sh/ic280_lic_{SCHOOL_SYMBOL}/json?poll=1&since=12h", headers=PLAIN_HEADERS)
+            for ln in urllib.request.urlopen(req, timeout=6, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines():
+                if not ln.strip(): continue
+                m = (json.loads(ln).get("message") or "").strip()
+                if m.startswith("ICAD1."): LIC.offer(m)
+        except Exception: pass
+        time.sleep(600)
+
+def adopt_symbol_from(p):
+    """רישיון חתום נושא סמל מוסד. אם המורה לא הזין סמל – מאמצים אותו (כך אין תקלות 'הרישיון לא מזוהה')."""
+    global SCHOOL_SYMBOL
+    sym = str(p.get("sym", "")) if isinstance(p, dict) else ""
+    if sym and not SCHOOL_SYMBOL:
+        SCHOOL_SYMBOL = sym
+        load_seats()
+        try: open(os.path.join(TDATA_DIR, "last_school.json"), "w", encoding="utf-8").write(json.dumps({"name": SCHOOL_NAME, "symbol": SCHOOL_SYMBOL}, ensure_ascii=False))
+        except Exception: pass
+        return True
+    return False
+
+# ---------- דיאלוג רישיון ----------
+def open_license_dialog():
+    w = tk.Toplevel(app); w.title("🔑 רישיון iCademiA"); w.geometry("700x640"); w.configure(bg=C["panel"])
+    info = tk.Label(w, text="", bg=C["panel"], fg=C["ink"], font=("Segoe UI", 11, "bold"), justify="right"); info.pack(pady=(14, 4), padx=14, anchor="e")
+    sub = tk.Label(w, text="", bg=C["panel"], fg=C["mute"], font=("Segoe UI", 9), justify="right"); sub.pack(padx=14, anchor="e")
+    tk.Label(w, text="הדבק / הקלד את קוד הרישיון (ארוך או קצר – גדולות/קטנות לא משנה), או טען את קובץ הרישיון שקיבלת במייל:", bg=C["panel"], fg="#475569", font=("Segoe UI", 9, "bold")).pack(pady=(12, 2), padx=14, anchor="e")
+    tx = tk.Text(w, height=3, font=("Consolas", 9), relief="solid", bd=1); tx.pack(fill=tk.X, padx=14)
+    msg = tk.Label(w, text="", bg=C["panel"], fg=C["brand"], font=("Segoe UI", 9, "bold")); msg.pack(pady=2)
+    def _accept(text):
+        ok, r = LIC.offer(text)
+        if ok:
+            adopted = adopt_symbol_from(r)
+            extra = ""
+            if SCHOOL_SYMBOL and str(r.get("sym")) != str(SCHOOL_SYMBOL):
+                extra = f" (שים לב: הרישיון לסמל {r.get('sym')} ואתה מחובר עם סמל {SCHOOL_SYMBOL} – התחבר מחדש עם הסמל הנכון)"
+            msg.config(text=f"✅ הרישיון הוטמע: {r.get('seats')} מושבים עד {r.get('expires')}" + (" · סמל המוסד הוגדר אוטומטית" if adopted else "") + extra, fg=C["ok"])
+            tx.delete("1.0", tk.END); _fill()
+        else:
+            msg.config(text="⛔ " + str(r), fg=C["bad"])
+    def _apply(): _accept(tx.get("1.0", tk.END))
+    def _from_file():
+        from tkinter import filedialog
+        fp = filedialog.askopenfilename(title="בחר קובץ רישיון", filetypes=[("קובץ רישיון", "*.icadlic *.txt *.lic"), ("כל הקבצים", "*.*")])
+        if not fp: return
+        try: _accept(open(fp, "r", encoding="utf-8", errors="ignore").read(20000))
+        except Exception as e: msg.config(text="⛔ לא ניתן לקרוא את הקובץ: " + str(e)[:60], fg=C["bad"])
+    rbf = tk.Frame(w, bg=C["panel"]); rbf.pack()
+    mkbtn(rbf, "הטמע רישיון", C["brand"], "white", _apply, padx=18, pady=4).pack(side=tk.RIGHT, padx=4)
+    mkbtn(rbf, "📂 טען קובץ רישיון…", "#e0e7ff", "#3730a3", _from_file, padx=14, pady=4).pack(side=tk.RIGHT, padx=4)
+    tk.Label(w, text="מושבים (מחשבי תלמידים שנספרים ברישיון):", bg=C["panel"], fg="#475569", font=("Segoe UI", 9, "bold")).pack(pady=(10, 2), padx=14, anchor="e")
+    cols = ("n", "comp", "name", "state", "seen")
+    lt = ttk.Treeview(w, columns=cols, show="headings", height=11)
+    for c_, t_, wd in (("n", "#", 40), ("comp", "מחשב", 150), ("name", "תלמיד", 150), ("state", "סטטוס", 110), ("seen", "נראה לאחרונה", 150)):
+        lt.heading(c_, text=t_); lt.column(c_, width=wd, anchor="center")
+    lt.pack(fill=tk.BOTH, expand=True, padx=14, pady=4)
+    def _fill():
+        cur = LIC.current(); used, _ = lic_usage()
+        src = "חתום ע\"י היוצר" if cur["source"] == "signed" else "ניסיון מובנה"
+        st = "✅ פעיל" if cur["valid"] else f"⛔ {cur['reason']}"
+        info.config(text=f"{st}   |   מושבים: {used} נספרו מתוך {cur['seats']}   |   בתוקף עד {cur['expires']}")
+        sub.config(text=f"בית ספר: {cur['school'] or SCHOOL_NAME} ({SCHOOL_SYMBOL}) · סוג: {src} · מזהה {cur['id']} · serial {cur['serial']}")
+        lt.delete(*lt.get_children())
+        lic = licensed_set()
+        with seat_lock: order = sorted(seats.items(), key=lambda kv: (kv[1]["ts"], kv[0]))
+        for i, (c_, rec) in enumerate(order, 1):
+            lt.insert("", tk.END, iid=c_, values=(i, c_, active_students.get(c_, {}).get("student_name", ""), "✅ מורשה" if c_ in lic else "⛔ אין מושב", time.strftime("%d/%m %H:%M", time.localtime(rec["seen"]))))
+    def _release():
+        for c_ in lt.selection(): release_seat(c_)
+        _fill()
+    bf = tk.Frame(w, bg=C["panel"]); bf.pack(pady=8)
+    mkbtn(bf, "♻️ שחרר מושב (למחשבים שיצאו מהשירות)", "#fef3c7", "#92400e", _release, padx=12, pady=4).pack(side=tk.RIGHT, padx=4)
+    mkbtn(bf, "🔄 רענן", "#e2e8f0", "#334155", _fill, padx=12, pady=4).pack(side=tk.RIGHT, padx=4)
+    tk.Label(w, text="* מחשב שנשאר מחוץ לרישיון מופיע כ'אין מושב' ולא מקבל פקודות. שחרור מחשב מחובר מחזיר אותו לסוף התור.",
+             bg=C["panel"], fg=C["mute"], font=("Segoe UI", 8), wraplength=660, justify="right").pack(padx=14, pady=(0, 8))
+    _fill()
+
+# ---------- דיאלוג עדכונים ----------
+def open_update_dialog():
+    from tkinter import filedialog
+    w = tk.Toplevel(app); w.title("🚀 עדכוני תוכנה"); w.geometry("620x420"); w.configure(bg=C["panel"])
+    tk.Label(w, text="🚀 עדכון אוטומטי", bg=C["panel"], fg=C["brand"], font=("Segoe UI", 14, "bold")).pack(pady=(14, 4))
+    lbl = tk.Label(w, text="", bg=C["panel"], fg=C["ink"], font=("Segoe UI", 10), justify="right", wraplength=580); lbl.pack(padx=14, pady=4)
+    def _fill():
+        man = upd_state.get("man")
+        st = UPD.best_staged("teacher")
+        t = f"גרסה מותקנת: {APP_VERSION}\nמקור עדכונים: {update_source() or '— לא הוגדר —'}\n"
+        t += f"{upd_state.get('msg') or 'טרם נבדק'}\n"
+        if st: t += f"✅ גרסה {st[0]} הורדה ומאומתת – תותקן בהפעלה הבאה (או לחץ 'עדכן עכשיו')\n"
+        if man:
+            n_old = sum(1 for i in active_students.values() if core.vtuple(i.get("version", "0")) < core.vtuple(man["version"]))
+            t += f"תלמידים שגרסתם ישנה: {n_old} (מתעדכנים אוטומטית כשהמחשב פנוי – לא באמצע נעילה/מבחן/שידור)"
+        lbl.config(text=t)
+    def _check():
+        lbl.config(text="בודק…")
+        def run():
+            check_updates(force_push=True)
+            try: w.after(0, _fill)
+            except Exception: pass
+        threading.Thread(target=run, daemon=True).start()
+    def _now():
+        if not UPD.best_staged("teacher"): messagebox.showinfo("עדכון", "אין עדכון מוכן להתקנה."); return
+        if messagebox.askyesno("עדכון", "התוכנה תיסגר ותיפתח מחדש בגרסה החדשה. להמשיך?"): apply_teacher_update_now()
+    def _folder():
+        d = filedialog.askdirectory(title="בחר תיקייה שמכילה manifest.json והקבצים (release)")
+        if d:
+            open(UPDATE_SRC_FILE, "w", encoding="utf-8").write(d); _check()
+    def _clear():
+        try: os.remove(UPDATE_SRC_FILE)
+        except Exception: pass
+        _fill()
+    bf = tk.Frame(w, bg=C["panel"]); bf.pack(pady=8)
+    mkbtn(bf, "🔎 בדוק עכשיו", C["brand"], "white", _check, padx=14, pady=5).pack(side=tk.RIGHT, padx=4)
+    mkbtn(bf, "⬆️ עדכן עכשיו", "#d1fae5", "#065f46", _now, padx=14, pady=5).pack(side=tk.RIGHT, padx=4)
+    mkbtn(bf, "📁 מקור ידני (תיקייה/רשת)", "#e0e7ff", "#3730a3", _folder, padx=12, pady=5).pack(side=tk.RIGHT, padx=4)
+    mkbtn(bf, "↩️ חזור למקור ברירת מחדל", "#f1f5f9", "#334155", _clear, padx=12, pady=5).pack(side=tk.RIGHT, padx=4)
+    tk.Label(w, text="כל עדכון חתום דיגיטלית ע\"י היוצר ומאומת (חתימה + SHA-256) לפני התקנה – קובץ מזויף ייפסל.\nהמורה מוריד פעם אחת ומפיץ לכיתה ברשת המקומית (פורט 44557), בלי שכל תלמיד יצטרך אינטרנט.",
+             bg=C["panel"], fg=C["mute"], font=("Segoe UI", 9), justify="right", wraplength=580).pack(padx=14, pady=10)
+    _fill()
+
+# ---------- דיאלוג מבחן ----------
+EXAM_PREF_FILE = os.path.join(TDATA_DIR, "exam_prefs.json")
+def ask_exam(targets):
+    if not targets:
+        messagebox.showinfo("מבחן", "אין תלמידים מורשים/נבחרים."); return
+    pref = _load_json(EXAM_PREF_FILE, {})
+    w = tk.Toplevel(app); w.title("🛡️ נעילה למבחן הרמטי"); w.geometry("560x430"); w.configure(bg=C["panel"]); w.grab_set()
+    tk.Label(w, text=f"🛡️ מבחן הרמטי · {len(targets)} מחשבים", bg=C["panel"], fg=C["exam"], font=("Segoe UI", 14, "bold")).pack(pady=(14, 6))
+    tk.Label(w, text="כתובת המבחן:", bg=C["panel"], fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20)
+    ue = tk.Entry(w, font=("Segoe UI", 11), relief="solid", bd=1, justify="left"); ue.insert(0, pref.get("url", "https://forms.gle/")); ue.pack(fill=tk.X, padx=20, pady=3)
+    tk.Label(w, text="משך המבחן בדקות (0 = ללא הגבלה; בתום הזמן הנעילה משתחררת אוטומטית):", bg=C["panel"], fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20, pady=(8, 0))
+    me = tk.Spinbox(w, from_=0, to=600, width=8, font=("Segoe UI", 11)); me.delete(0, tk.END); me.insert(0, str(pref.get("minutes", 90))); me.pack(anchor="e", padx=20, pady=3)
+    tk.Label(w, text="דומיינים נוספים מותרים (אופציונלי, מופרדים בפסיק – למשל קישור לקובץ/מחשבון):", bg=C["panel"], fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20, pady=(8, 0))
+    ae = tk.Entry(w, font=("Segoe UI", 11), relief="solid", bd=1, justify="left"); ae.insert(0, pref.get("allow", "")); ae.pack(fill=tk.X, padx=20, pady=3)
+    tk.Label(w, text="במהלך המבחן: אין מעבר בין חלונות (Win / Alt+Tab / Alt+F4 חסומים), מנהל המשימות כבוי,\nלשוניות מחוץ לאתר המבחן נסגרות מיד, והחלון תמיד בחזית. הנעילה שורדת הפעלה מחדש של המחשב.\nלשחרור: '❌ צא ממבחן'.",
+             bg=C["panel"], fg=C["mute"], font=("Segoe UI", 9), justify="right", wraplength=510).pack(padx=20, pady=10)
+    def _go():
+        u = ue.get().strip()
+        if not u.lower().startswith(("http://", "https://")):
+            messagebox.showwarning("מבחן", "הכתובת חייבת להתחיל ב-https://", parent=w); return
+        try: mins = max(0, int(me.get()))
+        except Exception: mins = 90
+        al = ae.get().strip()
+        try: open(EXAM_PREF_FILE, "w", encoding="utf-8").write(json.dumps({"url": u, "minutes": mins, "allow": al}, ensure_ascii=False))
+        except Exception: pass
+        broadcast_cmd({"command": "START_EXAM", "url": u, "minutes": mins, "allow": al, "targets": list(targets)})
+        w.destroy()
+    mkbtn(w, "🚀 התחל מבחן", C["exam"], "white", _go, font=("Segoe UI", 12, "bold"), padx=30, pady=7).pack(pady=6)
+
+# ---------- מסך כניסה ----------
+login_f = tk.Frame(app, bg="#ffffff", padx=40, pady=0, highlightbackground="#1e3a5f", highlightthickness=1)
+login_f.place(relx=0.5, rely=0.5, anchor="center")
+tk.Frame(login_f, bg=C["wifi"], height=6).pack(fill=tk.X)
+tk.Label(login_f, text="iCademiA Control", fg=C["brand"], bg="#ffffff", font=("Segoe UI", 20, "bold")).pack(pady=(18, 0))
+tk.Label(login_f, text=f"עמדת מורה · v{TEACHER_VERSION}", fg=C["mute"], bg="#ffffff", font=("Segoe UI", 9)).pack(pady=(0, 10))
+tk.Label(login_f, text="שם בית הספר (אופציונלי):", bg="#ffffff", fg="#475569", font=("Segoe UI", 10, "bold")).pack()
+school_choices = [f"{nm} ({sy})" for sy, nm in NESHER_SCHOOLS]
+sn_e = ttk.Combobox(login_f, values=school_choices, font=("Segoe UI", 11), justify="center", width=26)
+_saved_school = _load_json(os.path.join(TDATA_DIR, "last_school.json"), {})
+sn_e.set(_saved_school.get("name", "")); sn_e.pack(pady=3)
+tk.Label(login_f, text="סמל מוסד (אופציונלי – נדרש רק לרישיון חתום):", bg="#ffffff", fg="#475569", font=("Segoe UI", 10, "bold")).pack()
+sy_e = tk.Entry(login_f, font=("Segoe UI", 12), justify="center", width=18, relief="solid", bd=1); sy_e.insert(0, _saved_school.get("symbol", "")); sy_e.pack(pady=3)
+def _on_sch_pick(e=None):
+    v = sn_e.get()
+    for sy, nm in NESHER_SCHOOLS:
+        if sy in v or nm in v:
+            sy_e.delete(0, tk.END); sy_e.insert(0, sy); break
+sn_e.bind("<<ComboboxSelected>>", _on_sch_pick)
+tk.Label(login_f, text="סיסמת מורה (1234):", bg="#ffffff", fg="#475569", font=("Segoe UI", 10, "bold")).pack()
+ep = tk.Entry(login_f, show="*", font=("Segoe UI", 13), justify="center", width=18, relief="solid", bd=1); ep.pack(pady=4); ep.focus()
+
+def build_dashboard():
+    app.configure(bg=C["bg"])
+    class_var = tk.StringVar(value=classes_list[0])
+    show_unassigned_var = tk.BooleanVar(value=True)
+
+    # ----- כותרת כהה עם צ'יפים חיים -----
+    hdr = tk.Frame(app, bg=C["dark"], padx=12, pady=7); hdr.pack(fill=tk.X)
+    tk.Label(hdr, text="iCademiA Control", bg=C["dark"], fg="#ffffff", font=("Segoe UI", 15, "bold")).pack(side=tk.RIGHT)
+    chip(hdr, f"v{TEACHER_VERSION}", "#1e293b", "#7dd3fc").pack(side=tk.RIGHT, padx=6)
+    chip(hdr, f"🏫 {SCHOOL_NAME} ({SCHOOL_SYMBOL})", "#0c4a6e", "#e0f2fe").pack(side=tk.RIGHT, padx=2)
+    chip_total = chip(hdr, "💻 0"); chip_total.pack(side=tk.LEFT, padx=2)
+    chip_wired = chip(hdr, "🔌 קווי 0", "#064e3b", "#a7f3d0"); chip_wired.pack(side=tk.LEFT, padx=2)
+    chip_wifi = chip(hdr, "📶 Wi-Fi 0", "#0c4a6e", "#bae6fd"); chip_wifi.pack(side=tk.LEFT, padx=2)
+    chip_cloud = chip(hdr, "☁️ ענן", "#334155", "#e2e8f0"); chip_cloud.pack(side=tk.LEFT, padx=2)
+    chip_scan = chip(hdr, "🔎 סריקה", "#312e81", "#c7d2fe"); chip_scan.pack(side=tk.LEFT, padx=2)
+    chip_lic = chip(hdr, "🔑 רישיון", "#78350f", "#fde68a"); chip_lic.pack(side=tk.LEFT, padx=2)
+    chip_lic.config(cursor="hand2"); chip_lic.bind("<Button-1>", lambda e: open_license_dialog())
+    chip_upd = chip(hdr, "⬆️ עדכון מוכן", "#065f46", "#d1fae5"); chip_upd.config(cursor="hand2")
+    chip_upd.bind("<Button-1>", lambda e: open_update_dialog())
+
+    alerts_holder = tk.Frame(app, bg=C["bg"])
+    alerts_holder.pack(fill=tk.X)
+
+    lic_banner = tk.Label(alerts_holder, text="⛔ הרישיון של בית ספר זה פג תוקף או הושבת ע\"י האדמין – השליטה במחשבי התלמידים חסומה עד להפעלה מחדש", bg=C["bad"], fg="white", font=("Segoe UI", 10, "bold"), pady=4)
+
+    help_banner = tk.Frame(alerts_holder, bg=C["warn"], highlightbackground="#b45309", highlightthickness=2, padx=14, pady=5)
+    help_banner_lbl = tk.Label(help_banner, text="", bg=C["warn"], fg="#ffffff", font=("Segoe UI", 11, "bold"))
+    help_banner_lbl.pack(side=tk.RIGHT, padx=6)
+
+    floating_help_win = [None]
+    floating_help_lbl = [None]
+
+    def _dismiss_all_help_banner():
+        waiting = list(sticky_help_active.keys()) + [c for c, inf in active_students.items() if inf.get("help_requested")]
+        if waiting: clear_student_help_immediately(list(set(waiting)))
+        help_banner.pack_forget()
+        if floating_help_win[0] is not None:
+            try: floating_help_win[0].destroy()
+            except Exception: pass
+            floating_help_win[0] = None; floating_help_lbl[0] = None
+
+    mkbtn(help_banner, "✕ סגור", "#b45309", "white", _dismiss_all_help_banner, padx=8, pady=2).pack(side=tk.LEFT, padx=3)
+    mkbtn(help_banner, "✓ סמן טופל (סגור התראה)", "#ffffff", "#92400e", _dismiss_all_help_banner, padx=10, pady=2).pack(side=tk.LEFT, padx=3)
+
+    def sync_help_alert_ui():
+        waiting_comps = list(sticky_help_active.keys())
+        waiting_help = []
+        for c in waiting_comps:
+            inf = active_students.get(c, {})
+            waiting_help.append(f"{inf.get('student_name') or c} ({c})")
+        if waiting_help:
+            msg_txt = f"✋ קריאת עזרה מתלמיד: {', '.join(waiting_help)}"
+            help_banner_lbl.config(text=msg_txt)
+            if not help_banner.winfo_ismapped():
+                help_banner.pack(fill=tk.X, pady=1)
+            if floating_help_win[0] is None or not floating_help_win[0].winfo_exists():
+                fw = tk.Toplevel(app)
+                floating_help_win[0] = fw
+                fw.overrideredirect(True)
+                fw.attributes("-topmost", True)
+                fw_w, fw_h = 460, 42
+                fw_x = max(20, (sw_screen - fw_w) // 2)
+                fw.geometry(f"{fw_w}x{fw_h}+{fw_x}+12")
+                fw.configure(bg=C["help"], highlightbackground="#ffffff", highlightthickness=2)
+                fl = tk.Label(fw, text=msg_txt, bg=C["help"], fg="white", font=("Segoe UI", 10, "bold"))
+                fl.pack(side=tk.RIGHT, padx=10)
+                floating_help_lbl[0] = fl
+                mkbtn(fw, "✓ טופל", "#ffffff", "#9a3412", _dismiss_all_help_banner, padx=8, pady=2).pack(side=tk.LEFT, padx=6, pady=6)
+            elif floating_help_lbl[0] is not None:
+                floating_help_lbl[0].config(text=msg_txt)
+        else:
+            if help_banner.winfo_ismapped():
+                help_banner.pack_forget()
+            if floating_help_win[0] is not None:
+                try: floating_help_win[0].destroy()
+                except Exception: pass
+                floating_help_win[0] = None; floating_help_lbl[0] = None
+
+    def get_vis():
+        ch = class_var.get(); su = show_unassigned_var.get()
+        return {c: i for c, i in active_students.items() if ch in i.get("classes", []) or su or len(i.get("classes", [])) == 0}
+
+    def get_targets(ov=None):
+        lic = licensed_set()
+        if ov: return [ov] if ov in lic else []
+        v = get_vis(); t = [c for c in v if c in checked_computers]
+        t = t if t else list(v.keys())
+        return [c for c in t if c in lic]       # רק מחשבים עם מושב ברישיון
+
+    def add_new_class_btn():
+        nc = simpledialog.askstring("יצירת כיתה חדשה", "הזן שם לכיתה החדשה (למשל: כיתה ח3 / מדעים ז1):")
+        if nc and nc.strip():
+            clean = nc.strip()
+            if clean not in classes_list:
+                classes_list.append(clean)
+                save_classes_list()
+            cb.config(values=classes_list)
+            class_var.set(clean)
+
+    def delete_class_btn():
+        cur = class_var.get()
+        if len(classes_list) <= 1: return
+        if messagebox.askyesno("מחיקת כיתה", f"האם להסיר את '{cur}' מרשימת הכיתות?"):
+            classes_list.remove(cur)
+            save_classes_list()
+            cb.config(values=classes_list)
+            class_var.set(classes_list[0])
+
+    def toggle_students_pill_btn():
+        global students_pill_hidden
+        students_pill_hidden = not students_pill_hidden
+        cmd = "HIDE_PILL" if students_pill_hidden else "SHOW_PILL"
+        broadcast_cmd({"command": cmd, "targets": get_targets()}, bypass_license=True)
+
+    def open_guide_window():
+        gw = tk.Toplevel(app); gw.title("מדריך הפעלה מהיר - iCademiA Control"); gw.geometry("640x520"); gw.configure(bg="#ffffff")
+        tk.Label(gw, text="📖 מדריך הפעלה מהיר למורה (v29)", bg="#ffffff", fg=C["brand"], font=("Segoe UI", 13, "bold")).pack(pady=10)
+        lines = [
+            "1. שיוך עמדות ראשוני: בחר כיתה ולחץ '🔍 שיוך'. מספרי עמדה יופיעו אצל התלמידים.",
+            "   סמן/בטל סימון כדי לשייך או להסיר מחשבים מהכיתה.",
+            "",
+            "2. סימון תלמידים (☑): לחץ או גרור עם העכבר בעמודת ☑ בטבלה או על כרטיסי המסכים.",
+            "   לחיצה על כותרת ☑ מסמנת/מבטלת סימון של כל הכיתה. קליק ימני פותח את כל הפעולות.",
+            "",
+            "3. הסתרת שורת התלמיד: לחיצה על '✕ הסתר' אצל התלמיד או '👁️ הצג/הסתר תגית תלמיד' אצל",
+            "   המורה מעלימה לחלוטין את השורה ממסך התלמיד.",
+            "",
+            "4. מחשבים ברשת אחרת (קווי ↔ Wi-Fi): לחץ '🌐 רשת' והוסף את הטווח של הרשת השנייה",
+            "   (למשל 10.57.121.0/24). המורה סורק ישירות ומתחבר – בלי תלות ב-broadcast.",
+            "",
+            "5. משהו לא מתחבר? לחץ '🩺 אבחון': OPEN = תקין | REFUSED = הסוכן לא רץ |",
+            "   TIMEOUT = חומת אש או בידוד AP חוסמים את פורט " + str(CTRL_PORT) + " (בקש ממנהל הרשת לפתוח).",
+            "",
+            "6. Veyon ממשיך לעבוד במקביל – iCademiA משתמש בפורט נפרד."
+        ]
+        txt = chr(10).join(lines)
+        tk.Label(gw, text=txt, bg="#f8fafc", fg="#1e293b", font=("Segoe UI", 10), justify="right", padx=14, pady=12).pack(fill=tk.BOTH, expand=True, padx=14, pady=6)
+        mkbtn(gw, "סגור הדרכה", C["brand"], "white", gw.destroy, padx=14, pady=5).pack(pady=8)
+
+    def open_url_favorites_dialog(target_override=None):
+        if not is_school_licensed(): return
+        uw = tk.Toplevel(app); uw.title("🔗 רשימת אתרים מועדפים ושיגור מהיר"); uw.geometry("560x450"); uw.configure(bg="#ffffff")
+        tk.Label(uw, text="בחר אתר לשיגור מיידי לתלמידים או הוסף אתר לרשימה הקבועה:", bg="#ffffff", fg="#1e1b4b", font=("Segoe UI", 10, "bold")).pack(pady=8)
+        lf = tk.Frame(uw, bg="#f8fafc", padx=8, pady=6); lf.pack(fill=tk.BOTH, expand=True, padx=14, pady=4)
+        def _render_favs():
+            for w in lf.winfo_children(): w.destroy()
+            for idx, item in enumerate(url_favorites):
+                row = tk.Frame(lf, bg="#ffffff", pady=3, padx=6, highlightbackground="#e2e8f0", highlightthickness=1)
+                row.pack(fill=tk.X, pady=2)
+                tk.Label(row, text=f"{item.get('title')}  ({item.get('url')})", bg="#ffffff", fg="#1e293b", font=("Segoe UI", 9, "bold")).pack(side=tk.RIGHT)
+                mkbtn(row, "🚀 שגר", "#4f46e5", "white",
+                      (lambda u=item.get("url"): (broadcast_cmd({"command": "OPEN_URL", "url": u, "targets": get_targets(target_override)}), uw.destroy())), font=("Segoe UI", 8, "bold"), padx=8, pady=1).pack(side=tk.LEFT, padx=3)
+                mkbtn(row, "🗑️", "#fee2e2", "#991b1b",
+                      (lambda i=idx: (url_favorites.pop(i), save_url_favorites(), _render_favs())), font=("Segoe UI", 8, "bold"), padx=5, pady=1).pack(side=tk.LEFT, padx=2)
+        _render_favs()
+        add_f = tk.Frame(uw, bg="#ffffff", pady=6); add_f.pack(fill=tk.X, padx=14)
+        e_url = tk.Entry(add_f, font=("Segoe UI", 9), width=30); e_url.insert(0, "https://"); e_url.pack(side=tk.LEFT, padx=3)
+        e_tit = tk.Entry(add_f, font=("Segoe UI", 9), width=18); e_tit.insert(0, "שם האתר"); e_tit.pack(side=tk.LEFT, padx=3)
+        def _add_fav():
+            t, u = e_tit.get().strip(), e_url.get().strip()
+            if t and u:
+                url_favorites.append({"title": t, "url": u}); save_url_favorites(); _render_favs()
+        mkbtn(add_f, "➕ הוסף למועדפים", C["ok"], "white", _add_fav, padx=10, pady=3).pack(side=tk.RIGHT, padx=3)
+
+    def start_screen_broadcast():
+        global teacher_broadcasting
+        if teacher_broadcasting: return
+        tgs = get_targets()
+        if not broadcast_cmd({"command": "START_TEACHER_BROADCAST", "targets": tgs}): return
+        teacher_broadcasting = True
+        def _loop():
+            while teacher_broadcasting and is_school_licensed():
+                b64 = capture_teacher_screen_b64()
+                if b64 and teacher_broadcasting:
+                    broadcast_cmd({"command": "TEACHER_SCREEN_FRAME", "image_b64": b64, "targets": tgs}, bypass_license=True)
+                time.sleep(1.5)
+        threading.Thread(target=_loop, daemon=True).start()
+
+    def stop_screen_broadcast():
+        global teacher_broadcasting
+        teacher_broadcasting = False
+        tgs = get_targets()
+        broadcast_cmd({"command": "STOP_TEACHER_BROADCAST", "targets": tgs}, bypass_license=True)
+
+    def push_ota_students(targets_list):
+        # בדיקת עדכון מיידית: המורה בודק את המקור, ואז מציע עדכון לתלמידים שגרסתם ישנה
+        def run():
+            check_updates(force_push=True)
+            broadcast_cmd({"command": "OTA_UPDATE", "target_role": "student", "targets": list(targets_list) or "ALL"}, bypass_license=True)
+        threading.Thread(target=run, daemon=True).start()
+
+    def watch_live(comp=None):
+        if not is_school_licensed(): return
+        if not comp:
+            sel = tr.selection()
+            if not sel: return
+            comp = sel[0]
+        w = tk.Toplevel(app); w.title(f"מסך חי: {comp}"); w.geometry("760x480")
+        lbl = tk.Label(w, text="טוען מסך...", bg="#e2e8f0", font=("Segoe UI", 13, "bold")); lbl.pack(fill=tk.BOTH, expand=True)
+        def poll():
+            if not w.winfo_exists() or not is_school_licensed(): return
+            broadcast_cmd({"command": "REQUEST_SCREEN", "targets": [comp]})
+            b64 = live_frames.get(comp, "")
+            if b64:
+                try: p = tk.PhotoImage(data=b64); lbl.config(image=p, text=""); lbl.image = p
+                except Exception: pass
+            w.after(1400, poll)
+        poll()
+
+    def edit_student_name_dialog(comp):
+        if not is_school_licensed(): return
+        cur_name = active_students.get(comp, {}).get("student_name", comp)
+        nn = simpledialog.askstring("עריכת שם תלמיד", f"הזן שם חדש עבור {comp}:", initialvalue=cur_name)
+        if nn and nn.strip():
+            broadcast_cmd({"command": "SET_NAME", "targets": [comp], "student_name": nn.strip()})
+
+    def open_pairing_dialog():
+        if not is_school_licensed(): return
+        ch = class_var.get()
+        st_map = {}
+        for idx, c in enumerate(sorted(active_students.keys()), start=1): st_map[c] = idx
+        broadcast_cmd({"command": "SHOW_PAIRING", "station_numbers": st_map, "targets": "ALL"})
+        dlg = tk.Toplevel(app); dlg.title(f"שיוך והסרת שיוך עמדות - {ch}"); dlg.geometry("560x540"); dlg.configure(bg="#ffffff")
+        tk.Label(dlg, text=f"סמן עמדות לשיוך אל {ch} (בטל סימון להסרת שיוך):", bg="#ffffff", fg="#0f766e", font=("Segoe UI", 11, "bold")).pack(pady=8)
+        lf = tk.Frame(dlg, bg="#f8fafc", padx=10, pady=8); lf.pack(fill=tk.BOTH, expand=True, padx=14, pady=6)
+        vars_map = {}
+        for c, num in st_map.items():
+            inf = active_students.get(c, {})
+            is_in = ch in inf.get("classes", [])
+            v = tk.BooleanVar(value=is_in)
+            vars_map[c] = v
+            row = tk.Frame(lf, bg="#f8fafc"); row.pack(fill=tk.X, pady=3)
+            tk.Checkbutton(row, variable=v, bg="#f8fafc").pack(side=tk.RIGHT)
+            cur_c = ",".join(inf.get("classes", [])) or "לא משויך"
+            tk.Label(row, text=f"עמדה {num} | {inf.get('student_name') or c} ({c} - {inf.get('net_type','')} {inf.get('lan_ip','')})  [{cur_c}]", bg="#f8fafc", font=("Segoe UI", 10, "bold")).pack(side=tk.RIGHT, padx=6)
+        def _save_pair():
+            for c, v in vars_map.items():
+                was_in = ch in active_students.get(c, {}).get("classes", [])
+                if v.get():
+                    broadcast_cmd({"command": "ASSIGN_CLASS", "targets": [c], "class_name": ch})
+                    active_students.get(c, {}).setdefault("classes", [])
+                    if ch not in active_students[c]["classes"]: active_students[c]["classes"].append(ch)
+                elif was_in:
+                    broadcast_cmd({"command": "UNASSIGN_CLASS", "targets": [c], "class_name": ch})
+                    if ch in active_students[c]["classes"]: active_students[c]["classes"].remove(ch)
+            broadcast_cmd({"command": "DISMISS_PAIRING", "targets": "ALL"})
+            dlg.destroy()
+        def _cancel_pair():
+            broadcast_cmd({"command": "DISMISS_PAIRING", "targets": "ALL"})
+            dlg.destroy()
+        dlg.protocol("WM_DELETE_WINDOW", _cancel_pair)
+        bf = tk.Frame(dlg, bg="#ffffff"); bf.pack(fill=tk.X, padx=14, pady=10)
+        mkbtn(bf, "✅ שמור שיוכים לכיתה", "#0d9488", "white", _save_pair, padx=12, pady=5).pack(side=tk.RIGHT, padx=4)
+        mkbtn(bf, "ביטול", "#e2e8f0", "#334155", _cancel_pair, padx=12, pady=5).pack(side=tk.LEFT, padx=4)
+
+    def unassign_selected_cmd():
+        if not is_school_licensed(): return
+        ch = class_var.get()
+        tgs = get_targets()
+        if not tgs: return
+        broadcast_cmd({"command": "UNASSIGN_CLASS", "targets": tgs, "class_name": ch})
+        for c in tgs:
+            if c in active_students and ch in active_students[c].get("classes", []):
+                active_students[c]["classes"].remove(ch)
+
+    def set_mode_ui(m):
+        global display_mode
+        display_mode = m
+        for k in list(card_widgets.keys()):
+            try: card_widgets[k]["f"].destroy()
+            except Exception: pass
+        card_widgets.clear()
+        if m == "MATRIX36":
+            try: main_pane.forget(top_table_frame)
+            except Exception: pass
+        else:
+            try:
+                if str(top_table_frame) not in main_pane.panes():
+                    main_pane.insert(0, top_table_frame, weight=1)
+            except Exception: pass
+
+    # ----- סרגל כלים -----
+    top = tk.Frame(app, bg="#ffffff", pady=5, padx=8, highlightbackground=C["line"], highlightthickness=1); top.pack(fill=tk.X)
+    cb = ttk.Combobox(top, textvariable=class_var, values=classes_list, state="readonly", width=12, font=("Segoe UI", 10, "bold")); cb.pack(side=tk.RIGHT, padx=2)
+    mkbtn(top, "➕ כיתה", "#d1fae5", "#065f46", add_new_class_btn, font=("Segoe UI", 8, "bold"), padx=7, pady=2).pack(side=tk.RIGHT, padx=2)
+    mkbtn(top, "🗑️", "#ffe4e6", "#9f1239", delete_class_btn, font=("Segoe UI", 8, "bold"), padx=6, pady=2).pack(side=tk.RIGHT, padx=1)
+    tk.Checkbutton(top, text="הצג הכל / לא משויכים", variable=show_unassigned_var, bg="#ffffff", fg="#475569", activebackground="#ffffff", font=("Segoe UI", 8, "bold")).pack(side=tk.RIGHT, padx=4)
+    mkbtn(top, "📋+🖥️ משולב", "#e0f2fe", "#0369a1", lambda: set_mode_ui("BOTH"), font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=2)
+    mkbtn(top, "🔲 36 מסכים", "#e0e7ff", "#3730a3", lambda: set_mode_ui("MATRIX36"), font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=2)
+
+    mkbtn(top, "🚀 עדכונים", "#d1fae5", "#065f46", open_update_dialog, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.LEFT, padx=2)
+    mkbtn(top, "🔑 רישיון", "#fef3c7", "#92400e", open_license_dialog, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.LEFT, padx=2)
+    mkbtn(top, "👁️ הצג/הסתר תגית תלמיד", "#f1f5f9", "#334155", toggle_students_pill_btn, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.LEFT, padx=2)
+    mkbtn(top, "🌐 רשת", "#e0e7ff", "#3730a3", open_network_dialog, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.LEFT, padx=2)
+    mkbtn(top, "🩺 אבחון", "#ede9fe", "#5b21b6", open_diag_window, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.LEFT, padx=2)
+    mkbtn(top, "📖 הדרכה", "#e0f2fe", "#0369a1", open_guide_window, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.LEFT, padx=2)
+
+    # ----- 12 כפתורי פעולה -----
+    cf = tk.Frame(app, bg=C["bg"], padx=6, pady=4); cf.pack(fill=tk.X, padx=8, pady=2)
+    for i in range(12): cf.columnconfigure(i, weight=1, uniform="b")
+    btns = [
+        ("🔒 החשך", "#ffe4e6", "#9f1239", lambda: broadcast_cmd({"command": "LOCK", "targets": get_targets()}), 0),
+        ("🔓 שחרר", "#d1fae5", "#065f46", lambda: broadcast_cmd({"command": "UNLOCK", "targets": get_targets()}), 1),
+        ("📺 שדר מסך", "#dbeafe", "#1e40af", start_screen_broadcast, 2),
+        ("⏹️ עצור שידור", "#e2e8f0", "#334155", stop_screen_broadcast, 3),
+        ("💬 הודעה", "#e0f2fe", "#0369a1", lambda: (lambda m: broadcast_cmd({"command": "TEACHER_MSG", "text": m, "targets": get_targets()}) if m else None)(simpledialog.askstring("הודעה", "הקלד הודעה:")), 4),
+        ("🔗 אתרים", "#e0e7ff", "#3730a3", lambda: open_url_favorites_dialog(), 5),
+        ("🛡️ מבחן", "#f3e8ff", "#6b21a8", lambda: ask_exam(get_targets()), 6),
+        ("❌ צא ממבחן", "#e2e8f0", "#334155", lambda: broadcast_cmd({"command": "EXIT_EXAM", "targets": get_targets()}), 7),
+        ("🪪 שמות", "#fef3c7", "#92400e", lambda: broadcast_cmd({"command": "ASK_NAME", "targets": get_targets()}), 8),
+        ("🆘 SOS", "#ffedd5", "#9a3412", lambda: (lambda ch: messagebox.showinfo("SOS", f"קוד שחרור: {compute_sos_pin(ch)}") if ch else None)(simpledialog.askstring("SOS", "קוד אתגר:")), 9),
+        ("🔍 שיוך", "#ccfbf1", "#115e59", open_pairing_dialog, 10),
+        ("🚫 הסר שיוך", "#fae8ff", "#86198f", unassign_selected_cmd, 11)
+    ]
+    btn_widgets = []
+    for t, bg_c, fg_c, cm, col_i in btns:
+        b = mkbtn(cf, t, bg_c, fg_c, cm, font=("Segoe UI", 8 if IS_COMPACT_14 else 9, "bold"), padx=3, pady=5)
+        b.grid(row=0, column=col_i, sticky="ew", padx=2, pady=1)
+        btn_widgets.append(b)
+
+    # ----- שורת סטטוס תחתונה + צ'אט -----
+    status_bar = tk.Frame(app, bg=C["dark"], padx=10, pady=3); status_bar.pack(fill=tk.X, side=tk.BOTTOM)
+    status_lbl = tk.Label(status_bar, text="", bg=C["dark"], fg="#94a3b8", font=("Segoe UI", 8)); status_lbl.pack(side=tk.RIGHT)
+    tk.Label(status_bar, text="Veyon נפרד · פורט בקרה TCP " + str(CTRL_PORT), bg=C["dark"], fg="#64748b", font=("Segoe UI", 8)).pack(side=tk.LEFT)
+
+    chat_f = tk.LabelFrame(app, text="💬 הודעות צ'אט מתלמידים", bg="#ffffff", fg="#475569", font=("Segoe UI", 8, "bold"), padx=6, pady=1)
+    chat_f.pack(fill=tk.X, padx=8, pady=1, side=tk.BOTTOM)
+    chat_lb = tk.Listbox(chat_f, height=2, font=("Segoe UI", 8), bd=0, bg="#f8fafc", highlightthickness=0); chat_lb.pack(fill=tk.X)
+
+    main_pane = ttk.PanedWindow(app, orient=tk.VERTICAL)
+    main_pane.pack(fill=tk.BOTH, expand=True, padx=8, pady=2)
+
+    top_table_frame = tk.Frame(main_pane, bg="#ffffff", highlightbackground=C["line"], highlightthickness=1)
+    tr_scroll = ttk.Scrollbar(top_table_frame, orient="vertical")
+    tr = ttk.Treeview(top_table_frame, columns=("Check", "Name", "Comp", "IP", "Net", "Battery", "Classes", "Win", "State"), show="headings", height=3 if IS_COMPACT_14 else 4, yscrollcommand=tr_scroll.set)
+    tr_scroll.config(command=tr.yview)
+    tr_scroll.pack(side=tk.LEFT, fill=tk.Y)
+    for col, txt_, w in [("Check","☑",36),("Name","שם תלמיד",160),("Comp","מחשב",110),("IP","כתובת IP",105),("Net","רשת",70),("Battery","סוללה",70),("Classes","כיתות",115),("Win","חלון פעיל",170),("State","מצב",95)]:
+        tr.heading(col, text=txt_); tr.column(col, width=w, anchor="center")
+    tr.tag_configure("help_row", background="#fef3c7", foreground="#92400e")
+    tr.tag_configure("locked_row", background="#f1f5f9", foreground="#475569")
+    tr.tag_configure("exam_row", background="#f3e8ff", foreground="#6b21a8")
+    tr.tag_configure("off_row", background="#ffffff", foreground="#94a3b8")
+    tr.pack(fill=tk.BOTH, expand=True)
+    main_pane.add(top_table_frame, weight=1)
+
+    def _toggle_all_checks():
+        vis_keys = list(get_vis().keys())
+        if all(k in checked_computers for k in vis_keys):
+            for k in vis_keys: checked_computers.discard(k)
+        else:
+            for k in vis_keys: checked_computers.add(k)
+    tr.heading("Check", text="☑", command=_toggle_all_checks)
+
+    drag_check_target = [True]
+    def _on_tree_click(e):
+        row_id = tr.identify_row(e.y)
+        col_id = tr.identify_column(e.x)
+        if row_id and col_id == "#1":
+            if row_id in checked_computers:
+                checked_computers.discard(row_id); drag_check_target[0] = False
+            else:
+                checked_computers.add(row_id); drag_check_target[0] = True
+    def _on_tree_drag(e):
+        row_id = tr.identify_row(e.y)
+        if row_id:
+            if drag_check_target[0]: checked_computers.add(row_id)
+            else: checked_computers.discard(row_id)
+    tr.bind("<Button-1>", _on_tree_click)
+    tr.bind("<B1-Motion>", _on_tree_drag)
+    tr.bind("<Double-1>", lambda e: watch_live())
+
+    ctx_menu = tk.Menu(app, tearoff=0, font=("Segoe UI", 9, "bold"))
+    ctx_c = [None]
+    ctx_menu.add_command(label="👁️ צפה במסך בגדול", command=lambda: watch_live(ctx_c[0]))
+    ctx_menu.add_command(label="✅ סמן שהעזרה טופלה", command=lambda: clear_student_help_immediately([ctx_c[0]]))
+    ctx_menu.add_command(label="💬 שלח הודעה לתלמיד זה", command=lambda: (lambda m: broadcast_cmd({"command": "TEACHER_MSG", "text": m, "targets": [ctx_c[0]]}) if m else None)(simpledialog.askstring("הודעה אישית", "הקלד הודעה:")))
+    ctx_menu.add_command(label="🔗 שלח קישור / מועדפים לתלמיד זה", command=lambda: open_url_favorites_dialog(ctx_c[0]))
+    ctx_menu.add_separator()
+    ctx_menu.add_command(label="🔒 נעל מחשב זה", command=lambda: broadcast_cmd({"command": "LOCK", "targets": [ctx_c[0]]}))
+    ctx_menu.add_command(label="🔓 שחרר מחשב זה", command=lambda: broadcast_cmd({"command": "UNLOCK", "targets": [ctx_c[0]]}))
+    ctx_menu.add_command(label="🛡️ נעל למבחן הרמטי", command=lambda: ask_exam(get_targets(ctx_c[0])))
+    ctx_menu.add_command(label="❌ צא ממבחן", command=lambda: broadcast_cmd({"command": "EXIT_EXAM", "targets": [ctx_c[0]]}))
+    ctx_menu.add_separator()
+    ctx_menu.add_command(label="✏️ ערוך שם תלמיד", command=lambda: edit_student_name_dialog(ctx_c[0]))
+    ctx_menu.add_command(label="🔒 נעל אפשרות שינוי שם אצל התלמיד", command=lambda: broadcast_cmd({"command": "SET_NAME", "targets": [ctx_c[0]], "name_locked": True}))
+    ctx_menu.add_command(label="🔓 אפשר לתלמיד לשנות שם", command=lambda: broadcast_cmd({"command": "SET_NAME", "targets": [ctx_c[0]], "name_locked": False}))
+    ctx_menu.add_command(label="🙈 הסתר תגית צפה אצל התלמיד", command=lambda: broadcast_cmd({"command": "HIDE_PILL", "targets": [ctx_c[0]]}, bypass_license=True))
+    ctx_menu.add_command(label="👁️ הצג תגית צפה אצל התלמיד", command=lambda: broadcast_cmd({"command": "SHOW_PILL", "targets": [ctx_c[0]]}, bypass_license=True))
+    ctx_menu.add_command(label="📌 שייך / הוסף לכיתה זו", command=lambda: broadcast_cmd({"command": "ASSIGN_CLASS", "targets": [ctx_c[0]], "class_name": class_var.get()}))
+    ctx_menu.add_command(label="🚫 הסר שיוך מכיתה זו", command=lambda: (broadcast_cmd({"command": "UNASSIGN_CLASS", "targets": [ctx_c[0]], "class_name": class_var.get()}), active_students.get(ctx_c[0], {}).get("classes", []).remove(class_var.get()) if class_var.get() in active_students.get(ctx_c[0], {}).get("classes", []) else None))
+    ctx_menu.add_separator()
+    ctx_menu.add_command(label="🚀 עדכן גרסת סוכן לתלמיד זה", command=lambda: push_student_updates([ctx_c[0]], force=True))
+    ctx_menu.add_command(label="♻️ שחרר רישיון (מושב) של מחשב זה", command=lambda: (release_seat(ctx_c[0]), None))
+    ctx_menu.add_command(label="⚡ כבה מחשב זה", command=lambda: broadcast_cmd({"command": "SHUTDOWN", "targets": [ctx_c[0]]}))
+    ctx_menu.add_command(label="🔄 הפעל מחדש מחשב זה", command=lambda: broadcast_cmd({"command": "RESTART", "targets": [ctx_c[0]]}))
+
+    tr.bind("<Button-3>", lambda e: (lambda r: (tr.selection_set(r), ctx_c.__setitem__(0, r), ctx_menu.tk_popup(e.x_root, e.y_root)) if r else None)(tr.identify_row(e.y)))
+
+    sg_outer = tk.LabelFrame(main_pane, text="🖥️ מסכי התלמידים בכיתה (קליק לסימון ☑ | דאבל-קליק להגדלה | קליק ימני לתפריט מלא)", bg="#ffffff", fg="#334155", font=("Segoe UI", 9, "bold"), padx=4, pady=3)
+    main_pane.add(sg_outer, weight=5)
+
+    sg_canvas = tk.Canvas(sg_outer, bg=C["bg"], highlightthickness=0)
+    sg_scroll = ttk.Scrollbar(sg_outer, orient="vertical", command=sg_canvas.yview)
+    sg = tk.Frame(sg_canvas, bg=C["bg"])
+    sg_win_id = sg_canvas.create_window((0, 0), window=sg, anchor="nw")
+    sg_canvas.configure(yscrollcommand=sg_scroll.set)
+    sg_scroll.pack(side=tk.LEFT, fill=tk.Y)
+    sg_canvas.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+
+    sg.bind("<Configure>", lambda e: sg_canvas.configure(scrollregion=sg_canvas.bbox("all")))
+    sg_canvas.bind("<Configure>", lambda e: sg_canvas.itemconfig(sg_win_id, width=e.width))
+    sg_canvas.bind_all("<MouseWheel>", lambda e: sg_canvas.yview_scroll(int(-1*(e.delta/120)), "units"))
+
+    def _toggle_card_check(comp_name):
+        if comp_name in checked_computers: checked_computers.discard(comp_name)
+        else: checked_computers.add(comp_name)
+
+    def _refresh_body():
+        now = time.time()
+        online = {c for c, i in active_students.items() if now - i.get("last_seen", 0) < 20}
+        n_wifi = sum(1 for c in online if "Wi-Fi" in active_students[c].get("net_type", ""))
+        n_wired = len(online) - n_wifi
+        app.title(f"iCademiA Control v{TEACHER_VERSION} - עמדת מורה (מחוברים: {len(online)} | חבילות ענן 443: {cloud_state['rx']})")
+        chip_total.config(text=f"💻 {len(online)} מחוברים / {len(active_students)}")
+        chip_wired.config(text=f"🔌 קווי {n_wired}")
+        chip_wifi.config(text=f"📶 Wi-Fi {n_wifi}")
+        if cloud_state["poll_ok"] and now - cloud_state["poll_ok"] < 30:
+            chip_cloud.config(text="☁️ ענן 443: תקין", bg="#065f46", fg="#d1fae5")
+        else:
+            chip_cloud.config(text="☁️ ענן 443: לא זמין", bg="#7f1d1d", fg="#fecaca")
+        chip_scan.config(text=f"🔎 {scan_info['msg']}")
+        status_lbl.config(text=f"מחשבים ידועים: {len(known_student_hosts)} | טווחי סריקה: {1 + len(net_cfg['manual']) + len(net_cfg['learned'])} | IP מורה: {MY_TEACHER_IP}")
+
+        _used, _cur = lic_usage()
+        lic_set = licensed_set()
+        chip_lic.config(text=f"🔑 {_used}/{_cur['seats']} · עד {_cur['expires']}" if _cur["valid"] else f"⛔ רישיון: {_cur['reason']}",
+                        bg="#78350f" if _cur["valid"] and _used <= _cur["seats"] else "#7f1d1d")
+        if upd_state.get("staged_teacher"):
+            chip_upd.config(text=f"⬆️ גרסה {upd_state['staged_teacher']} מוכנה")
+            if not chip_upd.winfo_ismapped(): chip_upd.pack(side=tk.LEFT, padx=2)
+        elif chip_upd.winfo_ismapped(): chip_upd.pack_forget()
+
+        lic_ok = is_school_licensed()
+        if not lic_ok:
+            if not lic_banner.winfo_ismapped(): lic_banner.pack(fill=tk.X, pady=1)
+            for b in btn_widgets: b.config(state="disabled")
+        else:
+            if lic_banner.winfo_ismapped(): lic_banner.pack_forget()
+            for b in btn_widgets: b.config(state="normal")
+
+        sync_help_alert_ui()
+
+        while not incoming_chats.empty():
+            sn, cp, tx = incoming_chats.get()
+            chat_lb.insert(0, f"[{time.strftime('%H:%M:%S')}] {sn} ({cp}): {tx}")
+        vis = get_vis()
+        saved = tr.selection()
+        ex = set(tr.get_children())
+        for o in (ex - set(vis.keys())): tr.delete(o)
+        for c, inf in sorted(vis.items()):
+            is_hlp = (c in sticky_help_active) or bool(inf.get("help_requested"))
+            is_on = c in online
+            lk_s = " 🔒" if inf.get("name_locked") else ""
+            hlp_s = " ✋ מבקש עזרה!" if is_hlp else ""
+            bat_v = inf.get("battery", 100)
+            net_v = inf.get("net_type", "קווי")
+            net_ic = "📶" if "Wi-Fi" in net_v else "🔌"
+            if not is_on: state_s = "⚫ לא מחובר"
+            elif c not in lic_set: state_s = "⛔ אין רישיון"
+            elif inf.get("is_locked"): state_s = "🔒 נעול"
+            elif inf.get("exam_mode"): state_s = "🛡️ מבחן"
+            else: state_s = "🟢 פתוח"
+            vals = ("☑" if c in checked_computers else "☐", f"{inf.get('student_name') or c}{lk_s}{hlp_s}", c, inf.get("lan_ip", ""), f"{net_ic} {net_v}", f"🔋 {bat_v}%", ",".join(inf.get("classes", [])), inf.get("active_window", ""), state_s)
+            if is_hlp: row_tags = ("help_row",)
+            elif not is_on or c not in lic_set: row_tags = ("off_row",)
+            elif inf.get("is_locked"): row_tags = ("locked_row",)
+            elif inf.get("exam_mode"): row_tags = ("exam_row",)
+            else: row_tags = ()
+            if c in ex: tr.item(c, values=vals, tags=row_tags)
+            else: tr.insert("", tk.END, iid=c, values=vals, tags=row_tags)
+        for s in saved:
+            if s in vis: tr.selection_add(s)
+
+        for stale_c in (set(card_widgets.keys()) - set(vis.keys())):
+            try: card_widgets[stale_c]["f"].destroy()
+            except Exception: pass
+            del card_widgets[stale_c]
+
+        avail_w = max(640, sg_canvas.winfo_width() - 25)
+        if display_mode == "MATRIX36":
+            cols = 6
+            card_w = max(135, int(avail_w / cols) - 12)
+            card_h = max(68, int(card_w * 0.54))
+        else:
+            card_w = 185 if IS_COMPACT_14 else 215
+            card_h = 100 if IS_COMPACT_14 else 118
+            cols = max(3, min(8, avail_w // (card_w + 14)))
+
+        idx = 0
+        for c, inf in sorted(vis.items()):
+            if c not in card_widgets:
+                f = tk.Frame(sg, bg="#ffffff", highlightbackground="#cbd5e1", highlightthickness=2, padx=0, pady=0)
+                strip = tk.Frame(f, height=5, bg=C["wired"]); strip.pack(fill=tk.X)
+                lt = tk.Label(f, text="", bg="#ffffff", fg="#1e293b", font=("Segoe UI", 8 if display_mode == "MATRIX36" else 9, "bold")); lt.pack(padx=3, pady=(3, 0))
+                cv = tk.Canvas(f, width=card_w, height=card_h, bg="#0f172a", highlightthickness=0); cv.pack(padx=4, pady=2)
+                lf_ = tk.Label(f, text="", bg="#ffffff", fg=C["mute"], font=("Segoe UI", 8)); lf_.pack(padx=3, pady=(0, 3))
+                card_widgets[c] = {"f": f, "strip": strip, "lt": lt, "cv": cv, "lf": lf_, "p": None, "key": None}
+                for w_el in (f, strip, lt, cv, lf_):
+                    w_el.bind("<Button-1>", lambda e, x=c: _toggle_card_check(x))
+                    w_el.bind("<Double-1>", lambda e, x=c: watch_live(x))
+                    w_el.bind("<Button-3>", lambda e, x=c: (ctx_c.__setitem__(0, x), ctx_menu.tk_popup(e.x_root, e.y_root)))
+            w = card_widgets[c]
+            w["cv"].config(width=card_w, height=card_h)
+            w["f"].grid(row=idx//cols, column=idx%cols, padx=4, pady=4)
+            is_chk = c in checked_computers
+            is_hlp = (c in sticky_help_active) or bool(inf.get("help_requested"))
+            is_on = c in online
+            net_v = inf.get("net_type", "קווי")
+            is_wifi = "Wi-Fi" in net_v
+            chk_mark = "☑ " if is_chk else "☐ "
+            lk_s = " 🔒" if inf.get("name_locked") else ""
+            hlp_s = "✋ עזרה! " if is_hlp else ""
+            border_col = C["help"] if is_hlp else (C["brand"] if is_chk else "#cbd5e1")
+            bg_col = "#fde68a" if is_hlp else "#ffffff"
+            if is_hlp: strip_col = C["help"]
+            elif not is_on: strip_col = "#94a3b8"
+            elif inf.get("is_locked"): strip_col = C["locked"]
+            elif inf.get("exam_mode"): strip_col = C["exam"]
+            else: strip_col = C["wifi"] if is_wifi else C["wired"]
+            w["f"].config(bg=bg_col, highlightbackground=border_col, highlightthickness=3 if (is_hlp or is_chk) else 2)
+            w["strip"].config(bg=strip_col)
+            w["lt"].config(text=f"{chk_mark}{hlp_s}{inf.get('student_name') or c}{lk_s}", bg=bg_col, fg="#9a3412" if is_hlp else "#1e293b")
+            bat_v = inf.get("battery", 100)
+            bat_col = C["bad"] if bat_v <= 20 else (C["warn"] if bat_v <= 40 else C["mute"])
+            w["lf"].config(text=f"{'📶' if is_wifi else '🔌'} {inf.get('lan_ip','') or net_v}  ·  🔋{bat_v}%" + ("" if is_on else "  ·  ⚫ לא מחובר"), bg=bg_col, fg=bat_col)
+            b64 = inf.get("thumb_b64", "")
+            has_seat = c in lic_set
+            key = (b64, inf.get("is_locked"), inf.get("exam_mode"), is_on, card_w, card_h, has_seat)
+            if key != w.get("key"):
+                w["key"] = key
+                cvs = w["cv"]; cvs.delete("all")
+                drawn = False
+                if b64:
+                    try:
+                        p = tk.PhotoImage(data=b64)
+                        cvs.create_image(card_w//2, card_h//2, image=p); w["p"] = p; drawn = True
+                    except Exception: pass
+                if not drawn:
+                    cvs.create_text(card_w//2, card_h//2, text="⏳ ממתין לתמונה", fill="#64748b", font=("Segoe UI", 9))
+                if inf.get("is_locked"):
+                    cvs.create_rectangle(0, 0, card_w, card_h, fill="#0f172a", stipple="gray50", outline="")
+                    cvs.create_text(card_w//2, card_h//2, text="🔒 נעול", fill="#e2e8f0", font=("Segoe UI", 14, "bold"))
+                elif inf.get("exam_mode"):
+                    cvs.create_rectangle(0, card_h-20, card_w, card_h, fill="#7e22ce", outline="")
+                    cvs.create_text(card_w//2, card_h-10, text="🛡️ מצב מבחן", fill="#ffffff", font=("Segoe UI", 8, "bold"))
+                if not has_seat:
+                    cvs.create_rectangle(0, 0, card_w, card_h, fill="#0f172a", stipple="gray50", outline="")
+                    cvs.create_text(card_w//2, card_h//2, text="⛔ אין מושב ברישיון", fill="#fecaca", font=("Segoe UI", 10, "bold"))
+                if not is_on:
+                    cvs.create_rectangle(0, 0, card_w, card_h, fill="#0f172a", stipple="gray50", outline="")
+            idx += 1
+
+    def refresh():
+        try: _refresh_body()
+        except Exception: pass
+        app.after(900, refresh)
+    refresh()
+
+def do_login(e=None):
+    global SCHOOL_NAME, SCHOOL_SYMBOL
+    if ep.get().strip() == "1234":
+        raw_s = sn_e.get().strip()
+        for sy, nm in NESHER_SCHOOLS:
+            if sy in raw_s or nm in raw_s:
+                SCHOOL_NAME = nm; break
+        else:
+            SCHOOL_NAME = raw_s or SCHOOL_NAME
+        SCHOOL_SYMBOL = sy_e.get().strip()
+        if not SCHOOL_SYMBOL:
+            _ks = [k for k in LIC.known_symbols() if k]
+            if len(_ks) == 1: SCHOOL_SYMBOL = _ks[0]          # רישיון חתום יחיד שהוטמע – מאמצים את הסמל שלו
+        try: open(os.path.join(TDATA_DIR, "last_school.json"), "w", encoding="utf-8").write(json.dumps({"name": SCHOOL_NAME, "symbol": SCHOOL_SYMBOL}, ensure_ascii=False))
+        except Exception: pass
+        load_seats()
+        threading.Thread(target=lic_poll_loop, daemon=True).start()
+        threading.Thread(target=update_loop, daemon=True).start()
+        threading.Thread(target=teacher_heartbeat_loop, daemon=True).start()
+        threading.Thread(target=veyon_mesh_discovery_loop, daemon=True).start()
+        threading.Thread(target=cloud_telemetry_poll_loop, daemon=True).start()
+        login_f.destroy(); build_dashboard()
+    else: messagebox.showerror("שגיאה", "סיסמה שגויה")
+
+ep.bind("<Return>", do_login)
+mkbtn(login_f, "כניסה", C["brand"], "white", do_login, font=("Segoe UI", 12, "bold"), padx=40, pady=7).pack(pady=(10, 22))
+app.mainloop()
