@@ -944,19 +944,21 @@ def create_pill_window():
                 pill.deiconify()
                 pill.attributes("-alpha", 0.96)
                 pill.attributes("-topmost", True)
-                pill.geometry(f"{pw}x{ph}+{px}+{PILL_Y}")
+                if not pill_collapsed: pill.geometry(f"{pw}x{ph}+{px}+{PILL_Y}")
                 return
         except Exception: pass
     if pill_collapsed:
         pill = tk.Toplevel(root)
-        pill.overrideredirect(True); pill.attributes("-topmost", True); pill.attributes("-alpha", 0.92)
-        pill.geometry(f"{pw}x{ph}+{px}+{PILL_Y}")
+        pill.overrideredirect(True); pill.attributes("-topmost", True); pill.attributes("-alpha", 0.96)
         pill.configure(bg="#ffffff", highlightbackground="#0284c7", highlightthickness=2)
-        mini_help = tk.Button(pill, text="✋", bg="#f59e0b", fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=8, command=toggle_help_btn)
-        mini_help.pack(side=tk.LEFT, fill=tk.Y)
-        mini_btn = tk.Button(pill, text="🟢 iC", bg="#ffffff", fg="#0f172a", font=("Segoe UI", 8, "bold"), bd=0, command=lambda: set_pill_collapsed(False))
-        mini_btn.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        mini_help = tk.Button(pill, text="✋ עזרה", bg="#f59e0b", fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=10, pady=3, cursor="hand2", command=toggle_help_btn)
+        mini_help.pack(side=tk.LEFT)
+        mini_btn = tk.Button(pill, text="🟢 iC ⬆", bg="#ffffff", fg="#0f172a", font=("Segoe UI", 9, "bold"), bd=0, padx=10, pady=3, cursor="hand2", command=lambda: set_pill_collapsed(False))
+        mini_btn.pack(side=tk.LEFT)
         globals()["mini_help"] = mini_help
+        pill.update_idletasks()
+        w_ = pill.winfo_reqwidth(); h_ = pill.winfo_reqheight()          # גודל לפי התוכן (גם במסכי DPI גבוה) – שני הכפתורים תמיד נראים
+        pill.geometry(f"{w_}x{h_}+{max(0, sw_init - w_ - 14)}+{PILL_Y}")
         return
     pill = tk.Toplevel(root)
     pill.overrideredirect(True)
@@ -983,8 +985,8 @@ def update_pill():
     lk = " 🔒" if name_locked else ""
     dot = "🟢" if is_license_valid() else "🔴"
     if mini_btn is not None:
-        mini_btn.config(text=("✋ ביקשת" if help_requested else f"{dot} iC"), bg="#fde68a" if help_requested else "#ffffff")
-        try: globals()["mini_help"].config(bg=("#dc2626" if help_requested else "#f59e0b"))
+        mini_btn.config(text=("✋ ביקשת ⬆" if help_requested else f"{dot} iC ⬆"), bg="#fde68a" if help_requested else "#ffffff")
+        try: globals()["mini_help"].config(text=("✋ בטל עזרה" if help_requested else "✋ עזרה"), bg=("#dc2626" if help_requested else "#f59e0b"))
         except Exception: pass
     if pill_lbl is not None:
         pill_lbl.config(text=f"{dot} iCademiA v{AGENT_VERSION} | {disp}{lk} ({COMPUTER_NAME}) | { ','.join(assigned_classes) }")
