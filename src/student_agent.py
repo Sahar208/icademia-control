@@ -459,6 +459,10 @@ def show_lock():
         if c == compute_sos_pin(sos_challenge) and c not in used_sos:
             used_sos.add(c); hide_lock()
     tk.Button(sf, text="🆘 שחרר בקוד SOS", bg="#ea580c", fg="white", font=("Arial", 10, "bold"), command=try_sos).pack(pady=4)
+    global lock_help_btn
+    lock_help_btn = tk.Button(f, text="", font=("Arial", 16, "bold"), fg="white", bd=0, padx=24, pady=8, cursor="hand2", command=lambda: toggle_help_btn())
+    lock_help_btn.pack(pady=10)
+    refresh_lock_help()
 
 def hide_lock():
     global overlay_lock
@@ -788,11 +792,24 @@ def update_poll_loop():
         except Exception: pass
         time.sleep(30)
 
+lock_help_btn = None
+def refresh_lock_help():
+    b = lock_help_btn
+    if b is None or overlay_lock is None: return
+    try: b.config(text=("✋ ביטול בקשת העזרה (המורה קיבל)" if help_requested else "✋ בקש עזרה מהמורה"), bg=("#dc2626" if help_requested else "#f59e0b"))
+    except Exception: pass
+
 _lock_tick = [0]
+def keep_pill_on_top():
+    """בזמן מבחן/שידור – התגית (כולל כפתור העזרה) נשארת מעל חלון המבחן."""
+    if pill is None or (not exam_guard.active and broadcast_win is None): return
+    try: pill.attributes("-topmost", True); pill.lift()
+    except Exception: pass
+
 def keep_lock_on_top():
     """מסך נעול חייב להישאר מעל הכל: מרים אותו מחדש כל ~0.5 שנ' (אם משהו קפץ מעליו)."""
-    if overlay_lock is None: return
     _lock_tick[0] += 1
+    if overlay_lock is None: return
     if _lock_tick[0] % 3: return
     try:
         overlay_lock.attributes("-topmost", True); overlay_lock.lift()
@@ -801,12 +818,14 @@ def keep_lock_on_top():
 
 def process_gui():
     keep_lock_on_top()
+    if _lock_tick[0] % 4 == 0: keep_pill_on_top()
     if not is_license_valid() and (overlay_lock is not None or exam_guard.active or broadcast_win is not None):
         hide_lock(); stop_strict_exam(); stop_teacher_broadcast_view(); update_pill()
     while not cmd_queue.empty():
         act, d = cmd_queue.get()
         try:
-            if act == "LOCK": show_lock()
+            if act == "TOGGLE_HELP": toggle_help_btn()
+            elif act == "LOCK": show_lock()
             elif act == "UNLOCK": hide_lock(); stop_strict_exam(); stop_teacher_broadcast_view()
             elif act == "BROADCAST_FRAME": update_teacher_broadcast_frame(d)
             elif act == "STOP_BROADCAST": stop_teacher_broadcast_view()
@@ -831,14 +850,17 @@ def udp_listener():
     except Exception: pass
 
 def toggle_help_btn():
-    global help_requested, help_ticket_id, help_seq
+    global help_requested, help_ticket_id, help_seq, pill_hidden
     help_seq += 1
     help_requested = not help_requested
     if help_requested:
         help_ticket_id = f"HT-{COMPUTER_NAME}-{int(time.time()*1000)}"
+        pill_hidden = False                      # מי שביקש עזרה – התגית חייבת להיראות (גם אם הוסתרה קודם)
     else:
         help_ticket_id = ""
     update_pill()
+    try: refresh_lock_help()
+    except Exception: pass
     send_instant_status_ping()
     if help_requested:
         send_to_teacher({"type": "student_chat", "msg_id": f"HELP-{COMPUTER_NAME}-{int(time.time()*1000)}", "help_ticket_id": help_ticket_id, "help_seq": help_seq, "computer": COMPUTER_NAME, "student_name": student_name or COMPUTER_NAME, "text": "✋ מבקש/ת עזרה מהמורה!"}, urgent=True)
@@ -865,6 +887,9 @@ def hotkey_watcher():
     u32 = ctypes.windll.user32
     while True:
         try:
+            if (u32.GetAsyncKeyState(0x11) & 0x8000) and (u32.GetAsyncKeyState(0x12) & 0x8000) and (u32.GetAsyncKeyState(0x51) & 0x8000):
+                cmd_queue.put(("TOGGLE_HELP", None))          # Ctrl+Alt+Q = הרם יד / בטל (עובד גם כשהתגית מוסתרת, ובמבחן)
+                time.sleep(0.8)
             if (u32.GetAsyncKeyState(0x11) & 0x8000) and (u32.GetAsyncKeyState(0x12) & 0x8000) and (u32.GetAsyncKeyState(0x49) & 0x8000):
                 pill_hidden = not pill_hidden
                 try: open(PILL_HIDE_FILE, "w", encoding="utf-8").write("1" if pill_hidden else "0")
@@ -882,7 +907,7 @@ pill = None
 pill_lbl = None
 help_btn = None
 mini_btn = None
-MINI_W, MINI_H = 64, 28
+MINI_W, MINI_H = 112, 28
 
 def destroy_pill_window():
     global pill, pill_lbl, help_btn, mini_btn
@@ -919,8 +944,11 @@ def create_pill_window():
         pill.overrideredirect(True); pill.attributes("-topmost", True); pill.attributes("-alpha", 0.92)
         pill.geometry(f"{pw}x{ph}+{px}+{PILL_Y}")
         pill.configure(bg="#ffffff", highlightbackground="#0284c7", highlightthickness=2)
+        mini_help = tk.Button(pill, text="✋", bg="#f59e0b", fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=8, command=toggle_help_btn)
+        mini_help.pack(side=tk.LEFT, fill=tk.Y)
         mini_btn = tk.Button(pill, text="🟢 iC", bg="#ffffff", fg="#0f172a", font=("Segoe UI", 8, "bold"), bd=0, command=lambda: set_pill_collapsed(False))
-        mini_btn.pack(fill=tk.BOTH, expand=True)
+        mini_btn.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        globals()["mini_help"] = mini_help
         return
     pill = tk.Toplevel(root)
     pill.overrideredirect(True)
@@ -937,6 +965,8 @@ def create_pill_window():
     tk.Button(pill, text="פרטים", bg="#e0f2fe", fg="#0369a1", font=("Segoe UI", 8, "bold"), bd=0, padx=6, command=lambda: open_name_input_dialog(False)).pack(side=tk.LEFT, padx=2, pady=3)
 
 def update_pill():
+    try: refresh_lock_help()
+    except Exception: pass
     if pill_hidden:
         destroy_pill_window()
         return
@@ -945,7 +975,9 @@ def update_pill():
     lk = " 🔒" if name_locked else ""
     dot = "🟢" if is_license_valid() else "🔴"
     if mini_btn is not None:
-        mini_btn.config(text=("✋ iC" if help_requested else f"{dot} iC"), bg="#fde68a" if help_requested else "#ffffff")
+        mini_btn.config(text=("✋ ביקשת" if help_requested else f"{dot} iC"), bg="#fde68a" if help_requested else "#ffffff")
+        try: globals()["mini_help"].config(bg=("#dc2626" if help_requested else "#f59e0b"))
+        except Exception: pass
     if pill_lbl is not None:
         pill_lbl.config(text=f"{dot} iCademiA v{AGENT_VERSION} | {disp}{lk} ({COMPUTER_NAME}) | { ','.join(assigned_classes) }")
     if help_btn is not None:
