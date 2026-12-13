@@ -108,6 +108,16 @@ jobs:
           git -c user.name="iCademiA build" -c user.email="build@users.noreply.github.com" commit -q -m "release ${GITHUB_SHA::7}"
           git push --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" release:refs/heads/release
 
+      - name: Publish downloadable USB package (public link)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          Compress-Archive -Path pkg/01_Teacher_Station, pkg/02_Admin_Station, pkg/03_Student_Install -DestinationPath iCademia_USB_package.zip -Force
+          gh release delete latest --cleanup-tag --yes 2>$null
+          gh release create latest iCademia_USB_package.zip --title "iCademiA Control - latest USB package" --notes "Download iCademia_USB_package.zip, extract, and run the installers (teacher: 01_Teacher_Station, students: 03_Student_Install). Updated automatically on every build." --latest --target main
+          if ($LASTEXITCODE -ne 0) { throw "release failed" }
+
       - name: Save USB package (for first-time installs)
         uses: actions/upload-artifact@v4
         with:
