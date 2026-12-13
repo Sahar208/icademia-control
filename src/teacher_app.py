@@ -1241,28 +1241,53 @@ def build_dashboard():
 
     def open_url_favorites_dialog(target_override=None):
         if not is_school_licensed(): return
-        uw = tk.Toplevel(app); uw.title("🔗 רשימת אתרים מועדפים ושיגור מהיר"); uw.geometry("560x450"); uw.configure(bg="#ffffff")
-        tk.Label(uw, text="בחר אתר לשיגור מיידי לתלמידים או הוסף אתר לרשימה הקבועה:", bg="#ffffff", fg="#1e1b4b", font=("Segoe UI", 10, "bold")).pack(pady=8)
-        lf = tk.Frame(uw, bg="#f8fafc", padx=8, pady=6); lf.pack(fill=tk.BOTH, expand=True, padx=14, pady=4)
+        uw = tk.Toplevel(app); uw.title("🔗 רשימת אתרים מועדפים ושיגור מהיר"); uw.geometry("600x520"); uw.configure(bg="#ffffff")
+        tk.Label(uw, text="בחר אתר לשיגור מיידי לתלמידים, או ערוך/הוסף אתר לרשימה הקבועה:", bg="#ffffff", fg="#1e1b4b", font=("Segoe UI", 10, "bold")).pack(pady=8)
+        canvas_f = tk.Frame(uw, bg="#f8fafc"); canvas_f.pack(fill=tk.BOTH, expand=True, padx=14, pady=4)
+        cvs = tk.Canvas(canvas_f, bg="#f8fafc", highlightthickness=0); sb = tk.Scrollbar(canvas_f, orient="vertical", command=cvs.yview)
+        lf = tk.Frame(cvs, bg="#f8fafc", padx=8, pady=6)
+        lf.bind("<Configure>", lambda e: cvs.configure(scrollregion=cvs.bbox("all")))
+        cvs.create_window((0, 0), window=lf, anchor="nw"); cvs.configure(yscrollcommand=sb.set)
+        cvs.pack(side=tk.LEFT, fill=tk.BOTH, expand=True); sb.pack(side=tk.RIGHT, fill=tk.Y)
+        editing = {"idx": None}
+        def _edit_fav(i):
+            editing["idx"] = i
+            e_tit.delete(0, tk.END); e_tit.insert(0, url_favorites[i].get("title", ""))
+            e_url.delete(0, tk.END); e_url.insert(0, url_favorites[i].get("url", ""))
+            add_btn.config(text="💾 שמור שינוי", bg="#f59e0b")
         def _render_favs():
             for w in lf.winfo_children(): w.destroy()
+            if not url_favorites:
+                tk.Label(lf, text="אין עדיין אתרים ברשימה - הוסף למטה.", bg="#f8fafc", fg="#64748b", font=("Segoe UI", 9)).pack(pady=10)
             for idx, item in enumerate(url_favorites):
-                row = tk.Frame(lf, bg="#ffffff", pady=3, padx=6, highlightbackground="#e2e8f0", highlightthickness=1)
+                row = tk.Frame(lf, bg="#ffffff", pady=4, padx=6, highlightbackground="#e2e8f0", highlightthickness=1)
                 row.pack(fill=tk.X, pady=2)
-                tk.Label(row, text=f"{item.get('title')}  ({item.get('url')})", bg="#ffffff", fg="#1e293b", font=("Segoe UI", 9, "bold")).pack(side=tk.RIGHT)
+                tk.Label(row, text=f"{item.get('title')}  ({item.get('url')})", bg="#ffffff", fg="#1e293b", font=("Segoe UI", 9, "bold"), anchor="e", justify="right").pack(side=tk.RIGHT, fill=tk.X, expand=True)
                 mkbtn(row, "🚀 שגר", "#4f46e5", "white",
                       (lambda u=item.get("url"): (broadcast_cmd({"command": "OPEN_URL", "url": u, "targets": get_targets(target_override)}), uw.destroy())), font=("Segoe UI", 8, "bold"), padx=8, pady=1).pack(side=tk.LEFT, padx=3)
+                mkbtn(row, "✏️ ערוך", "#e0e7ff", "#3730a3",
+                      (lambda i=idx: _edit_fav(i)), font=("Segoe UI", 8, "bold"), padx=6, pady=1).pack(side=tk.LEFT, padx=2)
                 mkbtn(row, "🗑️", "#fee2e2", "#991b1b",
-                      (lambda i=idx: (url_favorites.pop(i), save_url_favorites(), _render_favs())), font=("Segoe UI", 8, "bold"), padx=5, pady=1).pack(side=tk.LEFT, padx=2)
+                      (lambda i=idx: (url_favorites.pop(i), save_url_favorites(), (editing.update(idx=None) or add_btn.config(text="➕ הוסף למועדפים", bg=C["ok"])) if editing["idx"] == i else None, _render_favs())), font=("Segoe UI", 8, "bold"), padx=5, pady=1).pack(side=tk.LEFT, padx=2)
         _render_favs()
+        tk.Label(uw, text="כתובת (URL):", bg="#ffffff", fg="#475569", font=("Segoe UI", 8, "bold")).pack(anchor="e", padx=16)
+        e_url = tk.Entry(uw, font=("Segoe UI", 9)); e_url.insert(0, "https://"); e_url.pack(fill=tk.X, padx=16, pady=(0, 4))
+        tk.Label(uw, text="שם לתצוגה:", bg="#ffffff", fg="#475569", font=("Segoe UI", 8, "bold")).pack(anchor="e", padx=16)
+        e_tit = tk.Entry(uw, font=("Segoe UI", 9)); e_tit.insert(0, "שם האתר"); e_tit.pack(fill=tk.X, padx=16, pady=(0, 4))
         add_f = tk.Frame(uw, bg="#ffffff", pady=6); add_f.pack(fill=tk.X, padx=14)
-        e_url = tk.Entry(add_f, font=("Segoe UI", 9), width=30); e_url.insert(0, "https://"); e_url.pack(side=tk.LEFT, padx=3)
-        e_tit = tk.Entry(add_f, font=("Segoe UI", 9), width=18); e_tit.insert(0, "שם האתר"); e_tit.pack(side=tk.LEFT, padx=3)
+        def _cancel_edit():
+            editing["idx"] = None; e_tit.delete(0, tk.END); e_tit.insert(0, "שם האתר"); e_url.delete(0, tk.END); e_url.insert(0, "https://")
+            add_btn.config(text="➕ הוסף למועדפים", bg=C["ok"])
         def _add_fav():
             t, u = e_tit.get().strip(), e_url.get().strip()
-            if t and u:
-                url_favorites.append({"title": t, "url": u}); save_url_favorites(); _render_favs()
-        mkbtn(add_f, "➕ הוסף למועדפים", C["ok"], "white", _add_fav, padx=10, pady=3).pack(side=tk.RIGHT, padx=3)
+            if not (t and u): return
+            if editing["idx"] is not None:
+                url_favorites[editing["idx"]] = {"title": t, "url": u}
+            else:
+                url_favorites.append({"title": t, "url": u})
+            save_url_favorites(); _cancel_edit(); _render_favs()
+        add_btn = mkbtn(add_f, "➕ הוסף למועדפים", C["ok"], "white", _add_fav, padx=10, pady=3); add_btn.pack(side=tk.RIGHT, padx=3)
+        mkbtn(add_f, "ביטול עריכה", "#e2e8f0", "#334155", _cancel_edit, padx=10, pady=3).pack(side=tk.RIGHT, padx=3)
 
     def start_screen_broadcast():
         global teacher_broadcasting
@@ -1322,19 +1347,45 @@ def build_dashboard():
         st_map = {}
         for idx, c in enumerate(sorted(active_students.keys()), start=1): st_map[c] = idx
         broadcast_cmd({"command": "SHOW_PAIRING", "station_numbers": st_map, "targets": "ALL"})
-        dlg = tk.Toplevel(app); dlg.title(f"שיוך והסרת שיוך עמדות - {ch}"); dlg.geometry("560x540"); dlg.configure(bg="#ffffff")
-        tk.Label(dlg, text=f"סמן עמדות לשיוך אל {ch} (בטל סימון להסרת שיוך):", bg="#ffffff", fg="#0f766e", font=("Segoe UI", 11, "bold")).pack(pady=8)
-        lf = tk.Frame(dlg, bg="#f8fafc", padx=10, pady=8); lf.pack(fill=tk.BOTH, expand=True, padx=14, pady=6)
-        vars_map = {}
-        for c, num in st_map.items():
-            inf = active_students.get(c, {})
-            is_in = ch in inf.get("classes", [])
-            v = tk.BooleanVar(value=is_in)
-            vars_map[c] = v
-            row = tk.Frame(lf, bg="#f8fafc"); row.pack(fill=tk.X, pady=3)
-            tk.Checkbutton(row, variable=v, bg="#f8fafc").pack(side=tk.RIGHT)
-            cur_c = ",".join(inf.get("classes", [])) or "לא משויך"
-            tk.Label(row, text=f"עמדה {num} | {inf.get('student_name') or c} ({c} - {inf.get('net_type','')} {inf.get('lan_ip','')})  [{cur_c}]", bg="#f8fafc", font=("Segoe UI", 10, "bold")).pack(side=tk.RIGHT, padx=6)
+        dlg = tk.Toplevel(app); dlg.title(f"שיוך והסרת שיוך עמדות - {ch}"); dlg.geometry("600x600"); dlg.configure(bg="#ffffff")
+        tk.Label(dlg, text=f"סמן עמדות לשיוך אל {ch} (בטל סימון להסרת שיוך):", bg="#ffffff", fg="#0f766e", font=("Segoe UI", 11, "bold")).pack(pady=(10, 4))
+        top_f = tk.Frame(dlg, bg="#ffffff"); top_f.pack(fill=tk.X, padx=14)
+        search_var = tk.StringVar()
+        tk.Entry(top_f, textvariable=search_var, font=("Segoe UI", 10), justify="right").pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(4, 0))
+        tk.Label(top_f, text="🔎 חיפוש שם/מחשב:", bg="#ffffff", fg="#475569", font=("Segoe UI", 9, "bold")).pack(side=tk.RIGHT, padx=4)
+        sel_f = tk.Frame(dlg, bg="#ffffff"); sel_f.pack(fill=tk.X, padx=14, pady=(6, 2))
+        canvas_f = tk.Frame(dlg, bg="#f8fafc"); canvas_f.pack(fill=tk.BOTH, expand=True, padx=14, pady=6)
+        cvs = tk.Canvas(canvas_f, bg="#f8fafc", highlightthickness=0); sb = tk.Scrollbar(canvas_f, orient="vertical", command=cvs.yview)
+        lf = tk.Frame(cvs, bg="#f8fafc", padx=10, pady=8)
+        lf.bind("<Configure>", lambda e: cvs.configure(scrollregion=cvs.bbox("all")))
+        cvs.create_window((0, 0), window=lf, anchor="nw"); cvs.configure(yscrollcommand=sb.set)
+        cvs.pack(side=tk.LEFT, fill=tk.BOTH, expand=True); sb.pack(side=tk.RIGHT, fill=tk.Y)
+        vars_map = {c: tk.BooleanVar(value=(ch in active_students.get(c, {}).get("classes", []))) for c in st_map}
+        rows = {}
+        def _build_rows():
+            for w in lf.winfo_children(): w.destroy()
+            rows.clear()
+            for c, num in st_map.items():
+                inf = active_students.get(c, {})
+                row = tk.Frame(lf, bg="#f8fafc"); row.pack(fill=tk.X, pady=3)
+                tk.Checkbutton(row, variable=vars_map[c], bg="#f8fafc").pack(side=tk.RIGHT)
+                cur_c = ",".join(inf.get("classes", [])) or "לא משויך"
+                lbl_text = f"עמדה {num} | {inf.get('student_name') or c} ({c} - {inf.get('net_type','')} {inf.get('lan_ip','')})  [{cur_c}]"
+                tk.Label(row, text=lbl_text, bg="#f8fafc", font=("Segoe UI", 10, "bold"), anchor="e", justify="right").pack(side=tk.RIGHT, padx=6, fill=tk.X, expand=True)
+                rows[c] = (row, (inf.get("student_name") or "") + " " + c)
+        _build_rows()
+        def _apply_filter(*_a):
+            q = search_var.get().strip().lower()
+            for c, (row, hay) in rows.items():
+                if q and q not in hay.lower(): row.pack_forget()
+                else: row.pack(fill=tk.X, pady=3)
+        search_var.trace_add("write", _apply_filter)
+        def _select_visible(val):
+            q = search_var.get().strip().lower()
+            for c, (row, hay) in rows.items():
+                if not q or q in hay.lower(): vars_map[c].set(val)
+        mkbtn(sel_f, "☑️ בחר הכל (בתצוגה)", "#e0f2fe", "#0369a1", lambda: _select_visible(True), font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=3)
+        mkbtn(sel_f, "⬜ נקה הכל (בתצוגה)", "#f1f5f9", "#475569", lambda: _select_visible(False), font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=3)
         def _save_pair():
             for c, v in vars_map.items():
                 was_in = ch in active_students.get(c, {}).get("classes", [])
