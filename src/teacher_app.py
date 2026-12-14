@@ -727,7 +727,7 @@ def handle_incoming(raw_str, sender_ip=None):
             if tid not in dismissed_help_tickets:
                 sticky_help_active[comp] = tid
                 if comp not in active_students:
-                    active_students[comp] = {"version": "0", "classes": [classes_list[0]], "net_type": "קווי", "lan_ip": payload.get("lan_ip") or sender_ip or "", "student_name": st_nm, "name_locked": False, "help_requested": True, "help_ticket_id": tid, "battery": 100, "active_window": "", "is_locked": False, "exam_mode": False, "thumb_b64": "", "last_seen": time.time()}
+                    active_students[comp] = {"version": "0", "classes": [], "net_type": "קווי", "lan_ip": payload.get("lan_ip") or sender_ip or "", "student_name": st_nm, "name_locked": False, "help_requested": True, "help_ticket_id": tid, "battery": 100, "active_window": "", "is_locked": False, "exam_mode": False, "thumb_b64": "", "last_seen": time.time()}
                 else:
                     active_students[comp]["help_requested"] = True
                     active_students[comp]["help_ticket_id"] = tid
@@ -1450,6 +1450,31 @@ def build_dashboard():
             if c in active_students and ch in active_students[c].get("classes", []):
                 active_students[c]["classes"].remove(ch)
 
+    def _student_classes(comp):
+        return list(active_students.get(comp, {}).get("classes", []) or [])
+
+    def assign_student_class(comp, cl):
+        if not comp or not cl: return
+        broadcast_cmd({"command": "ASSIGN_CLASS", "targets": [comp], "class_name": cl})
+        lst = active_students.get(comp, {}).setdefault("classes", []) if comp in active_students else None
+        if lst is not None and cl not in lst: lst.append(cl)
+
+    def unassign_student_classes(comp, cls):
+        # הסרת שיוך לכל כיתה ברשימה – גם כיתות שאינן ברשימת הכיתות של המורה הנוכחי
+        if not comp: return
+        for cl in list(cls):
+            if not cl: continue
+            broadcast_cmd({"command": "UNASSIGN_CLASS", "targets": [comp], "class_name": cl})
+            lst = active_students.get(comp, {}).get("classes", [])
+            if cl in lst: lst.remove(cl)
+
+    def show_student_info(comp):
+        if not comp: return
+        inf = active_students.get(comp, {})
+        cur = _student_classes(comp)
+        cls_txt = "\n".join(f"  • {x}" + ("" if x in classes_list else "  (לא שלי)") for x in cur) or "  לא משויך לאף כיתה"
+        messagebox.showinfo("פרטי תלמיד", f"שם: {inf.get('student_name') or comp}\nמחשב: {comp}\nכתובת: {inf.get('lan_ip', '')} ({inf.get('net_type', '')})\nגרסת סוכן: {inf.get('version', '')}\nרישיון: {'יש מושב' if comp in licensed_set() else 'אין מושב'}\n\nכיתות:\n{cls_txt}")
+
     def set_mode_ui(m):
         global display_mode
         display_mode = m
@@ -1575,7 +1600,33 @@ def build_dashboard():
     ctx_menu.add_command(label="🙈 הסתר תגית צפה אצל התלמיד", command=lambda: broadcast_cmd({"command": "HIDE_PILL", "targets": [ctx_c[0]]}, bypass_license=True))
     ctx_menu.add_command(label="👁️ הצג תגית צפה אצל התלמיד", command=lambda: broadcast_cmd({"command": "SHOW_PILL", "targets": [ctx_c[0]]}, bypass_license=True))
     ctx_menu.add_command(label="📌 שייך / הוסף לכיתה זו", command=lambda: broadcast_cmd({"command": "ASSIGN_CLASS", "targets": [ctx_c[0]], "class_name": class_var.get()}))
-    ctx_menu.add_command(label="🚫 הסר שיוך מכיתה זו", command=lambda: (broadcast_cmd({"command": "UNASSIGN_CLASS", "targets": [ctx_c[0]], "class_name": class_var.get()}), active_students.get(ctx_c[0], {}).get("classes", []).remove(class_var.get()) if class_var.get() in active_students.get(ctx_c[0], {}).get("classes", []) else None))
+    ctx_menu.add_command(label="🚫 הסר שיוך מכיתה זו", command=lambda: unassign_student_classes(ctx_c[0], [class_var.get()]))
+    ctx_assign_menu = tk.Menu(ctx_menu, tearoff=0, font=("Segoe UI", 9, "bold"))
+    ctx_unassign_menu = tk.Menu(ctx_menu, tearoff=0, font=("Segoe UI", 9, "bold"))
+    ctx_menu.add_cascade(label="➕ שייך לכיתה אחרת שלי", menu=ctx_assign_menu)
+    ctx_menu.add_cascade(label="🧹 הסר שיוך מכיתה...", menu=ctx_unassign_menu)
+    ctx_menu.add_command(label="🧹 הסר שיוכים לכיתות שאינן שלי", command=lambda: unassign_student_classes(ctx_c[0], [x for x in _student_classes(ctx_c[0]) if x not in classes_list]))
+    ctx_menu.add_command(label="🗑️ הסר את כל השיוכים של התלמיד", command=lambda: (unassign_student_classes(ctx_c[0], _student_classes(ctx_c[0])) if _student_classes(ctx_c[0]) and messagebox.askyesno("הסרת כל השיוכים", "להסיר את התלמיד מכל הכיתות (כולל כיתות של מורים אחרים)?") else None))
+    ctx_menu.add_command(label="ℹ️ פרטי תלמיד ושיוכים", command=lambda: show_student_info(ctx_c[0]))
+    ctx_menu.add_command(label="📝 בקש מהתלמיד להזין שם וכיתה", command=lambda: broadcast_cmd({"command": "ASK_NAME", "targets": [ctx_c[0]]}))
+
+    def _rebuild_ctx_submenus():
+        comp = ctx_c[0]
+        cur = _student_classes(comp)
+        ctx_assign_menu.delete(0, tk.END)
+        for cl in classes_list:
+            if cl in cur: ctx_assign_menu.add_command(label=f"✔ {cl}", state="disabled")
+            else: ctx_assign_menu.add_command(label=cl, command=lambda x=cl: assign_student_class(comp, x))
+        ctx_unassign_menu.delete(0, tk.END)
+        if not cur:
+            ctx_unassign_menu.add_command(label="(התלמיד לא משויך לאף כיתה)", state="disabled")
+        for cl in cur:
+            lbl = cl if cl in classes_list else f"{cl}  (לא שלי)"
+            ctx_unassign_menu.add_command(label=lbl, command=lambda x=cl: unassign_student_classes(comp, [x]))
+        n_foreign = sum(1 for x in cur if x not in classes_list)
+        ctx_menu.entryconfig("🧹 הסר שיוכים לכיתות שאינן שלי", state=("normal" if n_foreign else "disabled"))
+        ctx_menu.entryconfig("🗑️ הסר את כל השיוכים של התלמיד", state=("normal" if cur else "disabled"))
+    ctx_menu.config(postcommand=_rebuild_ctx_submenus)
     ctx_menu.add_separator()
     ctx_menu.add_command(label="🚀 עדכן גרסת סוכן לתלמיד זה", command=lambda: push_student_updates([ctx_c[0]], force=True))
     ctx_menu.add_command(label="♻️ שחרר רישיון (מושב) של מחשב זה", command=lambda: (release_seat(ctx_c[0]), None))
