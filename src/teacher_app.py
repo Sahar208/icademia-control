@@ -122,8 +122,19 @@ url_favorites = _load_json(T_FAV_FILE, [
     {"title": "Google Classroom", "url": "https://classroom.google.com"},
     {"title": "אופק - מטח", "url": "https://ofek.cet.ac.il"},
     {"title": "משרד החינוך - הזדהות אחידה", "url": "https://lgn.edu.gov.il"},
-    {"title": "טופס מבחן מתוקשב", "url": "https://docs.google.com/forms"}
+    {"title": "טופס מבחן מתוקשב", "url": "https://docs.google.com/forms"},
+    {"title": "ד״ר גבינה - יוטיוב", "url": "https://www.youtube.com/@doctorgvina"}
 ])
+# הוספה חד-פעמית של ערוץ ד״ר גבינה גם למורים שכבר שמרו רשימה משלהם (אם מחקו אותו אחר כך, לא יחזור)
+_GVINA_FAV = {"title": "ד״ר גבינה - יוטיוב", "url": "https://www.youtube.com/@doctorgvina"}
+_GVINA_FLAG = os.path.join(TDATA_DIR, "fav_gvina_added.flag")
+if not os.path.exists(_GVINA_FLAG):
+    if not any(f.get("url", "").rstrip("/").lower() == _GVINA_FAV["url"].lower() for f in url_favorites):
+        url_favorites.append(dict(_GVINA_FAV))
+        try: open(T_FAV_FILE, "w", encoding="utf-8").write(json.dumps(url_favorites, ensure_ascii=False))
+        except Exception: pass
+    try: open(_GVINA_FLAG, "w").write("1")
+    except Exception: pass
 known_student_hosts = set(_load_json(T_HOSTS_FILE, []))
 # טווחי סריקה: ידניים (שהמורה הוסיף) + נלמדים (נראו אצל תלמידים). ברירת מחדל: רשת ה-Wi-Fi מהדוגמה.
 net_cfg = _load_json(T_NETS_FILE, {"manual": ["10.57.121.0/24"], "learned": []})
