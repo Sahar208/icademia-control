@@ -170,7 +170,18 @@ def github_sync_licenses():
     gh = core.load_github_cfg()
     if not (gh.get("repo") and gh.get("token")): return
     def _do():
-        data = json.dumps({"v": 1, "licenses": {sy: v["token"] for sy, v in schools_db.items() if v.get("token")}}, ensure_ascii=False, indent=1).encode("utf-8")
+        # מיזוג עם הקובץ הקיים: רישיונות שהונפקו מאדמין הרשת (docs/admin) לא נמחקים, ולכל סמל נשאר ה-serial הגבוה
+        lic = {}
+        try:
+            cur = json.loads(core.read_source(core.github_raw_url(gh["repo"]), "licenses.json").decode("utf-8")).get("licenses") or {}
+            lic = {str(k): v for k, v in cur.items() if core.parse_token(v, KEYS["pub"])}
+        except Exception:
+            pass
+        for sy, v in schools_db.items():
+            if not v.get("token"): continue
+            rp = core.parse_token(lic.get(sy, ""), KEYS["pub"]) if lic.get(sy) else None
+            if not rp or int(rp.get("serial", 0)) < int(v.get("serial", 0)): lic[sy] = v["token"]
+        data = json.dumps({"v": 1, "licenses": lic}, ensure_ascii=False, indent=1).encode("utf-8")
         ok, msg = core.github_put_file(gh["repo"], gh["token"], "licenses.json", data, message="licenses")
         admin_cfg["gh_last"] = ("✅ " if ok else "⚠️ ") + time.strftime("%H:%M ") + msg
     threading.Thread(target=_do, daemon=True).start()
