@@ -52,6 +52,7 @@ TEACHER_COMP = socket.gethostname()
 CTRL_PORT = 44557
 UDP_TEACHER_PORT, UDP_STUDENT_PORT = 44555, 44556
 SCHOOL_SYMBOL, SCHOOL_NAME = "", ""      # בלי ברירת מחדל – רק מה שהוזן בכניסה
+TEACHER_NAME = ""                        # שם מלא של המורה (מוזן בכניסה, נשלח לאדמין כדי לעקוב אחרי מורים)
 teacher_broadcasting = False
 students_pill_hidden = False
 display_mode = "BOTH"
@@ -158,7 +159,7 @@ def compute_sos_pin(ch):
 # ---------------------------------------------------------------------
 LIC = core.LicenseManager(os.path.join(TDATA_DIR, "license_v2.json"), PUBKEY, lambda: SCHOOL_SYMBOL, TRIAL_EXPIRY, TRIAL_SEATS)
 SEAT_STALE_SECONDS = float("inf")   # מושב לא משתחרר מעצמו: כל מחשב שהתחבר פעם אחת נגרע מהרישיון, גם כשהוא כבוי.
-                                     # (שחרור נעשה רק ידנית, ב-🔑 רישיון ← שחרר מושב)
+                                     # רק האדמין משחרר מושב: שחרור חתום (seat_releases.json / פקודת SEAT_RELEASE)
 seat_lock = threading.RLock()
 seats = {}                      # comp -> {"ts": first_seen, "seen": last_seen}
 _last_mark_sent = {}
@@ -224,6 +225,40 @@ def release_seat(comp):
         seats.pop(comp, None); save_seats()
     _last_mark_sent.pop(comp, None)
     _send_direct(comp, {"command": "LICENSE_UNMARK", "targets": [comp]})
+
+_REL_DONE_FILE = os.path.join(TDATA_DIR, "seat_releases_done.json")
+_rel_done = set(_load_json(_REL_DONE_FILE, []) or [])
+
+def apply_seat_release(blob):
+    """שחרור מושבים שהאדמין חתם (Ed25519, אותו מפתח של הרישיונות). כל שחרור מוחל פעם אחת בלבד,
+       ומוחק רק מושבים שנתפסו לפני זמן השחרור – מחשב שהתחבר שוב אחרי השחרור תופס מושב מחדש."""
+    try:
+        sig = str(blob.get("sig", ""))
+        if not sig or sig in _rel_done: return 0
+        p = core.open_blob(blob, PUBKEY)
+        if not isinstance(p, dict) or p.get("kind") != "seat_release" or str(p.get("sym")) != str(SCHOOL_SYMBOL) or not SCHOOL_SYMBOL:
+            return 0
+        n = 0
+        for comp in p.get("comps") or []:
+            comp = str(comp)
+            with seat_lock: rec = seats.get(comp)
+            if rec and rec["ts"] < float(p.get("ts", 0)):
+                release_seat(comp); n += 1
+        _rel_done.add(sig)
+        try: open(_REL_DONE_FILE, "w", encoding="utf-8").write(json.dumps(sorted(_rel_done)[-500:]))
+        except Exception: pass
+        if n and teacher_seat_key() in (p.get("comps") or []): ensure_teacher_seat()
+        return n
+    except Exception:
+        return 0
+
+def fetch_seat_releases(base):
+    try:
+        d = json.loads(core.read_source(base, "seat_releases.json").decode("utf-8"))
+        lst = d.get(str(SCHOOL_SYMBOL)) if isinstance(d, dict) else None
+        return [b for b in lst if isinstance(b, dict)] if isinstance(lst, list) else []
+    except Exception:
+        return []
 
 def _send_direct(comp, payload):
     payload["ts"] = time.time()
@@ -642,7 +677,7 @@ def teacher_heartbeat_loop():
             pkt = {
                 "type": "telemetry", "role": "teacher", "computer": TEACHER_COMP,
                 "teacher_ip": MY_TEACHER_IP, "teacher_host": TEACHER_COMP,
-                "school_symbol": SCHOOL_SYMBOL, "school_name": SCHOOL_NAME,
+                "school_symbol": SCHOOL_SYMBOL, "school_name": SCHOOL_NAME, "teacher_name": TEACHER_NAME,
                 "version": TEACHER_VERSION, "connected_students": list(active_students.keys()), "ts": time.time()
             }
             try: ensure_teacher_seat()
@@ -671,6 +706,9 @@ def handle_incoming(raw_str, sender_ip=None):
     if payload.get("command") == "LICENSE_STATE": return       # פרוטוקול ישן
     if payload.get("command") == "LICENSE_TOKEN":
         ok, _ = LIC.offer(payload.get("token", ""))
+        return
+    if payload.get("command") == "SEAT_RELEASE":
+        if isinstance(payload.get("blob"), dict): apply_seat_release(payload["blob"])
         return
     if payload.get("command") == "OTA_UPDATE":
         if payload.get("target_role") in ("teacher", "both") and str(payload.get("school_symbol") or SCHOOL_SYMBOL) == str(SCHOOL_SYMBOL):
@@ -920,6 +958,7 @@ def lic_poll_loop():
             base = update_source()
             if base:
                 for tok in core.fetch_license_bundle(base): LIC.offer(tok)
+                for blob in fetch_seat_releases(base): apply_seat_release(blob)
             req = urllib.request.Request(f"https://ntfy.sh/ic280_lic_{SCHOOL_SYMBOL}/json?poll=1&since=12h", headers=PLAIN_HEADERS)
             for ln in urllib.request.urlopen(req, timeout=6, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines():
                 if not ln.strip(): continue
@@ -935,7 +974,7 @@ def adopt_symbol_from(p):
     if sym and not SCHOOL_SYMBOL:
         SCHOOL_SYMBOL = sym
         load_seats(); ensure_teacher_seat()
-        try: open(os.path.join(TDATA_DIR, "last_school.json"), "w", encoding="utf-8").write(json.dumps({"name": SCHOOL_NAME, "symbol": SCHOOL_SYMBOL}, ensure_ascii=False))
+        try: open(os.path.join(TDATA_DIR, "last_school.json"), "w", encoding="utf-8").write(json.dumps({"name": SCHOOL_NAME, "symbol": SCHOOL_SYMBOL, "teacher": TEACHER_NAME}, ensure_ascii=False))
         except Exception: pass
         return True
     return False
@@ -983,7 +1022,7 @@ def open_license_dialog():
         info.config(text=f"{st}   |   מושבים: {used} נספרו מתוך {cur['seats']}   |   בתוקף עד {cur['expires']}")
         sub.config(text=f"בית ספר: {cur['school'] or SCHOOL_NAME} ({SCHOOL_SYMBOL}) · סוג: {src} · מזהה {cur['id']} · serial {cur['serial']}")
         if ovf > 0:
-            overflow_lbl.config(text=f"⚠️ {ovf} מחשב/ים פעילים מעבר למכסת הרישיון - לא ניתן לשלוט בהם או לשייך לכיתה עד שיתפנה מושב (הגדל רישיון, או שחרר מושב ממחשב שלא בשימוש)", fg=C["bad"])
+            overflow_lbl.config(text=f"⚠️ {ovf} מחשב/ים פעילים מעבר למכסת הרישיון - לא ניתן לשלוט בהם או לשייך לכיתה עד שיתפנה מושב (פנה למנהל המערכת להגדלת הרישיון או לשחרור מושב)", fg=C["bad"])
         else:
             overflow_lbl.config(text="✅ כל המחשבים הפעילים מכוסים ברישיון", fg=C["ok"])
         lt.delete(*lt.get_children())
@@ -993,7 +1032,6 @@ def open_license_dialog():
         for i, (c_, rec) in enumerate(order, 1):
             is_teacher, stale = c_.startswith("T:"), (now - rec["seen"] >= SEAT_STALE_SECONDS)
             if is_teacher: state = "✅ מושב מורה"
-            elif stale: state = "⚪ לא פעיל (מושב שוחרר אוטומטית)"
             elif c_ in lic: state = "✅ מורשה"
             else: state = "⛔ אין מושב פנוי"
             tag = "ovf" if (not is_teacher and not stale and c_ not in lic) else ("stale" if stale and not is_teacher else "")
@@ -1001,14 +1039,9 @@ def open_license_dialog():
                       values=(i, ("👩‍🏫 מורה: " + c_[2:]) if is_teacher else c_, "" if is_teacher else active_students.get(c_, {}).get("student_name", ""), state, time.strftime("%d/%m %H:%M", time.localtime(rec["seen"]))))
         lt.tag_configure("ovf", background="#fee2e2")
         lt.tag_configure("stale", background="#f1f5f9", foreground="#94a3b8")
-    def _release():
-        for c_ in lt.selection():
-            if c_ != teacher_seat_key(): release_seat(c_)
-        _fill()
     bf = tk.Frame(w, bg=C["panel"]); bf.pack(pady=8)
-    mkbtn(bf, "♻️ שחרר מושב (למחשבים שיצאו מהשירות)", "#fef3c7", "#92400e", _release, padx=12, pady=4).pack(side=tk.RIGHT, padx=4)
     mkbtn(bf, "🔄 רענן", "#e2e8f0", "#334155", _fill, padx=12, pady=4).pack(side=tk.RIGHT, padx=4)
-    tk.Label(w, text="* מחשב שנשאר מחוץ לרישיון מופיע כ'אין מושב' ולא מקבל פקודות. שחרור מחשב מחובר מחזיר אותו לסוף התור.",
+    tk.Label(w, text="* מחשב שנשאר מחוץ לרישיון מופיע כ'אין מושב' ולא מקבל פקודות. כל מחשב שהתחבר פעם אחת נשאר במושב גם כשהוא כבוי; שחרור מושב נעשה רק ע\"י מנהל המערכת.",
              bg=C["panel"], fg=C["mute"], font=("Segoe UI", 8), wraplength=660, justify="right").pack(padx=14, pady=(0, 8))
     _fill()
 
@@ -1123,6 +1156,8 @@ def _add_school():
     else:
         messagebox.showinfo("הוספת בית ספר", "בית הספר כבר קיים ברשימה.", parent=app)
 tk.Button(login_f, text="➕ הוסף בית ספר לרשימה", bg="#e2e8f0", fg="#334155", relief="flat", cursor="hand2", font=("Segoe UI", 9), command=_add_school).pack(pady=(0, 6))
+tk.Label(login_f, text="שם מלא של המורה:", bg="#ffffff", fg="#475569", font=("Segoe UI", 10, "bold")).pack()
+tn_e = tk.Entry(login_f, font=("Segoe UI", 12), justify="center", width=26, relief="solid", bd=1); tn_e.insert(0, _saved_school.get("teacher", "")); tn_e.pack(pady=3)
 tk.Label(login_f, text="סיסמת מורה (1234):", bg="#ffffff", fg="#475569", font=("Segoe UI", 10, "bold")).pack()
 ep = tk.Entry(login_f, show="*", font=("Segoe UI", 13), justify="center", width=18, relief="solid", bd=1); ep.pack(pady=4); ep.focus()
 
@@ -1578,7 +1613,6 @@ def build_dashboard():
     ctx_menu.add_command(label="🚫 הסר שיוך מכיתה זו", command=lambda: (broadcast_cmd({"command": "UNASSIGN_CLASS", "targets": [ctx_c[0]], "class_name": class_var.get()}), active_students.get(ctx_c[0], {}).get("classes", []).remove(class_var.get()) if class_var.get() in active_students.get(ctx_c[0], {}).get("classes", []) else None))
     ctx_menu.add_separator()
     ctx_menu.add_command(label="🚀 עדכן גרסת סוכן לתלמיד זה", command=lambda: push_student_updates([ctx_c[0]], force=True))
-    ctx_menu.add_command(label="♻️ שחרר רישיון (מושב) של מחשב זה", command=lambda: (release_seat(ctx_c[0]), None))
     ctx_menu.add_command(label="⚡ כבה מחשב זה", command=lambda: broadcast_cmd({"command": "SHUTDOWN", "targets": [ctx_c[0]]}))
     ctx_menu.add_command(label="🔄 הפעל מחדש מחשב זה", command=lambda: broadcast_cmd({"command": "RESTART", "targets": [ctx_c[0]]}))
 
@@ -1755,8 +1789,12 @@ def build_dashboard():
     refresh()
 
 def do_login(e=None):
-    global SCHOOL_NAME, SCHOOL_SYMBOL
+    global SCHOOL_NAME, SCHOOL_SYMBOL, TEACHER_NAME
     if ep.get().strip() == "1234":
+        TEACHER_NAME = " ".join(tn_e.get().split())[:60]
+        if len(TEACHER_NAME.split()) < 2:
+            messagebox.showinfo("שם מורה", "כתוב שם מלא (שם פרטי ושם משפחה). השם מוצג למנהל המערכת כדי לדעת איזה מורה משתמש בכל מחשב.", parent=app)
+            tn_e.focus(); return
         raw_s = sn_e.get().strip()
         for sy, nm in NESHER_SCHOOLS:
             if sy in raw_s or nm in raw_s:
@@ -1771,7 +1809,7 @@ def do_login(e=None):
         if not SCHOOL_SYMBOL:
             _ks = [k for k in LIC.known_symbols() if k]
             if len(_ks) == 1: SCHOOL_SYMBOL = _ks[0]          # רישיון חתום יחיד שהוטמע – מאמצים את הסמל שלו
-        try: open(os.path.join(TDATA_DIR, "last_school.json"), "w", encoding="utf-8").write(json.dumps({"name": SCHOOL_NAME, "symbol": SCHOOL_SYMBOL}, ensure_ascii=False))
+        try: open(os.path.join(TDATA_DIR, "last_school.json"), "w", encoding="utf-8").write(json.dumps({"name": SCHOOL_NAME, "symbol": SCHOOL_SYMBOL, "teacher": TEACHER_NAME}, ensure_ascii=False))
         except Exception: pass
         load_seats(); ensure_teacher_seat()
         threading.Thread(target=lic_poll_loop, daemon=True).start()
