@@ -157,8 +157,8 @@ def compute_sos_pin(ch):
 #  אחרים באותו בית ספר (ואדמין) יכולים לספור את המושבים שנתפסו.
 # ---------------------------------------------------------------------
 LIC = core.LicenseManager(os.path.join(TDATA_DIR, "license_v2.json"), PUBKEY, lambda: SCHOOL_SYMBOL, TRIAL_EXPIRY, TRIAL_SEATS)
-SEAT_STALE_SECONDS = 26 * 3600   # מחשב (או מורה) שלא נראה מעבר לזמן הזה משחרר אוטומטית את המושב שלו לתור הבא -
-                                  # כך "תלמיד שהתחבר אתמול ולא היום" לא תופס מושב לנצח, ומחשב עודף יכול לקבל אותו היום.
+SEAT_STALE_SECONDS = float("inf")   # מושב לא משתחרר מעצמו: כל מחשב שהתחבר פעם אחת נגרע מהרישיון, גם כשהוא כבוי.
+                                     # (שחרור נעשה רק ידנית, ב-🔑 רישיון ← שחרר מושב)
 seat_lock = threading.RLock()
 seats = {}                      # comp -> {"ts": first_seen, "seen": last_seen}
 _last_mark_sent = {}
@@ -173,7 +173,7 @@ def load_seats():
         d = _load_json(_seats_file(), {})
         now = time.time()
         for c, v in (d.items() if isinstance(d, dict) else []):
-            if isinstance(v, dict) and now - float(v.get("seen", 0)) < 90 * 86400:
+            if isinstance(v, dict):
                 seats[c] = {"ts": float(v.get("ts", now)), "seen": float(v.get("seen", now))}
         _seats_loaded_for[0] = SCHOOL_SYMBOL
 

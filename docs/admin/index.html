@@ -425,15 +425,15 @@ function viewHome() {
   const body = `${warn}${notok}<div class="bar"><input type="search" id="q" placeholder="חיפוש לפי שם, סמל מוסד, עיר או איש קשר" value="${esc(ST.q)}" aria-label="חיפוש">
     <div class="chips">${F.map(([k, t]) => `<button type="button" data-f="${k}" aria-pressed="${ST.filter === k}">${t}</button>`).join("")}</div>
     <button class="pri" type="button" onclick="location.hash='new'">+ בית ספר חדש</button></div>
-    ${rows.length ? `<div class="scroll"><table class="stack"><thead><tr><th>בית ספר</th><th>סטטוס</th><th>נגרעו / מושבים</th><th>תוקף</th><th>מחוברים עכשיו</th><th>מחשבים שנראו</th></tr></thead><tbody>
+    ${rows.length ? `<div class="scroll"><table class="stack"><thead><tr><th>בית ספר</th><th>סטטוס</th><th>נגרעו / מושבים</th><th>תוקף</th><th>מחוברים עכשיו</th></tr></thead><tbody>
     ${rows.map(s => { const [k, t] = statusOf(s), used = usedSeats(s.symbol), pct = s.seats ? Math.min(100, used / s.seats * 100) : 0, ov = overflow(s.symbol);
       const ot = alive(ST.live.t[s.symbol]).length, os = alive(ST.live.s[s.symbol]).length;
       return `<tr data-s="${esc(s.symbol)}" tabindex="0"><td><div class="nm">${esc(s.name)}</div><div class="sub num">${esc(s.symbol)}${s.contact.city ? " · " + esc(s.contact.city) : ""}</div></td>
       <td><span class="pill p-${k}">${t}</span>${s.pending ? `<div class="sub" style="color:var(--${s.pending.error ? "red" : "amber"})">${s.pending.error ? "הבקשה נכשלה" : "ממתין לחתימה…"}</div>` : ""}</td>
-      <td><span class="num">${s.token ? `${used} / ${s.seats}` : s.seats}</span>${s.token ? "" : `<div class="sub">טרם הונפק רישיון חתום</div>`}${ov ? ` <span class="pill p-expired">+${ov} חריגה</span>` : ""}${s.token ? `<div class="meter"><i class="${used > s.seats ? "over" : ""}" style="width:${pct}%"></i></div>` : ""}</td>
+      <td><span class="num">${s.token ? `${used} / ${s.seats}` : s.seats}</span><div class="sub">${s.reg_teachers.length} מורים · ${s.reg_students.length} תלמידים</div>${s.token ? "" : `<div class="sub">טרם הונפק רישיון חתום</div>`}${ov ? ` <span class="pill p-expired">+${ov} חריגה</span>` : ""}${s.token ? `<div class="meter"><i class="${used > s.seats ? "over" : ""}" style="width:${pct}%"></i></div>` : ""}</td>
       <td class="num">${fmtD(s.expiry)}</td>
       <td><span class="dot ${ot + os ? "on" : ""}"></span><span class="num">${ot}</span> מורים · <span class="num">${os}</span> תלמידים${(() => { const t = Math.max(0, ...Object.values(s.seen)); return t && !(ot + os) ? `<div class="sub">נראה לאחרונה ${fmtTs(t)}</div>` : ""; })()}</td>
-      <td class="num">${s.reg_teachers.length} / ${s.reg_students.length}</td></tr>`; }).join("")}</tbody></table></div>`
+</tr>`; }).join("")}</tbody></table></div>`
     : `<div class="empty">${all.length ? "אין בתי ספר שמתאימים לחיפוש." : `<b>עוד אין בתי ספר באדמין הרשת.</b><br>כדי להביא את כל בתי הספר והרישיונות מהאדמין השולחני, בחר את הקובץ <code dir="ltr">schools_db_v27_4.json</code><br><span class="hint">(במחשב של האדמין השולחני: Win+R ← <code dir="ltr">%LOCALAPPDATA%\\iCademiaAdmin</code>)</span><br><br><label style="max-width:360px;margin:auto">ייבוא מהאדמין השולחני<input type="file" id="imp" accept=".json,application/json"></label><br><a href='#new'>או הוסף בית ספר ידנית</a>`}</div>`}`;
   return shell("home", body, head);
 }
@@ -491,7 +491,7 @@ function viewSchool(sym) {
   const body = `${pb}${ov ? `<div class="banner e">${ov} מחשבים מחוברים כרגע בלי מושב פנוי ברישיון. אפשר להגדיל את מספר המושבים.</div>` : ""}
   <div class="grid2">
    <div class="card"><h3>רישיון נוכחי</h3>
-    <div class="lic"><div><b class="num">${s.token ? `${used}/${s.seats}` : "—"}</b><span>נגרעו מהרישיון</span></div><div><b class="num">${s.token ? fmtD(s.expiry) : "—"}</b><span>בתוקף עד</span></div><div><b class="num">${onT.length + onS.length}</b><span>מחוברים עכשיו</span></div></div>
+    <div class="lic"><div><b class="num">${s.token ? `${used}/${s.seats}` : "—"}</b><span>נגרעו מהרישיון: ${s.reg_teachers.length} מורים, ${s.reg_students.length} תלמידים</span></div><div><b class="num">${s.token ? fmtD(s.expiry) : "—"}</b><span>בתוקף עד</span></div><div><b class="num">${onT.length + onS.length}</b><span>מחוברים עכשיו</span></div></div>
     ${s.token ? `<p class="hint">קוד מלא (להדבקה אצל המורה):</p><code class="tok">${esc(s.token)}</code>
      <div class="acts" style="margin:8px 0 12px"><button data-copy="token">העתקת הקוד המלא</button></div>
      ${s.code ? `<p class="hint">קוד קצר להקלדה:</p><code class="tok">${esc(I.prettyCompact(s.code))}</code><div class="acts" style="margin-top:8px"><button data-copy="code">העתקת הקוד הקצר</button></div>` : ""}
