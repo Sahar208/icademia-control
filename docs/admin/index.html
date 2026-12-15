@@ -636,6 +636,9 @@ function viewSettings() {
    <p class="hint">ייבוא מהאדמין השולחני: הקובץ נמצא ב-<code dir="ltr">%LOCALAPPDATA%\\iCademiaAdmin\\schools_db_v27_4.json</code>.</p>
    <label>ייבוא schools_db מהאדמין השולחני<input type="file" id="imp" accept=".json,application/json"></label>
    <div class="acts"><button type="button" id="csv">דוח CSV (Excel)</button><button type="button" id="lic">licenses.json</button><button type="button" id="bk">גיבוי מוצפן של הנתונים</button></div></div>
+  <div class="card" style="display:grid;gap:12px;align-content:start"><h3>גרסאות וחזרה לאחור</h3>
+   <p class="hint">כל גרסה שיוצאת נשמרת כגיבוי. אם גרסה חדשה עושה בעיה, בוחרים גרסה קודמת והיא נבנית מחדש כגרסה הכי חדשה, כך שכל המורים והתלמידים חוזרים אליה לבד (בערך 15 דקות). הרישיונות והתיקים לא משתנים.</p>
+   <div id="vers" class="hint">טוען גרסאות…</div></div>
   <div class="card" style="display:grid;gap:12px;align-content:start"><h3>פעולות לכל בתי הספר</h3>
    <div class="acts"><button type="button" id="otaAll">בקשת בדיקת עדכון מכולם</button><button type="button" id="rbAll">שידור חוזר של כל הרישיונות</button><button type="button" id="syncNow">משיכת רישיונות מ-GitHub</button></div></div>
   </div>`;
@@ -756,7 +759,22 @@ function bindSchool(sym) {
     if (a === "file") download(`icademia_license_${sym}.icadlic`, `iCademiA Control - License / רישיון\r\n${s.name} | seats=${s.seats} | expires=${s.expiry}\r\n\r\n${s.token}\r\n\r\nShort code / קוד קצר:\r\n${I.prettyCompact(s.code)}\r\n`, "text/plain");
   });
 }
+async function loadVersions() {
+  const el = $("#vers"); if (!el) return;
+  try {
+    const tags = (await gh(`git/matching-refs/tags/v29.?per_page=100&_=${Date.now()}`)).map(r => r.ref.slice(10)).sort((a, b) => b.localeCompare(a, "en", { numeric: true }));
+    const br = (await gh(`git/matching-refs/heads/backup/src-?_=${Date.now()}`)).map(r => r.ref.slice(11));
+    const fmtV = v => { const m = v.match(/^v29\.(\d\d)(\d\d)(\d\d)\.(\d\d)(\d\d)$/); return m ? `${m[3]}/${m[2]}/20${m[1]} ${m[4]}:${m[5]} UTC` : v; };
+    const list = [...tags.slice(0, 15).map((v, i) => [v, `${fmtV(v)}${i === 0 ? " · הגרסה הנוכחית" : ""}`, i === 0]), ...br.map(b => [b, b === "backup/src-before-pr7" ? "הגרסה שלפני ממשק הניהול החדש (15/12/2026)" : b, false])];
+    el.className = ""; el.innerHTML = list.length ? `<ul class="list">${list.map(([v, t, cur]) => `<li><span class="num">${esc(t)}</span>${cur ? "" : `<button type="button" class="warn" data-roll="${esc(v)}">חזרה לגרסה הזו</button>`}</li>`).join("")}</ul>`
+      : `<p class="hint">עוד אין גרסאות שמורות. הגיבוי הראשון ייווצר בגרסה הבאה שתצא.</p>`;
+    el.querySelectorAll("[data-roll]").forEach(b => b.onclick = () => confirmDialog("חזרה לגרסה קודמת", `לבנות מחדש את הגרסה <b>${esc(b.closest("li").innerText.replace("חזרה לגרסה הזו", "").trim())}</b> ולהפיץ אותה לכל המורים והתלמידים? אפשר לחזור לגרסה החדשה באותה דרך.`, "חזרה לגרסה הזו", "warn",
+      async () => { try { await gh("actions/workflows/release.yml/dispatches", { method: "POST", body: { ref: "main", inputs: { source_ref: b.dataset.roll } } }); toast("הבנייה התחילה ב-GitHub. הגרסה תגיע למחשבים בעוד כ-15 דקות."); }
+        catch (e) { toast("ההפעלה נכשלה (" + (e.detail || e.status || e.message) + "). צריך טוקן עם Actions: Read and write."); } }));
+  } catch (e) { el.textContent = "לא ניתן לטעון את רשימת הגרסאות (" + (e.status || e.message) + ")"; }
+}
 function bindSettings() {
+  loadVersions();
   const f = $("#fGh");
   f.onsubmit = async e => { e.preventDefault(); ST.repo = f.repo.value.trim() || DEF_REPO; ST.token = f.token.value.replace(/[^\x21-\x7e]/g, "");
     ls.set("icad_repo", ST.repo); if (ls.get("icad_token")) ls.set("icad_token", ST.token || null); ss.set("icad_token", ST.token);
