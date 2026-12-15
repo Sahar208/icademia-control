@@ -131,7 +131,7 @@ async function gh(path, opt = {}) {
   const h = { Accept: "application/vnd.github+json" };
   if (ST.token) h.Authorization = "Bearer " + ST.token;
   if (opt.body) h["Content-Type"] = "application/json";
-  const r = await fetch(`https://api.github.com/repos/${ST.repo}/${path}`, { method: opt.method || "GET", headers: h, body: opt.body ? JSON.stringify(opt.body) : undefined });
+  const r = await fetch(`https://api.github.com/repos/${ST.repo}` + (path ? "/" + path : ""), { method: opt.method || "GET", headers: h, body: opt.body ? JSON.stringify(opt.body) : undefined });
   if (opt.raw) return r;
   if (!r.ok) { const e = new Error(`GitHub ${r.status}`); e.status = r.status; try { e.detail = (await r.json()).message; } catch(_){} throw e; }
   return r.status === 204 ? null : r.json();
@@ -614,7 +614,7 @@ function bindSchool(sym) {
 }
 function bindSettings() {
   const f = $("#fGh");
-  f.onsubmit = async e => { e.preventDefault(); ST.repo = f.repo.value.trim() || DEF_REPO; ST.token = f.token.value.trim();
+  f.onsubmit = async e => { e.preventDefault(); ST.repo = f.repo.value.trim() || DEF_REPO; ST.token = f.token.value.replace(/[^\x21-\x7e]/g, "");
     ls.set("icad_repo", ST.repo); if (ls.get("icad_token")) ls.set("icad_token", ST.token || null); ss.set("icad_token", ST.token);
     const m = $("#ghMsg"); m.className = "hint"; m.textContent = "בודק…";
     try { const r = await gh(""); if (!r.permissions?.push) throw new Error("לטוקן אין הרשאת כתיבה למאגר");
@@ -644,9 +644,16 @@ function bindImport() {
 }
 
 async function unlock(token, pw, pw2, remember, silent) {
+  token = String(token || "").replace(/[^\x21-\x7e]/g, "");      // תווים נסתרים מהעתקה (כיווניות, רווחים) שוברים את הבקשה
   ST.token = token; ST.repo = ls.get("icad_repo") || DEF_REPO;
   let repo;
-  try { repo = await gh(""); } catch (e) { throw new Error(e.status === 401 ? "הטוקן לא תקין או שפג תוקפו" : e.status === 404 ? "לטוקן אין גישה למאגר " + ST.repo : "אין חיבור ל-GitHub (" + (e.status || e.message) + ")"); }
+  try { repo = await gh(""); } catch (e) {
+    if (e.status === 401) throw new Error("הטוקן לא תקין או שפג תוקפו");
+    if (e.status === 404 || e.status === 403) throw new Error("לטוקן אין גישה למאגר " + ST.repo + ". בהגדרות הטוקן: Only select repositories ← icademia-control");
+    let open = false; try { open = (await fetch("https://api.github.com/repos/" + ST.repo)).ok; } catch (_) {}
+    throw new Error(open ? "GitHub זמין, אבל הבקשה עם הטוקן נחסמה. בדוק שהעתקת את הטוקן במלואו (מתחיל ב-github_pat_) ונסה שוב."
+                         : "הדפדפן לא מצליח להגיע ל-api.github.com. ייתכן שתוסף חסימה או סינון ברשת חוסמים אותו. נסה חלון גלישה בסתר או רשת אחרת. (" + (e.status || e.message) + ")");
+  }
   if (!repo.permissions?.push) throw new Error("לטוקן אין הרשאת כתיבה (Contents: Read and write)");
   const f = await ghGetFile(DATA_BRANCH, DATA_FILE);
   if (f) {
