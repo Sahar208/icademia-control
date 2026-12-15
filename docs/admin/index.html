@@ -606,6 +606,8 @@ function viewSchool(sym) {
     ${s.token ? `<p class="hint">קוד מלא (רק אם מחשב לא מקבל את הרישיון לבד):</p><code class="tok">${esc(s.token)}</code>
      <div class="acts" style="margin:8px 0 12px"><button data-copy="token">העתקת הקוד המלא</button></div>
      ${s.code ? `<p class="hint">קוד קצר להקלדה:</p><code class="tok">${esc(I.prettyCompact(s.code))}</code><div class="acts" style="margin-top:8px"><button data-copy="code">העתקת הקוד הקצר</button></div>` : ""}
+     <div class="acts" style="margin-top:12px"><button data-send="wa">שליחת הקודים בווטסאפ${s.contact.phone ? "" : "…"}</button><button data-send="mail">שליחת הקודים במייל${s.contact.email ? "" : "…"}</button></div>
+     <p class="hint">${s.contact.phone || s.contact.email ? `נשלח אל ${esc([s.contact.name, s.contact.phone, s.contact.email].filter(Boolean).join(" · "))}. ` : "אין טלפון או אימייל בתיק, אז תבחר את הנמען בווטסאפ או במייל. "}ההודעה נפתחת אצלך לבדיקה לפני השליחה.</p>
      <p class="hint">serial <span class="num">${s.serial}</span>. <b>לא צריך להדביק קוד אחרי שינוי:</b> כל שינוי (למשל עוד מושבים) נשלח לבד לכל המורים של בית הספר ומחליף את הרישיון הקודם תוך עד 10 דקות. הקוד הוא גיבוי למחשב בלי אינטרנט.</p>`
      : `<p class="hint">לבית הספר הזה עוד לא הונפק רישיון חתום. המורים עובדים ברישיון הניסיון המובנה.</p>`}</div>
    <form class="card" id="fContact"><h3>פרטי בית הספר ואנשי קשר</h3>${schoolForm(s)}<div class="acts" style="margin-top:12px"><button type="submit" class="pri">שמירת פרטים</button></div></form>
@@ -744,6 +746,17 @@ function bindSchool(sym) {
   document.querySelectorAll("[data-copy]").forEach(b => b.onclick = async () => {
     const v = b.dataset.copy === "code" ? I.prettyCompact(s.code) : s.token;
     try { await navigator.clipboard.writeText(v); toast("הועתק"); } catch (e) { toast("ההעתקה נחסמה. סמן את הקוד והעתק ידנית"); }
+  });
+  document.querySelectorAll("[data-send]").forEach(b => b.onclick = () => {
+    const txt = `רישיון iCademiA Control – ${s.name} (סמל ${s.symbol})\n${s.seats} מושבים, בתוקף עד ${fmtD(s.expiry)}\n\nהרישיון מגיע לתוכנת המורה לבד תוך עד 10 דקות. רק אם הוא לא הגיע: בתוכנת המורה לוחצים 🔑 רישיון ומדביקים את הקוד.\n\n${s.code ? "קוד קצר:\n" + I.prettyCompact(s.code) + "\n\n" : ""}קוד מלא:\n${s.token}`;
+    if (b.dataset.send === "wa") {
+      let ph = String(s.contact.phone || "").replace(/\D/g, "");
+      if (ph.startsWith("0")) ph = "972" + ph.slice(1);          // מספר ישראלי מקומי
+      window.open(`https://wa.me/${ph}?text=${encodeURIComponent(txt)}`, "_blank", "noopener");
+    } else {
+      location.href = `mailto:${encodeURIComponent(s.contact.email || "")}?subject=${encodeURIComponent("רישיון iCademiA Control – " + s.name)}&body=${encodeURIComponent(txt)}`;
+    }
+    s.notes.push({ ts: Date.now(), text: `הקודים נפתחו לשליחה ב${b.dataset.send === "wa" ? "ווטסאפ" : "מייל"}` }); s.updated = Date.now(); markDirty();
   });
   document.querySelectorAll("[data-a]").forEach(b => b.onclick = () => {
     const a = b.dataset.a;
