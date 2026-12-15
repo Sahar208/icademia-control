@@ -671,8 +671,64 @@ def cloud_telemetry_poll_loop():
         if len(seen_ids) > 4000: seen_ids.clear()
         time.sleep(5.5)
 
+# ---------- מדידת שימוש (נשלח לאדמין) ----------
+# לכל יום: m = שניות שהתוכנה פתוחה, s = שניות עם תלמידים מחוברים, c = {כיתה: [שניות עם תלמידים, מקסימום תלמידים]}
+CURRENT_CLASS = [""]
+usage_lock = threading.Lock()
+_usage = {"sym": None, "days": {}}
+
+def _usage_file():
+    return os.path.join(TDATA_DIR, f"usage_{SCHOOL_SYMBOL}.json")
+
+def usage_tick(dt):
+    with usage_lock:
+        if _usage["sym"] != SCHOOL_SYMBOL:
+            d = _load_json(_usage_file(), {})
+            _usage["days"] = d if isinstance(d, dict) else {}
+            _usage["sym"] = SCHOOL_SYMBOL
+        day = time.strftime("%Y-%m-%d")
+        rec = _usage["days"].setdefault(day, {"m": 0, "s": 0, "c": {}})
+        rec["m"] += dt
+        now = time.time()
+        online = [i for i in list(active_students.values()) if now - i.get("last_seen", 0) < 25]
+        if online: rec["s"] += dt
+        cls = CURRENT_CLASS[0]
+        n = sum(1 for i in online if cls in (i.get("classes") or []))
+        if cls and n:
+            cr = rec["c"].setdefault(cls[:30], [0, 0]); cr[0] += dt; cr[1] = max(cr[1], n)
+        for k in sorted(_usage["days"])[:-45]: _usage["days"].pop(k, None)
+
+def usage_save():
+    with usage_lock:
+        try: open(_usage_file(), "w", encoding="utf-8").write(json.dumps(_usage["days"], ensure_ascii=False))
+        except Exception: pass
+
+def usage_packet():
+    """14 הימים האחרונים בדקות, קומפקטי (הודעת ענן מוגבלת ל-4KB)."""
+    with usage_lock:
+        days = {}
+        for k in sorted(_usage["days"])[-14:]:
+            r = _usage["days"][k]
+            days[k] = {"m": round(r["m"] / 60), "s": round(r["s"] / 60), "c": {c: [round(v[0] / 60), v[1]] for c, v in list(r["c"].items())[:6]}}
+    return {"type": "usage", "role": "teacher", "computer": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "teacher_name": TEACHER_NAME, "days": days, "ts": time.time()}
+
+def seats_packets():
+    """זמן התחברות ראשון ואחרון של כל מושב, במנות קטנות."""
+    with seat_lock: items = sorted((c, int(v["ts"]), int(v["seen"])) for c, v in seats.items())
+    for i in range(0, len(items), 50):
+        yield {"type": "seats", "role": "teacher", "computer": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL,
+               "seats": {c: [a, b] for c, a, b in items[i:i + 50]}, "ts": time.time()}
+
 def teacher_heartbeat_loop():
+    last_tick = time.time(); last_report = 0.0
     while True:
+        try:
+            now = time.time(); usage_tick(min(60.0, max(0.0, now - last_tick))); last_tick = now
+            if now - last_report > 600 and SCHOOL_SYMBOL:
+                last_report = now; usage_save()
+                cloud_post("telemetry", usage_packet())
+                for pk in seats_packets(): cloud_post("telemetry", pk)
+        except Exception: pass
         try:
             pkt = {
                 "type": "telemetry", "role": "teacher", "computer": TEACHER_COMP,
@@ -1164,6 +1220,8 @@ ep = tk.Entry(login_f, show="*", font=("Segoe UI", 13), justify="center", width=
 def build_dashboard():
     app.configure(bg=C["bg"])
     class_var = tk.StringVar(value=classes_list[0])
+    CURRENT_CLASS[0] = class_var.get()
+    class_var.trace_add("write", lambda *a: CURRENT_CLASS.__setitem__(0, class_var.get()))
     show_unassigned_var = tk.BooleanVar(value=True)
 
     # ----- כותרת כהה עם צ'יפים חיים -----
