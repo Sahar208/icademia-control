@@ -109,10 +109,10 @@ import * as I from "./icad.js";
 const DEF_REPO = "Sahar208/icademia-control";
 // המפתח הציבורי שמוטבע באפליקציות המותקנות (נבדק מתוך TeacherApp בענף release). רק המפתח הפרטי התואם יכול להנפיק רישיונות.
 const SYSTEM_PUB = "c0757b64c78783cab1031d58538be32d9c91a50152bd3d80968ed2188b1cb8e5";
-const DATA_BRANCH = "admin-data", DATA_FILE = "schools_db.enc.json", REL_BRANCH = "release";
+const DATA_BRANCH = "admin-data", DATA_FILE = "schools_db.v2.enc.json", REL_BRANCH = "release", SIGN_WF = "licenses.yml";
 const DEFAULT_EXPIRY = "2027-06-30", DEFAULT_SEATS = 60;
 const KNOWN = [["313783","בית ספר יסודי ע\"ש יצחק רבין"],["311225","בית ספר גלילות"],["311217","בית ספר בית יהושע"],["384420","בית ספר כנפי נשרים"],["340091","תיכון מקיף נשר"],["313676","רמות יצחק א'"],["344291","חט\"ב עתידים"],["344333","חט\"ב שורשים"]];
-const ST = {signer:null, repo:DEF_REPO, token:"", db:{v:1,schools:{}}, sha:null, dirty:false, saving:false, syncMsg:"", keyCheck:null,
+const ST = {key:null, salt:"", repo:DEF_REPO, token:"", db:{v:1,schools:{}}, sha:null, dirty:false, saving:false, syncMsg:"", keyCheck:null,
             live:{t:{},s:{},used:{},ovf:{},marked:{}}, filter:"all", q:""};
 const $ = s => document.querySelector(s);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -187,43 +187,39 @@ function mergeDb(remote, local) {
   }
   return out;
 }
-async function cacheLocal() { try { ls.set("icad_db_cache", JSON.stringify(await I.encryptDb(ST.signer.seed, ST.db))); } catch(e){} }
+async function cacheLocal() { try { ls.set("icad_db_cache2", JSON.stringify(await I.sealWith(ST.key, ST.salt, ST.db))); } catch(e){} }
 
-async function loadDb() {
+async function loadDb(remoteFile) {
   let local = null;
-  try { const c = ls.get("icad_db_cache"); if (c) local = await I.decryptDb(ST.signer.seed, JSON.parse(c)); } catch(e) { local = null; }
+  try { const c = JSON.parse(ls.get("icad_db_cache2") || "null"); if (c && c.salt === ST.salt) local = await I.openWith(ST.key, c); } catch(e) { local = null; }
   let remote = null;
-  try {
-    const f = await ghGetFile(DATA_BRANCH, DATA_FILE);
-    if (f) { ST.sha = f.sha; remote = await I.decryptDb(ST.signer.seed, JSON.parse(f.text)); }
-    ST.syncMsg = f ? "מסונכרן עם GitHub" : "אין עדיין נתונים בענן";
-  } catch (e) {
-    ST.syncMsg = e.name === "OperationError" ? "⚠️ הנתונים בענן הוצפנו במפתח אחר" : "⚠️ אין חיבור ל-GitHub (" + (e.status || "רשת") + ")";
-  }
+  if (remoteFile) { ST.sha = remoteFile.sha; remote = await I.openWith(ST.key, JSON.parse(remoteFile.text)); }
+  ST.syncMsg = remoteFile ? "מסונכרן עם GitHub" : "מאגר חדש";
   ST.db = remote && local ? mergeDb(remote, local) : (remote || local || { v: 1, schools: {} });
   for (const [k, s] of Object.entries(ST.db.schools)) norm(s, k);
   await importFromLicensesJson();
-  if (remote && local && JSON.stringify(remote) !== JSON.stringify(ST.db)) markDirty();
+  if (!remote || (local && JSON.stringify(remote) !== JSON.stringify(ST.db))) markDirty();
 }
 
 async function importFromLicensesJson() {
   // רישיונות שהונפקו מהאדמין השולחני (licenses.json בענף release) נכנסים אוטומטית לתיקים
   try {
-    const r = await fetch(`https://raw.githubusercontent.com/${ST.repo}/${REL_BRANCH}/licenses.json?_=${Date.now()}`);
-    if (!r.ok) return;
-    const toks = Object.values((await r.json()).licenses || {});
+    const f = await ghGetFile(REL_BRANCH, "licenses.json"); if (!f || !f.text.trim()) return;
+    const toks = Object.values(JSON.parse(f.text).licenses || {});
     let n = 0;
     for (const tok of toks) {
-      const p = await I.parseToken(tok, ST.signer.pub); if (!p) continue;
+      const p = await I.parseToken(tok, SYSTEM_PUB); if (!p) continue;
       const sym = String(p.sym), s = ST.db.schools[sym];
       if (s && (s.serial || 0) >= p.serial) continue;
       const t = s || norm({ symbol: sym, name: p.school || nameOf(sym) || `מוסד ${sym}` }, sym);
-      Object.assign(t, { seats: p.seats, expiry: p.expires, serial: p.serial, token: tok, status: p.revoked ? (t.status === "cancelled" ? "cancelled" : "paused") : "active", updated: Date.now() });
+      Object.assign(t, { seats: p.seats, expiry: p.expires, serial: p.serial, token: tok, code: "", status: p.revoked ? (t.status === "cancelled" ? "cancelled" : "paused") : "active", updated: Date.now() });
       if (p.school) t.name = p.school;
-      t.history.push({ ts: Date.now(), action: "sync", serial: p.serial, seats: p.seats, expiry: p.expires, status: t.status, text: "נקלט מ-licenses.json (אדמין שולחני)" });
+      t.history.push({ ts: Date.now(), action: "sync", serial: p.serial, seats: p.seats, expiry: p.expires, status: t.status, text: "נקלט מ-licenses.json" });
       ST.db.schools[sym] = t; n++;
     }
-    if (n) { markDirty(); toast(`נקלטו ${n} רישיונות מהאדמין השולחני`); }
+    try { const c = await ghGetFile(REL_BRANCH, "license_codes.json"); const codes = c ? JSON.parse(c.text) : {};
+      for (const [sym, v] of Object.entries(codes)) { const s = ST.db.schools[sym]; if (s && v.serial === s.serial && v.code && s.code !== v.code) { s.code = v.code; n++; } } } catch (e) {}
+    if (n) { markDirty(); toast(`נקלטו ${n} רישיונות מ-GitHub`); }
   } catch (e) {}
 }
 const nameOf = sym => (KNOWN.find(k => k[0] === sym) || [])[1];
@@ -231,16 +227,15 @@ const nameOf = sym => (KNOWN.find(k => k[0] === sym) || [])[1];
 function markDirty() { ST.dirty = true; cacheLocal(); clearTimeout(markDirty.h); markDirty.h = setTimeout(saveDb, 1500); paintSync(); }
 async function saveDb(retry = true) {
   if (!ST.dirty || ST.saving) return;
-  if (!ST.token) { ST.syncMsg = "נשמר במכשיר בלבד (אין טוקן GitHub)"; paintSync(); return; }
   ST.saving = true; ST.syncMsg = "שומר…"; paintSync();
   try {
     await ensureDataBranch();
-    const env = await I.encryptDb(ST.signer.seed, ST.db);
+    const env = await I.sealWith(ST.key, ST.salt, ST.db);
     const res = await ghPutFile(DATA_BRANCH, DATA_FILE, JSON.stringify(env), ST.sha, "update admin data");
     ST.sha = res.content.sha; ST.dirty = false; ST.syncMsg = "נשמר ב-GitHub " + fmtTs(Date.now()).slice(-5);
   } catch (e) {
     if (retry && (e.status === 409 || e.status === 422)) {
-      try { const f = await ghGetFile(DATA_BRANCH, DATA_FILE); if (f) { ST.sha = f.sha; ST.db = mergeDb(await I.decryptDb(ST.signer.seed, JSON.parse(f.text)), ST.db); } } catch(_) {}
+      try { const f = await ghGetFile(DATA_BRANCH, DATA_FILE); if (f) { ST.sha = f.sha; ST.db = mergeDb(await I.openWith(ST.key, JSON.parse(f.text)), ST.db); } } catch(_) {}
       ST.saving = false; return saveDb(false);
     }
     ST.syncMsg = "⚠️ השמירה נכשלה: " + (e.detail || e.status || e.message) + " (נשמר במכשיר)";
@@ -259,17 +254,63 @@ function statusOf(s) {
   return ["active", "פעיל"];
 }
 
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const ACT = { issue: "הנפקת רישיון", update: "עדכון רישיון", pause: "השהיה", resume: "חידוש", cancel: "ביטול", restore: "שחזור" };
+// כל הנפקה / שינוי נחתמים ב-GitHub Actions (הסוד ICAD_SEED). הדפדפן לא מחזיק שום מפתח.
 async function issue(sym, chg, action, text) {
-  const s = ST.db.schools[sym]; Object.assign(s, chg);
-  const serial = Math.max((s.serial || 0) + 1, Math.floor(Date.now() / 1000));
-  const payload = { v: 1, id: "L-" + sym, serial, sym, school: s.name, seats: +s.seats, expires: s.expiry,
-                    revoked: s.status !== "active", issued: today() };
-  s.serial = serial; s.token = await I.makeToken(ST.signer, payload); s.code = await I.makeCompact(ST.signer, payload);
-  s.updated = Date.now();
-  s.history.push({ ts: Date.now(), action, serial, seats: s.seats, expiry: s.expiry, status: s.status, text: text || "" });
-  markDirty();
-  broadcast(sym);
-  syncLicensesJson();
+  const s = ST.db.schools[sym];
+  if (s.pending && !s.pending.error) { toast("יש כבר בקשה בתהליך לבית הספר הזה"); return false; }
+  const prev = { seats: s.seats, expiry: s.expiry, status: s.status };
+  Object.assign(s, chg);
+  const rid = "w" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  s.pending = { rid, action, prev, text: text || "", ts: Date.now(), want: { seats: +s.seats, expires: s.expiry, revoked: s.status !== "active" } };
+  s.updated = Date.now(); markDirty(); render();
+  const ops = [{ sym, school: s.name, seats: +s.seats, expires: s.expiry, revoked: s.status !== "active" }];
+  try {
+    await gh(`actions/workflows/${SIGN_WF}/dispatches`, { method: "POST", body: { ref: "main", inputs: { request: JSON.stringify({ id: rid, ops }) } } });
+  } catch (e) {
+    s.pending.error = e.status === 403 || e.status === 404
+      ? "לטוקן אין הרשאה להפעיל את החתימה. צריך טוקן עם Actions: Read and write ו-Contents: Read and write."
+      : "שליחת הבקשה ל-GitHub נכשלה (" + (e.detail || e.status || e.message) + ")";
+    markDirty(); render(); toast(s.pending.error); return false;
+  }
+  return waitSigned(sym);
+}
+
+async function waitSigned(sym) {
+  const s = ST.db.schools[sym], P = s.pending; if (!P) return;
+  const deadline = P.ts + 8 * 60000;
+  while (Date.now() < deadline) {
+    await sleep(6000);
+    if (s.pending !== P) return;
+    try {
+      const c = await ghGetFile(REL_BRANCH, "license_codes.json");
+      const e = c ? (JSON.parse(c.text)[sym] || {}) : {};
+      if (e.req === P.rid) {
+        const lic = JSON.parse((await ghGetFile(REL_BRANCH, "licenses.json")).text).licenses || {};
+        const p = await I.parseToken(lic[sym], SYSTEM_PUB);
+        const ok = p && p.serial === e.serial && String(p.sym) === sym && p.seats === P.want.seats && p.expires === P.want.expires && p.revoked === P.want.revoked
+                   && (!e.code || (await I.parseToken(e.code, SYSTEM_PUB))?.serial === e.serial);
+        if (!ok) { P.error = "הרישיון שחזר מ-GitHub לא עבר אימות. לא נשמר."; break; }
+        Object.assign(s, { token: lic[sym], code: e.code || "", serial: p.serial, updated: Date.now() });
+        s.history.push({ ts: Date.now(), action: P.action, serial: p.serial, seats: p.seats, expiry: p.expires, status: s.status, text: P.text });
+        delete s.pending; markDirty(); (document.activeElement?.matches("input,textarea,select") || document.querySelector("dialog[open]") ? 0 : render(true));
+        toast(`${ACT[P.action] || "הרישיון"} של ${s.name}: נחתם, נבדק ושודר למורים`); return true;
+      }
+      const runs = await gh(`actions/workflows/${SIGN_WF}/runs?per_page=15&event=workflow_dispatch&_=${Date.now()}`);
+      const run = (runs.workflow_runs || []).find(r => (r.display_title || r.name || "").includes(P.rid));
+      if (run && run.status === "completed" && run.conclusion !== "success") { P.error = "החתימה ב-GitHub נכשלה"; P.run = run.html_url; break; }
+    } catch (err) {}
+  }
+  if (!P.error) P.error = "לא התקבלה תשובה מ-GitHub בזמן";
+  markDirty(); (document.activeElement?.matches("input,textarea,select") || document.querySelector("dialog[open]") ? 0 : render(true)); toast(P.error); return false;
+}
+async function retryPending(sym) {
+  const s = ST.db.schools[sym], P = s.pending; if (!P) return;
+  delete s.pending;
+  const r = issue(sym, { seats: P.want.seats, expiry: P.want.expires }, P.action, P.text);
+  if (s.pending) s.pending.prev = P.prev;
+  return r;
 }
 
 const PLAIN = { "Content-Type": "text/plain; charset=utf-8" };
@@ -287,25 +328,6 @@ async function otaCheck(sym) {
   await Promise.all(syms.map(k => ntfyPost(I.cloudRoom(k, "commands"), wrapPkt(pkt))));
   toast("בקשת בדיקת עדכון נשלחה ל-" + syms.length + " בתי ספר");
 }
-async function syncLicensesJson() {
-  if (!ST.token) { toast("כדי לשמור את הרישיונות גם ב-licenses.json צריך טוקן GitHub (בהגדרות)"); return; }
-  for (let i = 0; i < 2; i++) {
-    try {
-      const f = await ghGetFile(REL_BRANCH, "licenses.json");
-      const cur = f ? (JSON.parse(f.text).licenses || {}) : {};
-      const out = { ...cur };
-      for (const [sym, s] of Object.entries(ST.db.schools)) {
-        if (!s.token) continue;
-        const rp = cur[sym] ? await I.parseToken(cur[sym], ST.signer.pub) : null;
-        if (!rp || rp.serial < s.serial) out[sym] = s.token;
-      }
-      if (f && JSON.stringify(out) === JSON.stringify(cur)) return;
-      await ghPutFile(REL_BRANCH, "licenses.json", JSON.stringify({ v: 1, licenses: out, generated: new Date().toISOString().slice(0, 19) }, null, 1), f?.sha, "licenses (web admin)");
-      return;
-    } catch (e) { if (i) toast("⚠️ עדכון licenses.json נכשל: " + (e.detail || e.status || e.message)); }
-  }
-}
-
 // ======================= ניטור חי (ntfy) =======================
 function handlePkt(d) {
   if (!d?.computer) return;
@@ -372,8 +394,9 @@ function viewHome() {
       (!q || [s.name, s.symbol, s.contact.city, s.contact.name].join(" ").toLowerCase().includes(q)))
     .sort((a, b) => a.name.localeCompare(b.name, "he"));
   const head = `<section class="band"><div class="wrap">${kpis.map(([n, t]) => `<div class="kpi"><b class="num">${n}</b><span>${t}</span></div>`).join("")}</div></section>`;
-  const warn = ST.keyCheck === false ? `<div class="banner e">המפתח שנטען לא תואם לחתימה של הגרסה המותקנת. רישיונות שתנפיק לא יתקבלו אצל המורים. בדוק שטענת את keys.json הנכון.</div>` : "";
-  const notok = !ST.token ? `<div class="banner w">אין טוקן GitHub: הנתונים נשמרים רק בדפדפן הזה, והרישיונות משודרים בענן בלבד. <a href="#settings">הוספת טוקן</a></div>` : "";
+  const pend = all.filter(s => s.pending && !s.pending.error).length, fail = all.filter(s => s.pending?.error).length;
+  const warn = (pend ? `<div class="banner g">${pend} בקשות רישיון נחתמות עכשיו ב-GitHub (בערך דקה).</div>` : "") + (fail ? `<div class="banner e">${fail} בקשות רישיון לא הושלמו. פתח את התיק כדי לנסות שוב.</div>` : "");
+  const notok = "";
   const body = `${warn}${notok}<div class="bar"><input type="search" id="q" placeholder="חיפוש לפי שם, סמל מוסד, עיר או איש קשר" value="${esc(ST.q)}" aria-label="חיפוש">
     <div class="chips">${F.map(([k, t]) => `<button type="button" data-f="${k}" aria-pressed="${ST.filter === k}">${t}</button>`).join("")}</div>
     <button class="pri" type="button" onclick="location.hash='new'">+ בית ספר חדש</button></div>
@@ -381,7 +404,7 @@ function viewHome() {
     ${rows.map(s => { const [k, t] = statusOf(s), used = usedSeats(s.symbol), pct = s.seats ? Math.min(100, used / s.seats * 100) : 0, ov = overflow(s.symbol);
       const ot = alive(ST.live.t[s.symbol]).length, os = alive(ST.live.s[s.symbol]).length;
       return `<tr data-s="${esc(s.symbol)}" tabindex="0"><td><div class="nm">${esc(s.name)}</div><div class="sub num">${esc(s.symbol)}${s.contact.city ? " · " + esc(s.contact.city) : ""}</div></td>
-      <td><span class="pill p-${k}">${t}</span></td>
+      <td><span class="pill p-${k}">${t}</span>${s.pending ? `<div class="sub" style="color:var(--${s.pending.error ? "red" : "amber"})">${s.pending.error ? "הבקשה נכשלה" : "ממתין לחתימה…"}</div>` : ""}</td>
       <td><span class="num">${s.token ? `${used} / ${s.seats}` : s.seats}</span>${s.token ? "" : `<div class="sub">טרם הונפק רישיון חתום</div>`}${ov ? ` <span class="pill p-expired">+${ov} חריגה</span>` : ""}${s.token ? `<div class="meter"><i class="${used > s.seats ? "over" : ""}" style="width:${pct}%"></i></div>` : ""}</td>
       <td class="num">${fmtD(s.expiry)}</td>
       <td><span class="dot ${ot + os ? "on" : ""}"></span><span class="num">${ot}</span> מורים · <span class="num">${os}</span> תלמידים</td>
@@ -423,20 +446,24 @@ function viewNew() {
 
 function viewSchool(sym) {
   const s = ST.db.schools[sym]; if (!s) return shell("home", `<div class="empty">בית הספר לא נמצא. <a href="#home">חזרה</a></div>`);
+  const P = s.pending;
   const [k, t] = statusOf(s), used = usedSeats(sym), ov = overflow(sym), onT = alive(ST.live.t[sym]), onS = alive(ST.live.s[sym]);
   const A = { created: "בית הספר נוסף", issue: "הנפקת רישיון", update: "עדכון רישיון", pause: "השהיה", resume: "חידוש", cancel: "ביטול", restore: "שחזור", sync: "סנכרון", rebroadcast: "שידור חוזר" };
   const comps = [...s.reg_teachers.map(c => ["מורה", c]), ...s.reg_students.map(c => ["תלמיד", c])];
   const head = `<section class="dhead"><div class="wrap"><a href="#home">← כל בתי הספר</a>
    <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><h2>${esc(s.name)}</h2><span class="pill p-${k}" style="font-size:15px">${t}</span></div>
    <div class="sub num">סמל מוסד ${esc(sym)}${s.contact.city ? " · " + esc(s.contact.city) : ""} · נוצר ${fmtD(new Date(s.created).toISOString().slice(0, 10))}</div>
-   <div class="acts">
+   <div class="acts" ${P && !P.error ? 'style="pointer-events:none;opacity:.45"' : ""}>
     ${s.status === "cancelled" ? `<button class="pri" data-a="restore">שחזור והנפקה מחדש</button>` : `<button class="pri" data-a="license">${s.token ? "עדכון רישיון (מושבים / תוקף)" : "הנפקת רישיון"}</button>`}
     ${s.status === "active" && s.token ? `<button class="warn" data-a="pause">השהיית רישיון</button>` : ""}
     ${s.status === "paused" ? `<button class="pri" data-a="resume">חידוש רישיון</button>` : ""}
     ${s.status !== "cancelled" ? `<button class="dng" data-a="cancel">ביטול רישיון</button>` : ""}
     ${s.token ? `<button data-a="rebroadcast">שידור חוזר למורים</button><button data-a="file">הורדת קובץ רישיון</button>` : ""}
     <button data-a="ota">בקשת בדיקת עדכון</button></div></div></section>`;
-  const body = `${ov ? `<div class="banner e">${ov} מחשבים מחוברים כרגע בלי מושב פנוי ברישיון. אפשר להגדיל את מספר המושבים.</div>` : ""}
+  const pb = !P ? "" : P.error
+    ? `<div class="banner e">${esc(A[P.action] || "הבקשה")} לא הושלמה: ${esc(P.error)}${P.run ? ` <a href="${esc(P.run)}" target="_blank" rel="noopener">פרטים ב-GitHub</a>` : ""} <div class="acts" style="margin-top:8px"><button data-a="retry" class="pri">לנסות שוב</button><button data-a="dismiss">ביטול הבקשה</button></div></div>`
+    : `<div class="banner g">${esc(A[P.action] || "הבקשה")} נחתם עכשיו ב-GitHub (${P.want.seats} מושבים עד ${fmtD(P.want.expires)}${P.want.revoked ? ", לא פעיל" : ""}). זה לוקח בערך דקה, ואפשר להמשיך לעבוד בינתיים.</div>`;
+  const body = `${pb}${ov ? `<div class="banner e">${ov} מחשבים מחוברים כרגע בלי מושב פנוי ברישיון. אפשר להגדיל את מספר המושבים.</div>` : ""}
   <div class="grid2">
    <div class="card"><h3>רישיון נוכחי</h3>
     <div class="lic"><div><b class="num">${s.token ? `${used}/${s.seats}` : "—"}</b><span>מושבים בשימוש</span></div><div><b class="num">${s.token ? fmtD(s.expiry) : "—"}</b><span>בתוקף עד</span></div><div><b class="num">${onT.length + onS.length}</b><span>מחוברים עכשיו</span></div></div>
@@ -461,21 +488,21 @@ function viewSchool(sym) {
 function viewSettings() {
   const body = `<h2 style="font-size:34px;margin:6px 0 18px">הגדרות</h2><div class="grid2">
   <form class="card" id="fGh" style="display:grid;gap:12px"><h3>חיבור GitHub</h3>
-   <p class="hint">הטוקן מאפשר לשמור את התיקים בענן (מוצפנים, בענף ${DATA_BRANCH}) ולגבות את הרישיונות ב-licenses.json שהמורים מושכים. צריך Fine-grained token עם הרשאת Contents: Read and write על המאגר בלבד. אפשר להשתמש באותו טוקן של האדמין השולחני.</p>
+   <p class="hint">Fine-grained token על המאגר הזה בלבד, עם ההרשאות Contents: Read and write ו-Actions: Read and write.</p>
    <label>מאגר<input name="repo" dir="ltr" value="${esc(ST.repo)}"></label>
    <label>טוקן<input name="token" type="password" dir="ltr" value="${esc(ST.token)}" autocomplete="off"></label>
    <div class="acts"><button class="pri" type="submit">שמירה ובדיקה</button></div><div id="ghMsg"></div></form>
-  <div class="card" style="display:grid;gap:12px;align-content:start"><h3>מפתח החתימה</h3>
-   <p>מזהה ציבורי: <code class="num" dir="ltr">${esc(ST.signer.pub.slice(0, 16))}…</code></p>
-   <p class="${ST.keyCheck ? "okc" : ST.keyCheck === false ? "err" : "hint"}">${ST.keyCheck ? "המפתח תואם לגרסה שמותקנת אצל המורים והתלמידים." : ST.keyCheck === false ? "המפתח לא תואם לגרסה המותקנת!" : "לא ניתן היה לבדוק מול הגרסה המותקנת."}</p>
-   <p class="hint">${ls.get("icad_seed") ? "המפתח שמור בדפדפן הזה. מי שפותח את הדפדפן הזה יכול להנפיק רישיונות." : "המפתח נשמר רק עד סגירת הלשונית."}</p>
-   <div class="acts"><button type="button" class="dng" id="logout">יציאה ומחיקת המפתח מהמכשיר</button></div></div>
+  <div class="card" style="display:grid;gap:12px;align-content:start"><h3>חתימת רישיונות</h3>
+   <p>הרישיונות נחתמים ב-GitHub Actions עם הסוד <code dir="ltr">ICAD_SEED</code>. במחשב הזה אין שום מפתח.</p>
+   <p class="okc">כל רישיון נבדק מול המפתח שמובנה באפליקציות (<code dir="ltr">${SYSTEM_PUB.slice(0, 8)}…</code>) לפני שהוא נשמר.</p>
+   <p class="hint">${ls.get("icad_token") ? "הטוקן והסיסמה שמורים בדפדפן הזה." : "הכניסה נשמרת רק עד סגירת הלשונית."}</p>
+   <div class="acts"><button type="button" class="dng" id="logout">יציאה ומחיקת הכניסה מהמכשיר</button></div></div>
   <div class="card" style="display:grid;gap:12px;align-content:start"><h3>ייבוא וייצוא</h3>
    <p class="hint">ייבוא מהאדמין השולחני: הקובץ נמצא ב-<code dir="ltr">%LOCALAPPDATA%\\iCademiaAdmin\\schools_db_v27_4.json</code>.</p>
    <label>ייבוא schools_db מהאדמין השולחני<input type="file" id="imp" accept=".json,application/json"></label>
    <div class="acts"><button type="button" id="csv">דוח CSV (Excel)</button><button type="button" id="lic">licenses.json</button><button type="button" id="bk">גיבוי מוצפן של הנתונים</button></div></div>
   <div class="card" style="display:grid;gap:12px;align-content:start"><h3>פעולות לכל בתי הספר</h3>
-   <div class="acts"><button type="button" id="otaAll">בקשת בדיקת עדכון מכולם</button><button type="button" id="rbAll">שידור חוזר של כל הרישיונות</button><button type="button" id="syncNow">סנכרון licenses.json עכשיו</button></div></div>
+   <div class="acts"><button type="button" id="otaAll">בקשת בדיקת עדכון מכולם</button><button type="button" id="rbAll">שידור חוזר של כל הרישיונות</button><button type="button" id="syncNow">משיכת רישיונות מ-GitHub</button></div></div>
   </div>`;
   return shell("settings", body);
 }
@@ -483,12 +510,12 @@ function viewSettings() {
 function viewLogin(err = "") {
   return `<div class="login"><div class="art"><h1>ניהול רישיונות iCademiA מכל מקום</h1>
    <p>כל בתי הספר, הרישיונות והמחשבים המחוברים במסך אחד. מנפיקים, משהים ומבטלים רישיונות, והם מגיעים למורים תוך דקות.</p>
-   <p style="font-size:14px;opacity:.85">החתימה נעשית כאן בדפדפן. המפתח לא נשלח לשום שרת, והתיקים נשמרים מוצפנים.</p></div>
+   <p style="font-size:14px;opacity:.85">הרישיונות נחתמים ב-GitHub עם המפתח של המערכת, ונבדקים לפני שהם נשמרים. התיקים נשמרים מוצפנים בסיסמת הניהול שלך.</p></div>
   <form id="fLogin"><h2 style="font-size:28px">כניסה</h2>
-   <div class="drop" id="drop" tabindex="0" role="button">גרור לכאן את keys.json או לחץ לבחירה<br><span class="hint">נמצא ב-%ProgramData%\\iCademiaKeys\\keys.json או בגיבוי שלך</span></div>
-   <input type="file" id="kf" accept=".json,application/json" hidden>
-   <label>או הדבק את ה-seed (64 תווים)<input name="seed" type="password" dir="ltr" autocomplete="off"></label>
-   <label>טוקן GitHub (לשמירה בענן, אפשר להוסיף אחר כך)<input name="token" type="password" dir="ltr" value="${esc(ls.get("icad_token") || "")}" autocomplete="off"></label>
+   <label>טוקן GitHub<input name="token" type="password" dir="ltr" required value="${esc(ls.get("icad_token") || ss.get("icad_token") || "")}" autocomplete="off"></label>
+   <p class="hint" style="margin:-8px 0 0">Fine-grained token למאגר icademia-control בלבד, עם Contents: Read and write ו-Actions: Read and write. <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">יצירת טוקן</a></p>
+   <label>סיסמת ניהול<input name="pw" type="password" required minlength="8" autocomplete="current-password"></label>
+   <label id="pw2l" hidden>אימות סיסמה (בכניסה הראשונה קובעים את הסיסמה)<input name="pw2" type="password" autocomplete="new-password"></label>
    <label style="display:flex;gap:8px;align-items:center;color:var(--ink)"><input type="checkbox" name="rem" style="width:20px;height:20px"> לזכור במכשיר הזה (רק במחשב אישי)</label>
    <div class="err" id="lerr">${esc(err)}</div><button class="pri" type="submit">כניסה</button></form></div>`;
 }
@@ -510,8 +537,7 @@ function licenseDialog(sym, mode) {
   async f => {
     const seats = +f.seats.value, exp = f.expiry.value;
     if (!(seats > 0) || !/^\d{4}-\d\d-\d\d$/.test(exp)) return false;
-    await issue(sym, { seats, expiry: exp, status: "active" }, mode === "restore" ? "restore" : s.token ? "update" : "issue", f.text.value.trim());
-    toast("הרישיון הונפק ושודר למורים"); render();
+    issue(sym, { seats, expiry: exp, status: "active" }, mode === "restore" ? "restore" : s.token ? "update" : "issue", f.text.value.trim());
   });
   $("#dlgIn").querySelectorAll("[data-y]").forEach(b => b.onclick = () => {
     const f = $("#dlgIn"), d = new Date(); let v;
@@ -530,7 +556,7 @@ function download(name, text, type = "application/json") {
 
 // ======================= ניתוב ואירועים =======================
 function render(soft) {
-  if (!ST.signer) return;
+  if (!ST.key) return;
   const h = location.hash.slice(1) || "home";
   if (soft && !["home"].includes(h) && !h.startsWith("s-")) return;
   const y = scrollY;
@@ -550,7 +576,7 @@ function bind(h) {
     const s = norm({ symbol: sym, name, contact: readContact(f), seats: +f.seats.value || DEFAULT_SEATS, expiry: f.expiry.value || DEFAULT_EXPIRY, status: "active", updated: Date.now() }, sym);
     s.history.push({ ts: Date.now(), action: "created", text: "בית הספר נוסף" });
     ST.db.schools[sym] = s;
-    if (f.now.checked) await issue(sym, {}, "issue", "רישיון ראשון"); else markDirty();
+    markDirty(); if (f.now.checked) issue(sym, {}, "issue", "רישיון ראשון");
     toast("בית הספר נוסף"); location.hash = "s-" + sym;
   };
   const nm = document.querySelector("#fNew [name=name]");
@@ -574,12 +600,14 @@ function bindSchool(sym) {
     const a = b.dataset.a;
     if (a === "license" || a === "restore") licenseDialog(sym, a);
     if (a === "pause") confirmDialog("השהיית רישיון", `המחשבים של ${esc(s.name)} יעברו למצב לא מורשה תוך דקות. אפשר לחדש בכל רגע עם אותם מושבים ותוקף.`, "השהיה", "warn",
-      async why => { await issue(sym, { status: "paused" }, "pause", why); toast("הרישיון הושהה"); });
+      async why => { issue(sym, { status: "paused" }, "pause", why);  });
     if (a === "resume") confirmDialog("חידוש רישיון", `לחדש את הרישיון של ${esc(s.name)}: ${s.seats} מושבים עד ${fmtD(s.expiry)}?`, "חידוש", "pri",
-      async why => { await issue(sym, { status: "active" }, "resume", why); toast("הרישיון חודש"); });
+      async why => { issue(sym, { status: "active" }, "resume", why);  });
     if (a === "cancel") confirmDialog("ביטול רישיון", `הרישיון של ${esc(s.name)} יבוטל והמחשבים יינעלו. התיק נשמר, ואפשר לשחזר אותו בהמשך.`, "ביטול הרישיון", "dng",
-      async why => { await issue(sym, { status: "cancelled" }, "cancel", why); toast("הרישיון בוטל"); });
-    if (a === "rebroadcast") { broadcast(sym).then(ok => toast(ok ? "הרישיון שודר שוב" : "השידור נכשל")); syncLicensesJson(); }
+      async why => { issue(sym, { status: "cancelled" }, "cancel", why);  });
+    if (a === "rebroadcast") broadcast(sym).then(ok => toast(ok ? "הרישיון שודר שוב" : "השידור נכשל"));
+    if (a === "retry") retryPending(sym);
+    if (a === "dismiss") { if (s.pending?.prev) Object.assign(s, s.pending.prev); delete s.pending; s.updated = Date.now(); markDirty(); render(); }
     if (a === "ota") otaCheck(sym);
     if (a === "file") download(`icademia_license_${sym}.icadlic`, `iCademiA Control - License / רישיון\r\n${s.name} | seats=${s.seats} | expires=${s.expiry}\r\n\r\n${s.token}\r\n\r\nShort code / קוד קצר:\r\n${I.prettyCompact(s.code)}\r\n`, "text/plain");
   });
@@ -587,20 +615,20 @@ function bindSchool(sym) {
 function bindSettings() {
   const f = $("#fGh");
   f.onsubmit = async e => { e.preventDefault(); ST.repo = f.repo.value.trim() || DEF_REPO; ST.token = f.token.value.trim();
-    ls.set("icad_repo", ST.repo); if (ls.get("icad_seed") || ls.get("icad_token")) ls.set("icad_token", ST.token || null); ss.set("icad_token", ST.token);
+    ls.set("icad_repo", ST.repo); if (ls.get("icad_token")) ls.set("icad_token", ST.token || null); ss.set("icad_token", ST.token);
     const m = $("#ghMsg"); m.className = "hint"; m.textContent = "בודק…";
     try { const r = await gh(""); if (!r.permissions?.push) throw new Error("לטוקן אין הרשאת כתיבה למאגר");
-      m.className = "okc"; m.textContent = "מחובר. טוען ומסנכרן…"; await loadDb(); ST.dirty = true; await saveDb(); m.textContent = "מחובר ומסונכרן"; }
+      m.className = "okc"; m.textContent = "מחובר"; await importFromLicensesJson(); ST.dirty = true; await saveDb(); m.textContent = "מחובר ומסונכרן"; }
     catch (err) { m.className = "err"; m.textContent = "החיבור נכשל: " + (err.detail || err.message); } };
-  $("#logout").onclick = () => { ["icad_seed", "icad_token", "icad_db_cache"].forEach(k => ls.set(k, null)); ss.set("icad_seed", null); ss.set("icad_token", null); location.hash = ""; location.reload(); };
+  $("#logout").onclick = () => { ["icad_pw", "icad_token", "icad_db_cache2", "icad_seed", "icad_db_cache"].forEach(k => ls.set(k, null)); ss.set("icad_pw", null); ss.set("icad_token", null); location.hash = ""; location.reload(); };
   $("#csv").onclick = () => { const rows = [["סמל מוסד", "שם", "עיר", "איש קשר", "טלפון", "אימייל", "סטטוס", "מושבים", "בשימוש", "תוקף", "מורים שנראו", "תלמידים שנראו", "serial"]];
     for (const s of Object.values(ST.db.schools)) rows.push([s.symbol, s.name, s.contact.city, s.contact.name, s.contact.phone, s.contact.email, statusOf(s)[1], s.seats, usedSeats(s.symbol), s.expiry, s.reg_teachers.length, s.reg_students.length, s.serial]);
     download("icademia_licenses_report.csv", "﻿" + rows.map(r => r.map(v => `"${String(v ?? "").replace(/"/g, '""')}"`).join(",")).join("\r\n"), "text/csv"); };
   $("#lic").onclick = () => download("licenses.json", JSON.stringify({ v: 1, licenses: Object.fromEntries(Object.entries(ST.db.schools).filter(([, s]) => s.token).map(([k, s]) => [k, s.token])) }, null, 1));
-  $("#bk").onclick = async () => download(`icademia_admin_backup_${today()}.json`, JSON.stringify(await I.encryptDb(ST.signer.seed, ST.db)));
+  $("#bk").onclick = async () => download(`icademia_admin_backup_${today()}.json`, JSON.stringify(await I.sealWith(ST.key, ST.salt, ST.db)));
   $("#otaAll").onclick = () => otaCheck();
   $("#rbAll").onclick = async () => { const k = Object.keys(ST.db.schools).filter(x => ST.db.schools[x].token); for (const x of k) await broadcast(x); toast(`שודרו ${k.length} רישיונות`); };
-  $("#syncNow").onclick = async () => { await syncLicensesJson(); toast("licenses.json סונכרן"); };
+  $("#syncNow").onclick = async () => { await importFromLicensesJson(); render(); toast("נמשכו הרישיונות מ-GitHub"); };
   bindImport();
 }
 function bindImport() {
@@ -609,44 +637,49 @@ function bindImport() {
     try { const d = JSON.parse(await file.text()); let n = 0;
       for (const [sym, v] of Object.entries(d)) { if (!/^\d+$/.test(sym) || typeof v !== "object") continue;
         const inc = norm({ ...v, updated: 0 }, sym), cur = ST.db.schools[sym];
+        if (inc.token && !(await I.parseToken(inc.token, SYSTEM_PUB))) { inc.token = ""; inc.code = ""; inc.serial = 0; inc.notes.push({ ts: Date.now(), text: "הרישיון מהאדמין השולחני לא חתום במפתח של המערכת ולא נקלט. צריך להנפיק מחדש." }); }
         if (!cur) { inc.history.push({ ts: Date.now(), action: "sync", seats: inc.seats, expiry: inc.expiry, serial: inc.serial, text: "יובא מהאדמין השולחני" }); ST.db.schools[sym] = inc; n++; }
         else { ST.db.schools[sym] = mergeDb({ schools: { [sym]: inc } }, { schools: { [sym]: cur } }).schools[sym]; n++; } }
-      markDirty(); toast(`יובאו ${n} בתי ספר`); syncLicensesJson(); render(); } catch (err) { toast("הקובץ לא תקין"); } };
+      markDirty(); toast(`יובאו ${n} בתי ספר`); render(); } catch (err) { toast("הקובץ לא תקין"); } };
 }
 
-async function unlock(seed, token, remember) {
-  const sg = await I.loadSigner(seed);
-  if (sg.pub !== SYSTEM_PUB) {
-    ls.set("icad_seed", null); ss.set("icad_seed", null);
-    throw new Error(`זה לא מפתח החתימה של המערכת (המפתח שנטען מתחיל ב-${sg.pub.slice(0, 8)}, והמפתח שהמורים והתלמידים מכירים מתחיל ב-${SYSTEM_PUB.slice(0, 8)}). רישיון שייחתם בו לא יתקבל, ולכן הכניסה נחסמה.`);
+async function unlock(token, pw, pw2, remember, silent) {
+  ST.token = token; ST.repo = ls.get("icad_repo") || DEF_REPO;
+  let repo;
+  try { repo = await gh(""); } catch (e) { throw new Error(e.status === 401 ? "הטוקן לא תקין או שפג תוקפו" : e.status === 404 ? "לטוקן אין גישה למאגר " + ST.repo : "אין חיבור ל-GitHub (" + (e.status || e.message) + ")"); }
+  if (!repo.permissions?.push) throw new Error("לטוקן אין הרשאת כתיבה (Contents: Read and write)");
+  const f = await ghGetFile(DATA_BRANCH, DATA_FILE);
+  if (f) {
+    const env = JSON.parse(f.text); ST.salt = env.salt; ST.key = await I.passKey(pw, ST.salt);
+    try { await I.openWith(ST.key, env); } catch (e) { ST.key = null; throw new Error("סיסמת הניהול שגויה"); }
+  } else {
+    if (silent) throw new Error("");
+    if (pw.length < 8) throw new Error("סיסמת ניהול: לפחות 8 תווים");
+    if (pw !== pw2) { const e = new Error("זו הכניסה הראשונה: קבע סיסמת ניהול והקלד אותה שוב באימות. שמור אותה במקום בטוח, בלעדיה אי אפשר לפתוח את התיקים."); e.first = true; throw e; }
+    ST.salt = I.newSalt(); ST.key = await I.passKey(pw, ST.salt);
   }
-  ST.signer = sg;
-  ST.token = token || ""; ST.repo = ls.get("icad_repo") || DEF_REPO;
-  ss.set("icad_seed", seed); ss.set("icad_token", ST.token);
-  if (remember) { ls.set("icad_seed", seed); ls.set("icad_token", ST.token || null); }
+  ss.set("icad_token", token); ss.set("icad_pw", pw);
+  if (remember) { ls.set("icad_token", token); ls.set("icad_pw", pw); }
   $("#app").innerHTML = `<p style="padding:40px">טוען את בתי הספר…</p>`;
-  ST.keyCheck = true;
-  await loadDb();
-  if (ST.dirty) saveDb();
+  await loadDb(f);
   render(); pollLoop();
+  for (const [sym, s] of Object.entries(ST.db.schools)) if (s.pending && !s.pending.error) waitSigned(sym);
 }
 
-function showLogin(err) {
+function showLogin(err, first) {
   $("#app").innerHTML = viewLogin(err);
-  const f = $("#fLogin"), kf = $("#kf"), drop = $("#drop");
-  const take = async file => { try { const d = JSON.parse(await file.text()); if (!d.seed) throw 0; f.seed.value = d.seed; drop.classList.add("ok"); drop.textContent = "✓ נטען " + file.name; }
-    catch (e) { $("#lerr").textContent = "זה לא קובץ keys.json תקין"; } };
-  drop.onclick = () => kf.click(); drop.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); kf.click(); } };
-  kf.onchange = () => kf.files[0] && take(kf.files[0]);
-  drop.ondragover = e => { e.preventDefault(); drop.classList.add("ok"); };
-  drop.ondrop = e => { e.preventDefault(); e.dataTransfer.files[0] && take(e.dataTransfer.files[0]); };
-  f.onsubmit = async e => { e.preventDefault(); $("#lerr").textContent = "";
-    try { await unlock(f.seed.value.trim(), f.token.value.trim(), f.rem.checked); } catch (err) { showLogin(err.message); } };
+  const f = $("#fLogin");
+  if (first) { $("#pw2l").hidden = false; }
+  f.onsubmit = async e => { e.preventDefault(); $("#lerr").textContent = ""; const b = f.querySelector("button.pri"); b.disabled = true; b.textContent = "מתחבר…";
+    const pw = f.pw.value, tk = f.token.value.trim(), rem = f.rem.checked;
+    try { await unlock(tk, pw, f.pw2.value, rem); }
+    catch (err) { showLogin(err.message, err.first || !$("#pw2l")?.hidden); const n = $("#fLogin"); n.pw.value = pw; n.token.value = tk; n.rem.checked = rem; (err.first ? n.pw2 : n.pw).focus(); } };
 }
 
 addEventListener("hashchange", () => { render(); scrollTo(0, 0); });
 addEventListener("beforeunload", e => { if (ST.dirty && ST.token) { saveDb(); e.preventDefault(); } });
-const saved = ls.get("icad_seed") || ss.get("icad_seed");
-if (saved) unlock(saved, ls.get("icad_token") || ss.get("icad_token") || "", false).catch(e => showLogin(e.message)); else showLogin();
+["icad_seed", "icad_db_cache"].forEach(k => ls.set(k, null)); ss.set("icad_seed", null);     // גרסה קודמת (חתימה עם keys.json)
+const sTok = ls.get("icad_token") || ss.get("icad_token"), sPw = ls.get("icad_pw") || ss.get("icad_pw");
+if (sTok && sPw) unlock(sTok, sPw, "", false, true).catch(e => showLogin(e.message)); else showLogin();
 </script>
 </body>

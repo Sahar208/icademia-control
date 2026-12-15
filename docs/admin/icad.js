@@ -136,3 +136,21 @@ export async function decryptDb(seed, env) {
 }
 
 export const cloudRoom = (sym, suffix, back = 0) => `ic274_${sym}_${suffix}_${Math.floor(Date.now() / 1000 / 600) - back}`;
+
+// ---------- הצפנה בסיסמת ניהול (PBKDF2 → AES-GCM). המפתח לא יוצא מהדפדפן ----------
+export const KDF_ITER = 310000;
+export async function passKey(password, saltB64) {
+  const base = await subtle.importKey("raw", utf8(password), "PBKDF2", false, ["deriveKey"]);
+  return subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt: unb64(saltB64), iterations: KDF_ITER },
+    base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+export const newSalt = () => b64(globalThis.crypto.getRandomValues(new Uint8Array(16)));
+export async function sealWith(key, saltB64, obj) {
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv }, key, utf8(JSON.stringify(obj))));
+  return { v: 2, alg: "AES-256-GCM/PBKDF2-SHA256", iter: KDF_ITER, salt: saltB64, iv: b64(iv), ct: b64(ct) };
+}
+export async function openWith(key, env) {
+  const pt = await subtle.decrypt({ name: "AES-GCM", iv: unb64(env.iv) }, key, unb64(env.ct));
+  return JSON.parse(unutf8(new Uint8Array(pt)));
+}
