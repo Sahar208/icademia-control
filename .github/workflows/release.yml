@@ -142,14 +142,30 @@ jobs:
       - name: Publish to release branch
         shell: bash
         run: |
-          # keep licenses.json (written by the Admin app) across releases
-          git fetch --depth=1 origin release 2>/dev/null && git show FETCH_HEAD:licenses.json > pkg/05_Update_Release/licenses.json 2>/dev/null || true
+          # licenses.json / license_codes.json are written by the admins (desktop + web/issue-licenses workflow).
+          # Carry them over; if they can't be read, stop instead of publishing a release without them.
+          # If the branch moved meanwhile (a license was just issued), start over, so nothing is lost.
+          REMOTE="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
           cd pkg/05_Update_Release
-          git init -q
-          git checkout -q -b release
-          git add -A
-          git -c user.name="iCademiA build" -c user.email="build@users.noreply.github.com" commit -q -m "release ${GITHUB_SHA::7}"
-          git push --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" release:refs/heads/release
+          for attempt in 1 2 3 4 5; do
+            rm -rf .git licenses.json license_codes.json
+            git init -q
+            git checkout -q -b release
+            LEASE=$(git ls-remote "$REMOTE" refs/heads/release | cut -f1)
+            if [ -n "$LEASE" ]; then
+              if ! git fetch -q --depth=1 "$REMOTE" release; then echo "fetch failed - retrying"; sleep 5; continue; fi
+              for f in licenses.json license_codes.json; do
+                if git cat-file -e "FETCH_HEAD:$f" 2>/dev/null; then git show "FETCH_HEAD:$f" > "$f"; fi
+              done
+            fi
+            git add -A
+            git -c user.name="iCademiA build" -c user.email="build@users.noreply.github.com" commit -q -m "release ${GITHUB_SHA::7}"
+            if git push -q --force-with-lease=refs/heads/release:"$LEASE" "$REMOTE" release:refs/heads/release; then
+              ls -la; exit 0
+            fi
+            echo "release branch changed while publishing - retrying ($attempt)"; sleep $((attempt * 5))
+          done
+          exit 1
 
       - name: Publish downloadable USB package (public link)
         shell: pwsh
