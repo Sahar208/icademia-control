@@ -2,6 +2,7 @@
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
 import socket, json, threading, time, os, sys, queue, subprocess, base64, io, datetime, ssl, urllib.request, re, ipaddress, errno
+import concurrent.futures
 import random
 from concurrent.futures import ThreadPoolExecutor
 import icad_core as core
@@ -94,10 +95,29 @@ def unwrap_cloud_msg(txt):
     if s.startswith("{"): return s
     return None
 
-def cloud_post(suffix, payload):
+def secret_rooms(suffix):
+    """חדרים סודיים (רק עם מפתח הענן של בית הספר, אחרי אישור המורה באדמין)."""
+    K = CK.key()
+    w = int(time.time() // 600)
+    return [core.secret_room(K, SCHOOL_SYMBOL, suffix, w - b) for b in (0, 1)] if K else []
+
+def students_without_key():
+    """תלמידים (גם בגרסה ישנה) שעוד אין להם את מפתח הענן – להם עדיין שולחים גם בחדר הפתוח."""
+    kid, now = CK.kid(), time.time()
+    return any(now - i.get("last_seen", 0) < 900 and i.get("kid", "") != kid for i in list(active_students.values()))
+
+def _ntfy_post(room, data):
+    urllib.request.urlopen(urllib.request.Request(f"https://ntfy.sh/{room}", data=data, method="POST", headers=PLAIN_HEADERS), timeout=3.5, context=_ssl_ctx).read()
+
+def cloud_post(suffix, payload, public=None):
+    """עם מפתח: הודעה מוצפנת לחדר הסודי. החדר הפתוח רק בלי מפתח, או כשיש תלמידים שעוד לא קיבלו מפתח."""
     try:
-        req = urllib.request.Request(f"https://ntfy.sh/{current_cloud_room(suffix)}", data=wrap_cloud_msg(payload), method="POST", headers=PLAIN_HEADERS)
-        urllib.request.urlopen(req, timeout=3.5, context=_ssl_ctx).read()
+        K = CK.key()
+        if K:
+            room = core.secret_room(K, SCHOOL_SYMBOL, suffix, int(time.time() // 600))
+            _ntfy_post(room, core.seal(K, json.dumps(payload, ensure_ascii=False).encode("utf-8"), room).encode("ascii"))
+        if not K or (public if public is not None else (suffix == "commands" and students_without_key())):
+            _ntfy_post(current_cloud_room(suffix), wrap_cloud_msg(payload))
         cloud_state["tx_ok"] = time.time()
         return True
     except Exception as e:
@@ -158,6 +178,34 @@ def compute_sos_pin(ch):
 #  אחרים באותו בית ספר (ואדמין) יכולים לספור את המושבים שנתפסו.
 # ---------------------------------------------------------------------
 LIC = core.LicenseManager(os.path.join(TDATA_DIR, "license_v2.json"), PUBKEY, lambda: SCHOOL_SYMBOL, TRIAL_EXPIRY, TRIAL_SEATS)
+# הצפנת הענן: זוג מפתחות של המחשב הזה (האדמין מצפין אליו את מפתח בית הספר כשהוא מאשר את המורה)
+XSK, XPUB = core.load_or_create_xkey(os.path.join(TDATA_DIR, "teacher_xkey.json"))
+CK = core.CloudKey(os.path.join(TDATA_DIR, "cloud_keys.json"), PUBKEY, lambda: SCHOOL_SYMBOL)
+_key_sent = {}
+
+def accept_key_grants(blobs):
+    got = False
+    for b in blobs:
+        if isinstance(b, dict) and XPUB in str(b.get("payload", "")) and CK.accept_grant(b, XSK, XPUB): got = True
+    return got
+
+def fetch_key_grants(base):
+    try:
+        d = json.loads(core.read_source(base, "key_grants.json").decode("utf-8"))
+        lst = d.get(str(SCHOOL_SYMBOL)) if isinstance(d, dict) else None
+        return lst if isinstance(lst, list) else []
+    except Exception:
+        return []
+
+def share_key_lan(comp, ip, their_kid):
+    """מעביר את מפתח הענן לתלמיד – רק ברשת המקומית (TCP ישיר), לעולם לא דרך הענן."""
+    K, g = CK.key(), CK.grant()
+    if not K or not g or their_kid == CK.kid() or not ip or not _is_ipv4(ip): return
+    now = time.time()
+    if now - _key_sent.get(comp, 0) < 60: return
+    _key_sent[comp] = now
+    raw = json.dumps({"command": "SCHOOL_KEY", "targets": [comp], "school_symbol": SCHOOL_SYMBOL, "key": K.hex(), "grant": g, "ts": now}).encode("utf-8")
+    push_pool.submit(_push_tcp, ip, raw)
 SEAT_STALE_SECONDS = float("inf")   # מושב לא משתחרר מעצמו: כל מחשב שהתחבר פעם אחת נגרע מהרישיון, גם כשהוא כבוי.
                                      # רק האדמין משחרר מושב: שחרור חתום (seat_releases.json / פקודת SEAT_RELEASE)
 seat_lock = threading.RLock()
@@ -645,15 +693,22 @@ def veyon_mesh_discovery_loop():
         cycle += 1
         time.sleep(2.5)
 
+def _poll_room(room):
+    url = f"https://ntfy.sh/{room}/json?poll=1&since=25s"
+    return urllib.request.urlopen(urllib.request.Request(url, headers=PLAIN_HEADERS), timeout=4.5, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines()
+
 def cloud_telemetry_poll_loop():
     seen_ids = set()
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
     while True:
         ok_any = False
-        for room in cloud_rooms("telemetry"):
+        K = CK.key()
+        sec = secret_rooms("telemetry")
+        rooms = sec + cloud_rooms("telemetry")          # במקביל, כדי שהחדרים הנוספים לא יאטו
+        futs = {pool.submit(_poll_room, r): r for r in rooms}
+        for f, room in futs.items():
             try:
-                url = f"https://ntfy.sh/{room}/json?poll=1&since=25s"
-                req = urllib.request.Request(url, headers=PLAIN_HEADERS)
-                lines = urllib.request.urlopen(req, timeout=4.5, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines()
+                lines = f.result(timeout=6)
                 ok_any = True
                 for ln in lines:
                     if not ln.strip(): continue
@@ -661,7 +716,13 @@ def cloud_telemetry_poll_loop():
                     eid = ev.get("id")
                     if eid and eid not in seen_ids:
                         seen_ids.add(eid)
-                        m = unwrap_cloud_msg(ev.get("message", ""))
+                        msg = ev.get("message", "") or ""
+                        if room in sec:
+                            if not msg.startswith("ICAD_ENC:"): continue
+                            pt, _n = core.open_sealed(K, msg, room)
+                            m = pt.decode("utf-8", errors="ignore") if pt else None
+                        else:
+                            m = unwrap_cloud_msg(msg)
                         if m:
                             cloud_state["rx"] += 1
                             handle_incoming(m)
@@ -734,6 +795,7 @@ def teacher_heartbeat_loop():
                 "type": "telemetry", "role": "teacher", "computer": TEACHER_COMP,
                 "teacher_ip": MY_TEACHER_IP, "teacher_host": TEACHER_COMP,
                 "school_symbol": SCHOOL_SYMBOL, "school_name": SCHOOL_NAME, "teacher_name": TEACHER_NAME,
+                "tpub": XPUB, "kid": CK.kid(),
                 "version": TEACHER_VERSION, "connected_students": list(active_students.keys()), "ts": time.time()
             }
             try: ensure_teacher_seat()
@@ -763,6 +825,10 @@ def handle_incoming(raw_str, sender_ip=None):
     if payload.get("command") == "LICENSE_TOKEN":
         ok, _ = LIC.offer(payload.get("token", ""))
         return
+    if payload.get("command") == "KEY_GRANT":
+        if isinstance(payload.get("blob"), dict): accept_key_grants([payload["blob"]])
+        return
+    if payload.get("command") == "SCHOOL_KEY": return
     if payload.get("command") == "SEAT_RELEASE":
         if isinstance(payload.get("blob"), dict): apply_seat_release(payload["blob"])
         return
@@ -806,10 +872,13 @@ def handle_incoming(raw_str, sender_ip=None):
             "battery": payload.get("battery", 100),
             "active_window": payload.get("active_window", "שולחן עבודה"),
             "is_locked": payload.get("is_locked", False), "exam_mode": payload.get("exam_mode", False),
-            "thumb_b64": new_thumb, "last_seen": time.time()
+            "thumb_b64": new_thumb, "last_seen": time.time(), "kid": str(payload.get("kid", "") or "")
         }
         try: note_seat(comp, payload)
         except Exception: pass
+        if sender_ip:
+            try: share_key_lan(comp, sender_ip, str(payload.get("kid", "") or ""))
+            except Exception: pass
     elif ptype == "student_chat":
         mid = payload.get("msg_id")
         if mid and mid in seen_msg_ids: return
@@ -1015,13 +1084,14 @@ def lic_poll_loop():
             if base:
                 for tok in core.fetch_license_bundle(base): LIC.offer(tok)
                 for blob in fetch_seat_releases(base): apply_seat_release(blob)
+                accept_key_grants(fetch_key_grants(base))
             req = urllib.request.Request(f"https://ntfy.sh/ic280_lic_{SCHOOL_SYMBOL}/json?poll=1&since=12h", headers=PLAIN_HEADERS)
             for ln in urllib.request.urlopen(req, timeout=6, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines():
                 if not ln.strip(): continue
                 m = (json.loads(ln).get("message") or "").strip()
                 if m.startswith("ICAD1."): LIC.offer(m)
         except Exception: pass
-        time.sleep(600)
+        time.sleep(600 if CK.key() else 120)   # ממתין לאישור מורה: בודק לעתים קרובות יותר
 
 def adopt_symbol_from(p):
     """רישיון חתום נושא סמל מוסד. אם המורה לא הזין סמל – מאמצים אותו (כך אין תקלות 'הרישיון לא מזוהה')."""
@@ -1076,7 +1146,7 @@ def open_license_dialog():
         src = "חתום ע\"י היוצר" if cur["source"] == "signed" else "ניסיון מובנה"
         st = "✅ פעיל" if cur["valid"] else f"⛔ {cur['reason']}"
         info.config(text=f"{st}   |   מושבים: {used} נספרו מתוך {cur['seats']}   |   בתוקף עד {cur['expires']}")
-        sub.config(text=f"בית ספר: {cur['school'] or SCHOOL_NAME} ({SCHOOL_SYMBOL}) · סוג: {src} · מזהה {cur['id']} · serial {cur['serial']}")
+        sub.config(text=f"בית ספר: {cur['school'] or SCHOOL_NAME} ({SCHOOL_SYMBOL}) · סוג: {src} · מזהה {cur['id']} · serial {cur['serial']}\n" + ("🔐 הענן מוצפן: המורה אושר ע\"י מנהל המערכת" if CK.key() else "🔓 הענן עוד לא מוצפן: ממתין לאישור המורה באדמין (" + (TEACHER_NAME or TEACHER_COMP) + ")"))
         if ovf > 0:
             overflow_lbl.config(text=f"⚠️ {ovf} מחשב/ים פעילים מעבר למכסת הרישיון - לא ניתן לשלוט בהם או לשייך לכיתה עד שיתפנה מושב (פנה למנהל המערכת להגדלת הרישיון או לשחרור מושב)", fg=C["bad"])
         else:

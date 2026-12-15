@@ -13,13 +13,15 @@ import icad_core as core
 mode, rel = sys.argv[1], sys.argv[2]
 LIC, CODES = os.path.join(rel, "licenses.json"), os.path.join(rel, "license_codes.json")
 REL = os.path.join(rel, "seat_releases.json")
+GRANTS = os.path.join(rel, "key_grants.json")
 req = json.loads(os.environ["REQ"])
 rid = str(req.get("id", ""))[:40]
 if not re.fullmatch(r"[A-Za-z0-9_-]{6,40}", rid):
     sys.exit("bad request id")
 ops = req.get("ops") or []
 releases = req.get("releases") or []
-if not isinstance(ops, list) or not isinstance(releases, list) or not 1 <= len(ops) + len(releases) <= 60:
+grants = req.get("grants") or []
+if not isinstance(ops, list) or not isinstance(releases, list) or not isinstance(grants, list) or not 1 <= len(ops) + len(releases) + len(grants) <= 60:
     sys.exit("bad ops")
 COMP_RE = re.compile(r"(T:)?[^\x00-\x1f]{1,80}")
 
@@ -78,6 +80,22 @@ if mode == "sign":
         rels[sym] = (lst + [blob])[-40:]
         print("released %d seats at %s: %s" % (len(comps), sym, ", ".join(comps)))
     json.dump(rels, open(REL, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    # אישור מורה: המפתח כבר מוצפן בדפדפן של האדמין למפתח של המורה. כאן רק חותמים, כדי שאי אפשר לשתול מפתח מזויף.
+    gr = load(GRANTS)
+    HEX = lambda v, n: isinstance(v, str) and re.fullmatch("[0-9a-f]{%d}" % n, v)
+    for g in grants:
+        sym = str(g.get("sym", "")).strip()
+        if not re.fullmatch(r"\d{1,9}", sym) or not (HEX(g.get("tpub"), 64) and HEX(g.get("epub"), 64) and HEX(g.get("wk"), 64) and HEX(g.get("wmac"), 32) and HEX(g.get("kid"), 16)):
+            sys.exit("bad grant for %r" % sym)
+        payload = {"v": 1, "kind": "key_grant", "sym": sym, "tpub": g["tpub"], "epub": g["epub"], "wk": g["wk"], "wmac": g["wmac"],
+                   "kid": g["kid"], "ts": time.time(), "req": rid}
+        blob = core.sign_blob(seed, payload)
+        if (core.open_blob(blob, pub) or {}).get("tpub") != g["tpub"]:
+            sys.exit("self-check failed for grant %s" % sym)
+        lst = gr.get(sym) if isinstance(gr.get(sym), list) else []
+        gr[sym] = (lst + [blob])[-60:]
+        print("granted cloud key %s to teacher %s... at %s" % (g["kid"], g["tpub"][:12], sym))
+    json.dump(gr, open(GRANTS, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
 elif mode == "broadcast":
     lic = load(LIC).get("licenses") or {}
@@ -95,6 +113,17 @@ elif mode == "broadcast":
         except Exception as e:
             print("broadcast warning", sym, e)
         print("broadcast release", sym)
+    gr = load(GRANTS)
+    for sym in sorted({str(g["sym"]) for g in grants}):
+        blobs = [b for b in (gr.get(sym) or []) if '"req":"%s"' % rid in b.get("payload", "")]
+        room = "ic274_%s_commands_%d" % (sym, int(time.time() // 600))
+        for blob in blobs:
+            pkt = "ICAD_PKT:" + json.dumps({"command": "KEY_GRANT", "school_symbol": sym, "blob": blob, "ts": time.time()}, ensure_ascii=False)
+            try:
+                urllib.request.urlopen(urllib.request.Request("https://ntfy.sh/" + room, data=pkt.encode("utf-8"), method="POST", headers=hdr), timeout=15).read()
+            except Exception as e:
+                print("broadcast warning", sym, e)
+        print("broadcast grants", sym, len(blobs))
     for sym in sorted({str(o["sym"]) for o in ops}):
         tok = lic.get(sym)
         if not tok:

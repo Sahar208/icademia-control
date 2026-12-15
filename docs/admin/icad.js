@@ -154,3 +154,62 @@ export async function openWith(key, env) {
   const pt = await subtle.decrypt({ name: "AES-GCM", iv: unb64(env.iv) }, key, unb64(env.ct));
   return JSON.parse(unutf8(new Uint8Array(pt)));
 }
+
+// ---------- הצפנת הענן (תואם ל-icad_core.py סעיף 8) ----------
+const _hk = new Map();
+export async function hmac(key, data) {
+  const id = b2hex(key);
+  let k = _hk.get(id);
+  if (!k) { k = await subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]); if (_hk.size > 500) _hk.clear(); _hk.set(id, k); }
+  return new Uint8Array(await subtle.sign("HMAC", k, data));
+}
+const cat = (...a) => { const o = new Uint8Array(a.reduce((n, x) => n + x.length, 0)); let i = 0; for (const x of a) { o.set(x, i); i += x.length; } return o; };
+export const keyId = async K => b2hex(await hmac(K, utf8("icad-kid"))).slice(0, 16);
+const _rooms = new Map();
+export async function secretRoom(K, sym, suffix, w) {
+  const id = b2hex(K) + sym + suffix + w; let r = _rooms.get(id);
+  if (!r) { r = "ic5_" + b2hex(await hmac(await hmac(K, utf8("icad-room")), utf8(`${sym}|${suffix}|${w}`))).slice(0, 24); if (_rooms.size > 3000) _rooms.clear(); _rooms.set(id, r); }
+  return r;
+}
+export async function openSealed(K, txt, aad) {
+  try {
+    const raw = b64u_d(txt.trim().slice(9)); if (raw.length < 28) return null;
+    const nonce = raw.slice(0, 12), ct = raw.slice(12, -16), tag = raw.slice(-16);
+    const km = await hmac(K, utf8("icad-mac")), t2 = (await hmac(km, cat(utf8(aad + "|"), nonce, ct))).slice(0, 16);
+    if (t2.some((x, i) => x !== tag[i])) return null;
+    const ke = await hmac(K, utf8("icad-enc")), out = new Uint8Array(ct.length);
+    for (let c = 0, i = 0; i < ct.length; c++) {
+      const blk = await hmac(ke, cat(nonce, Uint8Array.of(c >>> 24, (c >>> 16) & 255, (c >>> 8) & 255, c & 255)));
+      for (let j = 0; j < 32 && i < ct.length; j++, i++) out[i] = ct[i] ^ blk[j];
+    }
+    return unutf8(out);
+  } catch (e) { return null; }
+}
+// X25519 (RFC 7748) ב-BigInt
+const XP = 2n ** 255n - 19n, md = a => ((a % XP) + XP) % XP;
+const xpow = (b, e) => { let r = 1n; b = md(b); while (e > 0n) { if (e & 1n) r = r * b % XP; b = b * b % XP; e >>= 1n; } return r; };
+const le2n = b => b.reduceRight((n, x) => (n << 8n) | BigInt(x), 0n);
+const n2le = n => { const o = new Uint8Array(32); for (let i = 0; i < 32; i++) { o[i] = Number(n & 255n); n >>= 8n; } return o; };
+export function x25519(k32, u32) {
+  const kb = Uint8Array.from(k32); kb[0] &= 248; kb[31] &= 127; kb[31] |= 64;
+  const k = le2n(kb), x1 = le2n(u32) & ((1n << 255n) - 1n);
+  let x2 = 1n, z2 = 0n, x3 = x1, z3 = 1n, swap = 0n;
+  for (let t = 254n; t >= 0n; t--) {
+    const kt = (k >> t) & 1n; swap ^= kt;
+    if (swap) { [x2, x3] = [x3, x2]; [z2, z3] = [z3, z2]; } swap = kt;
+    const A = md(x2 + z2), AA = A * A % XP, B = md(x2 - z2), BB = B * B % XP, E = md(AA - BB);
+    const C = md(x3 + z3), D = md(x3 - z3), DA = D * A % XP, CB = C * B % XP;
+    x3 = md((DA + CB) ** 2n); z3 = md(x1 * md(DA - CB) ** 2n); x2 = AA * BB % XP; z2 = md(E * (AA + 121665n * E));
+  }
+  if (swap) { [x2, x3] = [x3, x2]; [z2, z3] = [z3, z2]; }
+  return n2le(x2 * xpow(z2, XP - 2n) % XP);
+}
+export const randBytes = n => globalThis.crypto.getRandomValues(new Uint8Array(n));
+// עוטף את מפתח בית הספר K למפתח הציבורי של המורה (רק המורה יכול לפתוח)
+export async function wrapForTeacher(K, tpubHex) {
+  const tpub = hex2b(tpubHex), e = randBytes(32), epub = x25519(e, n2le(9n)), shared = x25519(e, tpub);
+  const kek = await hmac(shared, cat(utf8("icad-grant|"), tpub, epub));
+  const pad = await hmac(kek, utf8("wrap")), wk = K.map((x, i) => x ^ pad[i]);
+  const wmac = (await hmac(kek, cat(utf8("mac|"), wk))).slice(0, 16);
+  return { tpub: tpubHex, epub: b2hex(epub), wk: b2hex(wk), wmac: b2hex(wmac), kid: await keyId(K) };
+}
