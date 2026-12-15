@@ -286,7 +286,7 @@ async function otaCheck(sym) {
   toast("בקשת בדיקת עדכון נשלחה ל-" + syms.length + " בתי ספר");
 }
 async function syncLicensesJson() {
-  if (!ST.token) { toast("הרישיון שודר בענן. כדי לגבות גם ב-licenses.json צריך טוקן GitHub (הגדרות)"); return; }
+  if (!ST.token) { toast("כדי לשמור את הרישיונות גם ב-licenses.json צריך טוקן GitHub (בהגדרות)"); return; }
   for (let i = 0; i < 2; i++) {
     try {
       const f = await ghGetFile(REL_BRANCH, "licenses.json");
@@ -380,11 +380,11 @@ function viewHome() {
       const ot = alive(ST.live.t[s.symbol]).length, os = alive(ST.live.s[s.symbol]).length;
       return `<tr data-s="${esc(s.symbol)}" tabindex="0"><td><div class="nm">${esc(s.name)}</div><div class="sub num">${esc(s.symbol)}${s.contact.city ? " · " + esc(s.contact.city) : ""}</div></td>
       <td><span class="pill p-${k}">${t}</span></td>
-      <td><span class="num">${s.token ? `${used} / ${s.seats}` : "—"}</span>${ov ? ` <span class="pill p-expired">+${ov} חריגה</span>` : ""}${s.token ? `<div class="meter"><i class="${used > s.seats ? "over" : ""}" style="width:${pct}%"></i></div>` : ""}</td>
-      <td class="num">${s.token ? fmtD(s.expiry) : "—"}</td>
+      <td><span class="num">${s.token ? `${used} / ${s.seats}` : s.seats}</span>${s.token ? "" : `<div class="sub">טרם הונפק רישיון חתום</div>`}${ov ? ` <span class="pill p-expired">+${ov} חריגה</span>` : ""}${s.token ? `<div class="meter"><i class="${used > s.seats ? "over" : ""}" style="width:${pct}%"></i></div>` : ""}</td>
+      <td class="num">${fmtD(s.expiry)}</td>
       <td><span class="dot ${ot + os ? "on" : ""}"></span><span class="num">${ot}</span> מורים · <span class="num">${os}</span> תלמידים</td>
       <td class="num">${s.reg_teachers.length} / ${s.reg_students.length}</td></tr>`; }).join("")}</tbody></table></div>`
-    : `<div class="empty">${all.length ? "אין בתי ספר שמתאימים לחיפוש." : "עוד אין בתי ספר. <a href='#new'>הוסף את הראשון</a> או ייבא את הנתונים מהאדמין השולחני ב<a href='#settings'>הגדרות</a>."}</div>`}`;
+    : `<div class="empty">${all.length ? "אין בתי ספר שמתאימים לחיפוש." : `<b>עוד אין בתי ספר באדמין הרשת.</b><br>כדי להביא את כל בתי הספר והרישיונות מהאדמין השולחני, בחר את הקובץ <code dir="ltr">schools_db_v27_4.json</code><br><span class="hint">(במחשב של האדמין השולחני: Win+R ← <code dir="ltr">%LOCALAPPDATA%\\iCademiaAdmin</code>)</span><br><br><label style="max-width:360px;margin:auto">ייבוא מהאדמין השולחני<input type="file" id="imp" accept=".json,application/json"></label><br><a href='#new'>או הוסף בית ספר ידנית</a>`}</div>`}`;
   return shell("home", body, head);
 }
 
@@ -554,7 +554,7 @@ function bind(h) {
   const nm = document.querySelector("#fNew [name=name]");
   if (nm) nm.oninput = () => { const k = KNOWN.find(x => x[1] === nm.value); if (k) fNew.symbol.value = k[0]; };
   if (h.startsWith("s-")) bindSchool(decodeURIComponent(h.slice(2)));
-  if (h === "settings") bindSettings();
+  if (h === "settings") bindSettings(); else bindImport();
 }
 function bindSchool(sym) {
   const s = ST.db.schools[sym]; if (!s) return;
@@ -599,13 +599,17 @@ function bindSettings() {
   $("#otaAll").onclick = () => otaCheck();
   $("#rbAll").onclick = async () => { const k = Object.keys(ST.db.schools).filter(x => ST.db.schools[x].token); for (const x of k) await broadcast(x); toast(`שודרו ${k.length} רישיונות`); };
   $("#syncNow").onclick = async () => { await syncLicensesJson(); toast("licenses.json סונכרן"); };
-  $("#imp").onchange = async e => { const file = e.target.files[0]; if (!file) return;
+  bindImport();
+}
+function bindImport() {
+  const imp = $("#imp"); if (!imp) return;
+  imp.onchange = async e => { const file = e.target.files[0]; if (!file) return;
     try { const d = JSON.parse(await file.text()); let n = 0;
       for (const [sym, v] of Object.entries(d)) { if (!/^\d+$/.test(sym) || typeof v !== "object") continue;
         const inc = norm({ ...v, updated: 0 }, sym), cur = ST.db.schools[sym];
         if (!cur) { inc.history.push({ ts: Date.now(), action: "sync", seats: inc.seats, expiry: inc.expiry, serial: inc.serial, text: "יובא מהאדמין השולחני" }); ST.db.schools[sym] = inc; n++; }
         else { ST.db.schools[sym] = mergeDb({ schools: { [sym]: inc } }, { schools: { [sym]: cur } }).schools[sym]; n++; } }
-      markDirty(); toast(`יובאו ${n} בתי ספר`); syncLicensesJson(); } catch (err) { toast("הקובץ לא תקין"); } };
+      markDirty(); toast(`יובאו ${n} בתי ספר`); syncLicensesJson(); render(); } catch (err) { toast("הקובץ לא תקין"); } };
 }
 
 async function unlock(seed, token, remember) {

@@ -143,7 +143,10 @@ jobs:
         shell: bash
         run: |
           # keep licenses.json (written by the Admin app) across releases
-          git fetch --depth=1 origin release 2>/dev/null && git show FETCH_HEAD:licenses.json > pkg/05_Update_Release/licenses.json 2>/dev/null || true
+          # (only when the file exists and is not empty - a failed `git show` used to leave an empty licenses.json behind)
+          if git fetch --depth=1 origin release 2>/dev/null && git show FETCH_HEAD:licenses.json > "$RUNNER_TEMP/lic.json" 2>/dev/null && [ -s "$RUNNER_TEMP/lic.json" ]; then
+            cp "$RUNNER_TEMP/lic.json" pkg/05_Update_Release/licenses.json
+          fi
           cd pkg/05_Update_Release
           git init -q
           git checkout -q -b release
