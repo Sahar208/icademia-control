@@ -112,7 +112,7 @@ const SYSTEM_PUB = "c0757b64c78783cab1031d58538be32d9c91a50152bd3d80968ed2188b1c
 const DATA_BRANCH = "admin-data", DATA_FILE = "schools_db.v2.enc.json", REL_BRANCH = "release", SIGN_WF = "licenses.yml";
 const DEFAULT_EXPIRY = "2027-06-30", DEFAULT_SEATS = 60;
 const KNOWN = [["313783","בית ספר יסודי ע\"ש יצחק רבין"],["311225","בית ספר גלילות"],["311217","בית ספר בית יהושע"],["384420","בית ספר כנפי נשרים"],["340091","תיכון מקיף נשר"],["313676","רמות יצחק א'"],["344291","חט\"ב עתידים"],["344333","חט\"ב שורשים"]];
-const ST = {key:null, salt:"", repo:DEF_REPO, token:"", db:{v:1,schools:{}}, sha:null, dirty:false, saving:false, syncMsg:"", keyCheck:null,
+const ST = {nosym:{}, key:null, salt:"", repo:DEF_REPO, token:"", db:{v:1,schools:{}}, sha:null, dirty:false, saving:false, syncMsg:"", keyCheck:null,
             live:{t:{},s:{},used:{},ovf:{},marked:{}}, filter:"all", q:""};
 const $ = s => document.querySelector(s);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -183,6 +183,7 @@ function mergeDb(remote, local) {
     win.reg_teachers = [...new Set([...(a.reg_teachers||[]), ...(b.reg_teachers||[])])];
     win.reg_students = [...new Set([...(a.reg_students||[]), ...(b.reg_students||[])])];
     win.seen = Object.assign({}, a.seen, b.seen);
+    win.lastReport = (a.lastReport?.ts || 0) > (b.lastReport?.ts || 0) ? a.lastReport : b.lastReport;
     out.schools[k] = norm(win, k);
   }
   return out;
@@ -329,43 +330,66 @@ async function otaCheck(sym) {
   toast("בקשת בדיקת עדכון נשלחה ל-" + syms.length + " בתי ספר");
 }
 // ======================= ניטור חי (ntfy) =======================
-function handlePkt(d) {
+// ts = זמן ההודעה בענן; hist = נתון היסטורי (לא "מחובר עכשיו")
+function handlePkt(d, ts = Date.now(), hist = false) {
   if (!d?.computer) return;
-  const sym = String(d.school_symbol || ""), s = ST.db.schools[sym]; if (!sym) return;
-  const now = Date.now(), L = ST.live, comp = d.computer;
+  const sym = String(d.school_symbol || ""), s = ST.db.schools[sym], L = ST.live, comp = d.computer;
+  if (!sym) { const o = ST.nosym[comp]; if (!o || o.ts < ts) ST.nosym[comp] = { ts, role: d.role === "teacher" ? "מורה" : "תלמיד", school: d.school_name || "" }; return; }
   const reg = (c, role) => { if (!s) return; const k = role === "teacher" ? "reg_teachers" : "reg_students";
-    if (!s[k].includes(c)) { s[k].push(c); ST.liveDirty = true; } s.seen[c] = now; };
+    if (!s[k].includes(c)) { s[k].push(c); ST.liveDirty = true; } if (!(s.seen[c] >= ts)) s.seen[c] = ts; };
   if (d.role === "teacher") {
-    (L.t[sym] ||= {})[comp] = now; reg(comp, "teacher");
-    if ("lic_used" in d) (L.used[sym] ||= {})[comp] = [+d.lic_used || 0, now];
-    if ("lic_overflow" in d) (L.ovf[sym] ||= {})[comp] = [+d.lic_overflow || 0, now];
-    for (const c of d.connected_students || []) { (L.s[sym] ||= {})[c] = now; reg(c, "student"); }
+    reg(comp, "teacher");
+    for (const c of d.connected_students || []) { reg(c, "student"); if (!hist) (L.s[sym] ||= {})[c] = ts; }
+    if (s && "lic_serial" in d && !(s.lastReport?.ts >= ts)) {
+      s.lastReport = { ts, comp, id: String(d.lic_id || ""), serial: +d.lic_serial || 0, seats: +d.lic_seats || 0, used: +d.lic_used || 0,
+                       expires: String(d.lic_expires || ""), overflow: +d.lic_overflow || 0, students: (d.connected_students || []).length, ver: String(d.version || "") };
+      ST.liveDirty = true;
+    }
+    if (!hist) {
+      (L.t[sym] ||= {})[comp] = ts;
+      if ("lic_used" in d) (L.used[sym] ||= {})[comp] = [+d.lic_used || 0, ts];
+      if ("lic_overflow" in d) (L.ovf[sym] ||= {})[comp] = [+d.lic_overflow || 0, ts];
+    }
   } else if (d.role === "student" || d.type === "telemetry") {
-    (L.s[sym] ||= {})[comp] = now; reg(comp, "student");
-    if (d.lic_mark && String(d.lic_mark.sym) === sym) (L.marked[sym] ||= {})[comp] = now;
+    reg(comp, "student");
+    if (!hist) { (L.s[sym] ||= {})[comp] = ts; if (d.lic_mark && String(d.lic_mark.sym) === sym) (L.marked[sym] ||= {})[comp] = ts; }
   }
+}
+async function pollRoom(room, since, hist) {
+  const r = await fetch(`https://ntfy.sh/${room}/json?poll=1&since=${since}`);
+  for (const ln of (await r.text()).split("\n")) {
+    if (!ln.trim()) continue; const ev = JSON.parse(ln);
+    if (!hist) { if (ev.id && seenIds.has(ev.id)) continue; seenIds.add(ev.id); }
+    let m = (ev.message || "").trim(); if (m.startsWith("ICAD_PKT:")) m = m.slice(9).trim();
+    if (m.startsWith("{")) try { handlePkt(JSON.parse(m), hist ? (ev.time || 0) * 1000 : Date.now(), hist); } catch (_) {}
+  }
+}
+// היסטוריה: הענן שומר את הדיווחים כ-12 שעות. דוגמים את 20 השניות האחרונות של כל חלון של 10 דקות.
+const backfilled = new Set();
+async function backfill(syms) {
+  syms = syms.filter(x => !backfilled.has(x)); syms.forEach(x => backfilled.add(x));
+  const jobs = [], w0 = Math.floor(Date.now() / 600000);
+  for (const sym of syms) for (let back = 1; back <= 72; back++) jobs.push([sym, w0 - back]);
+  const run = async () => { for (let j; (j = jobs.shift());) { const [sym, w] = j;
+    try { await pollRoom(`ic274_${sym}_telemetry_${w}`, (w + 1) * 600 - 25, true); } catch (e) {} } };
+  await Promise.all(Array.from({ length: 6 }, run));
+  if (ST.liveDirty) { ST.liveDirty = false; markDirty(); }
+  render(true);
 }
 const alive = (o, ms = 35000) => Object.entries(o || {}).filter(([, t]) => Date.now() - t < ms).map(([k]) => k);
 function usedSeats(sym) {
   const L = ST.live, fresh = Object.values(L.used[sym] || {}).filter(([, t]) => Date.now() - t < 120000).map(([u]) => u);
   if (fresh.length) return Math.max(...fresh) + Math.max(0, alive(L.t[sym], 120000).length - 1);
-  return alive(L.marked[sym], 86400000).length;
+  const m = alive(L.marked[sym], 86400000).length; if (m) return m;
+  const lr = ST.db.schools[sym]?.lastReport; return lr && lr.serial === ST.db.schools[sym].serial ? lr.used : 0;
 }
 const overflow = sym => Math.max(0, ...Object.values(ST.live.ovf[sym] || {}).filter(([, t]) => Date.now() - t < 120000).map(([v]) => v));
 const seenIds = new Set();
 async function pollLoop() {
   for (;;) {
-    const syms = Object.keys(ST.db.schools).filter(k => ST.db.schools[k].status !== "cancelled");
+    const syms = [...Object.keys(ST.db.schools).filter(k => ST.db.schools[k].status !== "cancelled"), ""];
     for (const sym of syms) for (const back of [0, 1]) {
-      try {
-        const r = await fetch(`https://ntfy.sh/${I.cloudRoom(sym, "telemetry", back)}/json?poll=1&since=25s`);
-        for (const ln of (await r.text()).split("\n")) {
-          if (!ln.trim()) continue; const ev = JSON.parse(ln);
-          if (ev.id && seenIds.has(ev.id)) continue; seenIds.add(ev.id);
-          let m = (ev.message || "").trim(); if (m.startsWith("ICAD_PKT:")) m = m.slice(9).trim();
-          if (m.startsWith("{")) try { handlePkt(JSON.parse(m)); } catch(_) {}
-        }
-      } catch (e) {}
+      try { await pollRoom(I.cloudRoom(sym, "telemetry", back), "25s", false); } catch (e) {}
     }
     if (seenIds.size > 4000) seenIds.clear();
     if (ST.liveDirty && Date.now() - (ST.lastLiveSave || 0) > 120000) { ST.liveDirty = false; ST.lastLiveSave = Date.now(); markDirty(); }
@@ -395,7 +419,8 @@ function viewHome() {
     .sort((a, b) => a.name.localeCompare(b.name, "he"));
   const head = `<section class="band"><div class="wrap">${kpis.map(([n, t]) => `<div class="kpi"><b class="num">${n}</b><span>${t}</span></div>`).join("")}</div></section>`;
   const pend = all.filter(s => s.pending && !s.pending.error).length, fail = all.filter(s => s.pending?.error).length;
-  const warn = (pend ? `<div class="banner g">${pend} בקשות רישיון נחתמות עכשיו ב-GitHub (בערך דקה).</div>` : "") + (fail ? `<div class="banner e">${fail} בקשות רישיון לא הושלמו. פתח את התיק כדי לנסות שוב.</div>` : "");
+  const ns = Object.entries(ST.nosym);
+  const warn = (ns.length ? `<div class="banner w">${ns.length} מחשבים מתחברים בלי סמל מוסד, ולכן לא משויכים לאף בית ספר ולא יקבלו רישיון: ${ns.slice(0, 8).map(([c, o]) => esc(c) + " (" + o.role + (o.school ? ", " + esc(o.school) : "") + ", " + fmtTs(o.ts).slice(-5) + ")").join(" · ")}. צריך לבחור בית ספר במסך הכניסה של תוכנת המורה.</div>` : "") + (pend ? `<div class="banner g">${pend} בקשות רישיון נחתמות עכשיו ב-GitHub (בערך דקה).</div>` : "") + (fail ? `<div class="banner e">${fail} בקשות רישיון לא הושלמו. פתח את התיק כדי לנסות שוב.</div>` : "");
   const notok = "";
   const body = `${warn}${notok}<div class="bar"><input type="search" id="q" placeholder="חיפוש לפי שם, סמל מוסד, עיר או איש קשר" value="${esc(ST.q)}" aria-label="חיפוש">
     <div class="chips">${F.map(([k, t]) => `<button type="button" data-f="${k}" aria-pressed="${ST.filter === k}">${t}</button>`).join("")}</div>
@@ -407,7 +432,7 @@ function viewHome() {
       <td><span class="pill p-${k}">${t}</span>${s.pending ? `<div class="sub" style="color:var(--${s.pending.error ? "red" : "amber"})">${s.pending.error ? "הבקשה נכשלה" : "ממתין לחתימה…"}</div>` : ""}</td>
       <td><span class="num">${s.token ? `${used} / ${s.seats}` : s.seats}</span>${s.token ? "" : `<div class="sub">טרם הונפק רישיון חתום</div>`}${ov ? ` <span class="pill p-expired">+${ov} חריגה</span>` : ""}${s.token ? `<div class="meter"><i class="${used > s.seats ? "over" : ""}" style="width:${pct}%"></i></div>` : ""}</td>
       <td class="num">${fmtD(s.expiry)}</td>
-      <td><span class="dot ${ot + os ? "on" : ""}"></span><span class="num">${ot}</span> מורים · <span class="num">${os}</span> תלמידים</td>
+      <td><span class="dot ${ot + os ? "on" : ""}"></span><span class="num">${ot}</span> מורים · <span class="num">${os}</span> תלמידים${(() => { const t = Math.max(0, ...Object.values(s.seen)); return t && !(ot + os) ? `<div class="sub">נראה לאחרונה ${fmtTs(t)}</div>` : ""; })()}</td>
       <td class="num">${s.reg_teachers.length} / ${s.reg_students.length}</td></tr>`; }).join("")}</tbody></table></div>`
     : `<div class="empty">${all.length ? "אין בתי ספר שמתאימים לחיפוש." : `<b>עוד אין בתי ספר באדמין הרשת.</b><br>כדי להביא את כל בתי הספר והרישיונות מהאדמין השולחני, בחר את הקובץ <code dir="ltr">schools_db_v27_4.json</code><br><span class="hint">(במחשב של האדמין השולחני: Win+R ← <code dir="ltr">%LOCALAPPDATA%\\iCademiaAdmin</code>)</span><br><br><label style="max-width:360px;margin:auto">ייבוא מהאדמין השולחני<input type="file" id="imp" accept=".json,application/json"></label><br><a href='#new'>או הוסף בית ספר ידנית</a>`}</div>`}`;
   return shell("home", body, head);
@@ -473,6 +498,12 @@ function viewSchool(sym) {
      <p class="hint">serial <span class="num">${s.serial}</span>. כל שינוי מנפיק רישיון חדש שמחליף את הקודם אצל כל המורים (בענן, ב-licenses.json וברשת).</p>`
      : `<p class="hint">לבית הספר הזה עוד לא הונפק רישיון חתום. המורים עובדים ברישיון הניסיון המובנה.</p>`}</div>
    <form class="card" id="fContact"><h3>פרטי בית הספר ואנשי קשר</h3>${schoolForm(s)}<div class="acts" style="margin-top:12px"><button type="submit" class="pri">שמירת פרטים</button></div></form>
+   <div class="card"><h3>מה רואים אצל המורה</h3>${(() => { const r = s.lastReport;
+     if (!r) return `<p class="hint">עוד לא התקבל דיווח ממחשב מורה של בית הספר הזה (בודקים גם את 12 השעות האחרונות). דיווח מגיע כשתוכנת המורה פתוחה, ובית הספר נבחר בה עם סמל ${esc(sym)}.</p>`;
+     const ok = s.token && r.serial === s.serial, trial = r.id === "TRIAL" || !r.serial;
+     return `<p class="${ok ? "okc" : trial && s.token ? "err" : "hint"}">${ok ? "הרישיון שהנפקת התקבל אצל המורה." : trial ? (s.token ? "המורה עדיין ברישיון הניסיון. הרישיון החדש יגיע כשהמחשב יהיה פתוח (עד 10 דקות)." : "המורה עובד ברישיון הניסיון המובנה.") : "אצל המורה רישיון אחר (serial " + r.serial + ")."}</p>
+      <div class="lic"><div><b class="num">${r.used}/${r.seats}</b><span>מושבים בשימוש</span></div><div><b class="num">${fmtD(r.expires)}</b><span>תוקף אצל המורה</span></div><div><b class="num">${r.students}</b><span>תלמידים מחוברים</span></div></div>
+      <p class="hint">דיווח אחרון: ${fmtTs(r.ts)} ממחשב ${esc(r.comp)}${r.ver ? ", גרסה " + esc(r.ver) : ""}${r.overflow ? `. <b style="color:var(--red)">${r.overflow} מחשבים מעבר למכסה</b>` : ""}</p>`; })()}</div>
    <div class="card"><h3>מחשבים שנראו (${s.reg_teachers.length} מורים · ${s.reg_students.length} תלמידים)</h3>
     ${comps.length ? `<ul class="list">${comps.map(([r, c]) => `<li><span><span class="dot ${(r === "מורה" ? onT : onS).includes(c) ? "on" : ""}"></span>${r}: ${esc(c)}</span><span class="sub">${fmtTs(s.seen[c])}</span></li>`).join("")}</ul>` : `<p class="hint">עוד לא התקבל דיווח ממחשבים של בית הספר.</p>`}
     <p class="hint">שחרור מושבים של מחשבים ספציפיים נעשה אצל המורה (רישיון ← שחרור מושב).</p></div>
@@ -576,7 +607,7 @@ function bind(h) {
     const s = norm({ symbol: sym, name, contact: readContact(f), seats: +f.seats.value || DEFAULT_SEATS, expiry: f.expiry.value || DEFAULT_EXPIRY, status: "active", updated: Date.now() }, sym);
     s.history.push({ ts: Date.now(), action: "created", text: "בית הספר נוסף" });
     ST.db.schools[sym] = s;
-    markDirty(); if (f.now.checked) issue(sym, {}, "issue", "רישיון ראשון");
+    markDirty(); backfill([sym]); if (f.now.checked) issue(sym, {}, "issue", "רישיון ראשון");
     toast("בית הספר נוסף"); location.hash = "s-" + sym;
   };
   const nm = document.querySelector("#fNew [name=name]");
@@ -669,7 +700,7 @@ async function unlock(token, pw, pw2, remember, silent) {
   if (remember) { ls.set("icad_token", token); ls.set("icad_pw", pw); }
   $("#app").innerHTML = `<p style="padding:40px">טוען את בתי הספר…</p>`;
   await loadDb(f);
-  render(); pollLoop();
+  render(); pollLoop(); backfill([...Object.keys(ST.db.schools), ""]);
   for (const [sym, s] of Object.entries(ST.db.schools)) if (s.pending && !s.pending.error) waitSigned(sym);
 }
 
