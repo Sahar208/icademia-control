@@ -5,7 +5,13 @@ on:
   push:
     branches: [main]
     paths: ["src/**", "installers/**", ".github/workflows/release.yml"]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "חזרה לאחור: גרסה קודמת לבנות מחדש (למשל v29.261215.2130). ריק = הקוד הנוכחי"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -20,6 +26,8 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
 
       - uses: actions/setup-python@v5
         with:
@@ -48,6 +56,7 @@ jobs:
           cfg["update_url"] = "https://raw.githubusercontent.com/%s/release" % os.environ["REPO"]
           json.dump(cfg, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
           print("version", cfg["version"], "pub", keys["pub"][:16], "...")
+          open(os.environ["GITHUB_ENV"], "a").write("ICAD_VERSION=%s\n" % cfg["version"])
 
       - name: Substitute keys and version into sources
         shell: bash
@@ -142,30 +151,42 @@ jobs:
       - name: Publish to release branch
         shell: bash
         run: |
-          # licenses.json / license_codes.json are written by the admins (desktop + web/issue-licenses workflow).
+          # licenses.json / license_codes.json / seat_releases.json are written by the admins (desktop + web/issue-licenses workflow).
           # Carry them over; if they can't be read, stop instead of publishing a release without them.
           # If the branch moved meanwhile (a license was just issued), start over, so nothing is lost.
           REMOTE="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
           cd pkg/05_Update_Release
           for attempt in 1 2 3 4 5; do
-            rm -rf .git licenses.json license_codes.json
+            rm -rf .git licenses.json license_codes.json seat_releases.json
             git init -q
             git checkout -q -b release
             LEASE=$(git ls-remote "$REMOTE" refs/heads/release | cut -f1)
             if [ -n "$LEASE" ]; then
               if ! git fetch -q --depth=1 "$REMOTE" release; then echo "fetch failed - retrying"; sleep 5; continue; fi
-              for f in licenses.json license_codes.json; do
+              for f in licenses.json license_codes.json seat_releases.json; do
                 if git cat-file -e "FETCH_HEAD:$f" 2>/dev/null; then git show "FETCH_HEAD:$f" > "$f"; fi
               done
             fi
             git add -A
             git -c user.name="iCademiA build" -c user.email="build@users.noreply.github.com" commit -q -m "release ${GITHUB_SHA::7}"
             if git push -q --force-with-lease=refs/heads/release:"$LEASE" "$REMOTE" release:refs/heads/release; then
+              git push -q "$REMOTE" HEAD:refs/tags/rel-v$ICAD_VERSION || echo "warning: could not save the backup of this release"
               ls -la; exit 0
             fi
             echo "release branch changed while publishing - retrying ($attempt)"; sleep $((attempt * 5))
           done
           exit 1
+
+      - name: Backup - tag this version so it can be rebuilt or restored later
+        shell: bash
+        run: |
+          # v<version> = the source that was built. rel-v<version> = the published files (last 10 kept).
+          # Going back: run this workflow with source_ref = an older v<version> (also from the web admin, Settings).
+          git tag -f "v$ICAD_VERSION" HEAD
+          git push -q -f origin "refs/tags/v$ICAD_VERSION" || echo "warning: could not push the source tag"
+          for t in $(git ls-remote --tags origin 'rel-v*' | awk '{print $2}' | sed 's|refs/tags/||' | grep -v '\^{}' | sort -V | head -n -10); do
+            git push -q origin ":refs/tags/$t" || true
+          done
 
       - name: Publish downloadable USB package (public link)
         shell: pwsh

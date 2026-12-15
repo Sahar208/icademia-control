@@ -2,6 +2,8 @@
 """חתימת רישיונות בענן (GitHub Actions) עבור אדמין הרשת.
    sign_licenses.py sign <release_dir>      חותם לפי REQ ומעדכן licenses.json + license_codes.json
    sign_licenses.py broadcast <release_dir> משדר למורים (ntfy) את הרישיונות שנחתמו בבקשה הזו
+   בקשה יכולה לכלול גם releases: [{sym, comps:[...]}] – שחרור מושבים חתום (רק האדמין משחרר מושבים).
+   השחרור נכתב ל-seat_releases.json, והמורה מוחק כל מושב שנתפס לפני זמן השחרור.
    המפתח הפרטי מגיע רק מהסוד ICAD_SEED ולא נכתב לשום קובץ."""
 import datetime, json, os, re, sys, time, urllib.request
 
@@ -10,13 +12,16 @@ import icad_core as core
 
 mode, rel = sys.argv[1], sys.argv[2]
 LIC, CODES = os.path.join(rel, "licenses.json"), os.path.join(rel, "license_codes.json")
+REL = os.path.join(rel, "seat_releases.json")
 req = json.loads(os.environ["REQ"])
 rid = str(req.get("id", ""))[:40]
 if not re.fullmatch(r"[A-Za-z0-9_-]{6,40}", rid):
     sys.exit("bad request id")
 ops = req.get("ops") or []
-if not isinstance(ops, list) or not 1 <= len(ops) <= 60:
+releases = req.get("releases") or []
+if not isinstance(ops, list) or not isinstance(releases, list) or not 1 <= len(ops) + len(releases) <= 60:
     sys.exit("bad ops")
+COMP_RE = re.compile(r"(T:)?[^\x00-\x1f]{1,80}")
 
 def load(p):
     try:
@@ -60,10 +65,36 @@ if mode == "sign":
     json.dump({"v": 1, "licenses": lic, "generated": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")},
               open(LIC, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     json.dump(codes, open(CODES, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    rels = load(REL)
+    for r in releases:
+        sym = str(r["sym"]).strip()
+        comps = [str(c) for c in (r.get("comps") or [])]
+        if not re.fullmatch(r"\d{1,9}", sym) or not 1 <= len(comps) <= 200 or not all(COMP_RE.fullmatch(c) for c in comps):
+            sys.exit("bad release for %r" % sym)
+        blob = core.sign_blob(seed, {"v": 1, "kind": "seat_release", "sym": sym, "comps": comps, "ts": int(time.time()), "req": rid})
+        if (core.open_blob(blob, pub) or {}).get("comps") != comps:
+            sys.exit("self-check failed for release %s" % sym)
+        lst = rels.get(sym) if isinstance(rels.get(sym), list) else []
+        rels[sym] = (lst + [blob])[-40:]
+        print("released %d seats at %s: %s" % (len(comps), sym, ", ".join(comps)))
+    json.dump(rels, open(REL, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
 elif mode == "broadcast":
     lic = load(LIC).get("licenses") or {}
     hdr = {"User-Agent": "Mozilla/5.0", "Content-Type": "text/plain; charset=utf-8"}
+    rels = load(REL)
+    for r in releases:
+        sym = str(r["sym"])
+        blob = next((b for b in reversed(rels.get(sym) or []) if '"req":"%s"' % rid in b.get("payload", "")), None)
+        if not blob:
+            continue
+        room = "ic274_%s_commands_%d" % (sym, int(time.time() // 600))
+        pkt = "ICAD_PKT:" + json.dumps({"command": "SEAT_RELEASE", "school_symbol": sym, "blob": blob, "ts": time.time()}, ensure_ascii=False)
+        try:
+            urllib.request.urlopen(urllib.request.Request("https://ntfy.sh/" + room, data=pkt.encode("utf-8"), method="POST", headers=hdr), timeout=15).read()
+        except Exception as e:
+            print("broadcast warning", sym, e)
+        print("broadcast release", sym)
     for sym in sorted({str(o["sym"]) for o in ops}):
         tok = lic.get(sym)
         if not tok:
