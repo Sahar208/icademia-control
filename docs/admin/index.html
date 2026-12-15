@@ -1,0 +1,642 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>iCademiA · ניהול רישיונות</title>
+<meta name="robots" content="noindex">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700;800&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;
+ --bg:light-dark(#ffffff,#07130d);--ink:light-dark(#0b0b10,#e8f5ee);--mute:light-dark(#5b6170,#9bb3a6);
+ --line:light-dark(#e4e7ec,#1d3328);--mist:light-dark(#eafaf2,#0d2418);--card:light-dark(#ffffff,#0a1a12);
+ --green:#00a862;--greenInk:light-dark(#00804a,#3ddc97);--amber:light-dark(#b45309,#fbbf24);--amberBg:light-dark(#fef3c7,#2a1f05);
+ --red:light-dark(#c0262d,#ff8a8a);--redBg:light-dark(#fde8e8,#2a0e0e);--grey:light-dark(#6b7280,#9ca3af);--greyBg:light-dark(#f1f3f5,#15231c)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Heebo,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{margin:0;line-height:1.1}
+.num{font-family:"Space Grotesk",Heebo,sans-serif;font-variant-numeric:tabular-nums}
+button,input,select,textarea{font:inherit;color:inherit}
+input,select,textarea{font-size:16px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card);width:100%}
+input:focus-visible,select:focus-visible,textarea:focus-visible,button:focus-visible,a:focus-visible{outline:3px solid var(--green);outline-offset:2px}
+label{display:grid;gap:4px;font-size:14px;font-weight:500;color:var(--mute)}
+button{min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--line);background:var(--card);cursor:pointer;font-weight:500}
+button:hover{border-color:var(--ink)}
+button.pri{background:var(--green);border-color:var(--green);color:#fff;font-weight:700}
+button.warn{color:var(--amber)}button.dng{color:var(--red)}
+button:disabled{opacity:.5;cursor:default}
+a{color:var(--greenInk)}
+.wrap{max-width:1240px;margin:0 auto;padding:0 20px}
+header.top{background:#0b0b10;color:#fff}
+header.top .wrap{display:flex;align-items:center;gap:14px;min-height:64px;flex-wrap:wrap}
+header.top h1{font:700 20px "Space Grotesk",Heebo;letter-spacing:0}
+header.top nav{display:flex;gap:4px;flex-wrap:wrap;margin-inline-start:auto}
+header.top nav a{color:#cfe9db;text-decoration:none;padding:10px 12px;border-radius:8px;font-weight:500}
+header.top nav a[aria-current]{background:#1b2a22;color:#fff}
+.sync{font-size:13px;color:#9bd8b8}
+.band{background:var(--green);color:#fff}
+.band .wrap{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:0;padding-block:26px}
+.kpi{padding:6px 18px;border-inline-start:1px solid #ffffff40}
+.kpi:first-child{border:0;padding-inline-start:0}
+.kpi b{display:block;font:700 44px/1.05 "Space Grotesk",Heebo}
+.kpi span{font-size:14px;opacity:.92}
+main{padding-block:26px 60px}
+.bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:16px}
+.bar input[type=search]{flex:1 1 260px;width:auto}
+.chips{display:flex;gap:6px;flex-wrap:wrap}
+.chips button{min-height:38px;border-radius:999px;font-size:14px}
+.chips button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+table{width:100%;border-collapse:collapse}
+th{font-size:13px;color:var(--mute);font-weight:500;text-align:start;padding:8px 10px;border-bottom:1px solid var(--line)}
+td{padding:12px 10px;border-bottom:1px solid var(--line);vertical-align:middle}
+tbody tr{cursor:pointer}tbody tr:hover{background:var(--mist)}
+.nm{font-weight:700}.sub{font-size:13px;color:var(--mute)}
+.pill{display:inline-block;padding:3px 10px;border-radius:999px;font-size:13px;font-weight:700;white-space:nowrap}
+.p-active{background:var(--mist);color:var(--greenInk)}.p-paused{background:var(--amberBg);color:var(--amber)}
+.p-cancelled,.p-expired{background:var(--redBg);color:var(--red)}.p-none{background:var(--greyBg);color:var(--grey)}
+.meter{height:8px;background:var(--greyBg);border-radius:9px;overflow:hidden;margin-top:5px;width:120px;max-width:100%}
+.meter i{display:block;height:100%;background:var(--green)}.meter i.over{background:var(--red)}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--grey);margin-inline-end:6px}.dot.on{background:var(--green)}
+.empty{padding:40px;text-align:center;color:var(--mute);border:1px dashed var(--line);border-radius:14px}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:18px}
+.card{border:1px solid var(--line);border-radius:14px;padding:18px;background:var(--card)}
+.card h3{font-size:17px;margin-bottom:12px}
+.form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:12px}
+.form .full{grid-column:1/-1}
+.dhead{background:var(--mist);border-bottom:1px solid var(--line)}
+.dhead .wrap{padding-block:22px;display:grid;gap:14px}
+.dhead h2{font:800 clamp(28px,4vw,44px)/1.05 Heebo}
+.acts{display:flex;gap:8px;flex-wrap:wrap}
+.lic{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:14px}
+.lic div{background:var(--mist);border-radius:10px;padding:10px}
+.lic b{display:block;font:700 clamp(19px,2.2vw,24px) "Space Grotesk",Heebo;white-space:nowrap}
+.lic span{font-size:13px;color:var(--mute)}
+code.tok{display:block;font:13px/1.45 ui-monospace,Consolas,monospace;background:var(--greyBg);padding:10px;border-radius:8px;overflow-wrap:anywhere;direction:ltr;text-align:left;max-height:110px;overflow:auto}
+ul.list{list-style:none;margin:0;padding:0;max-height:340px;overflow:auto}
+ul.list li{padding:8px 0;border-bottom:1px solid var(--line);display:flex;gap:10px;justify-content:space-between;flex-wrap:wrap}
+.login{min-height:100vh;display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr)}
+.login .art{background:var(--green);color:#fff;padding:48px;display:flex;flex-direction:column;justify-content:flex-end;gap:16px}
+.login .art h1{font:800 clamp(34px,5vw,52px)/1.05 Heebo}
+.login .art p{max-width:46ch;font-size:17px;opacity:.95}
+.login form{padding:48px;display:grid;gap:16px;align-content:center;max-width:520px}
+.drop{border:2px dashed var(--line);border-radius:14px;padding:22px;text-align:center;cursor:pointer}
+.drop.ok{border-color:var(--green);background:var(--mist)}
+.err{color:var(--red);font-weight:500}.okc{color:var(--greenInk);font-weight:500}
+.hint{font-size:14px;color:var(--mute)}
+dialog{border:0;border-radius:16px;padding:0;width:min(560px,94vw);background:var(--card);color:var(--ink);box-shadow:0 30px 80px #0006}
+dialog::backdrop{background:#0b0b1099}
+dialog .in{padding:22px;display:grid;gap:14px}
+dialog h3{font-size:22px}
+.toast{position:fixed;bottom:18px;inset-inline-start:18px;background:#0b0b10;color:#fff;padding:12px 16px;border-radius:10px;z-index:9;max-width:90vw;opacity:0;transform:translateY(10px);transition:.2s}
+.toast.show{opacity:1;transform:none}
+.banner{padding:10px 14px;border-radius:10px;margin-bottom:14px;font-weight:500}
+.banner.w{background:var(--amberBg);color:var(--amber)}.banner.e{background:var(--redBg);color:var(--red)}.banner.g{background:var(--mist);color:var(--greenInk)}
+.scroll{overflow-x:auto}
+@media(max-width:800px){.login{grid-template-columns:1fr}.login .art{padding:28px;min-height:38vh}.login form{padding:28px}.kpi{border:0;padding-inline-start:0}.lic{grid-template-columns:1fr 1fr}}
+@media(max-width:600px){table{font-size:14px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:7.5em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7em;margin-inline-start:-7.5em;color:var(--mute);font-size:13px}.stack td:empty{display:none}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div id="app"><p style="padding:40px">טוען…</p></div>
+<dialog id="dlg"><form method="dialog" class="in" id="dlgIn"></form></dialog>
+<div class="toast" id="toast" role="status"></div>
+<script type="module">
+import * as I from "./icad.js";
+
+// ======================= מצב =======================
+const DEF_REPO = "Sahar208/icademia-control";
+const DATA_BRANCH = "admin-data", DATA_FILE = "schools_db.enc.json", REL_BRANCH = "release";
+const DEFAULT_EXPIRY = "2027-06-30", DEFAULT_SEATS = 60;
+const KNOWN = [["313783","בית ספר יסודי ע\"ש יצחק רבין"],["311225","בית ספר גלילות"],["311217","בית ספר בית יהושע"],["384420","בית ספר כנפי נשרים"],["340091","תיכון מקיף נשר"],["313676","רמות יצחק א'"],["344291","חט\"ב עתידים"],["344333","חט\"ב שורשים"]];
+const ST = {signer:null, repo:DEF_REPO, token:"", db:{v:1,schools:{}}, sha:null, dirty:false, saving:false, syncMsg:"", keyCheck:null,
+            live:{t:{},s:{},used:{},ovf:{},marked:{}}, filter:"all", q:""};
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const pad = n => String(n).padStart(2,"0");
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`; };
+const addDays = n => { const d = new Date(); d.setDate(d.getDate()+n); return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`; };
+const fmtD = iso => iso ? iso.split("-").reverse().join("/") : "—";
+const fmtTs = ts => { if (!ts) return "—"; const d = new Date(ts); return `${pad(d.getDate())}/${pad(d.getMonth()+1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const ls = { get:k=>{try{return localStorage.getItem(k)}catch(e){return null}}, set:(k,v)=>{try{v==null?localStorage.removeItem(k):localStorage.setItem(k,v)}catch(e){}} };
+const ss = { get:k=>{try{return sessionStorage.getItem(k)}catch(e){return null}}, set:(k,v)=>{try{v==null?sessionStorage.removeItem(k):sessionStorage.setItem(k,v)}catch(e){}} };
+
+function toast(msg){ const t=$("#toast"); t.textContent=msg; t.classList.add("show"); clearTimeout(toast.h); toast.h=setTimeout(()=>t.classList.remove("show"),3800); }
+
+// ======================= GitHub =======================
+async function gh(path, opt = {}) {
+  const h = { Accept: "application/vnd.github+json" };
+  if (ST.token) h.Authorization = "Bearer " + ST.token;
+  if (opt.body) h["Content-Type"] = "application/json";
+  const r = await fetch(`https://api.github.com/repos/${ST.repo}/${path}`, { method: opt.method || "GET", headers: h, body: opt.body ? JSON.stringify(opt.body) : undefined, cache: "no-store" });
+  if (opt.raw) return r;
+  if (!r.ok) { const e = new Error(`GitHub ${r.status}`); e.status = r.status; try { e.detail = (await r.json()).message; } catch(_){} throw e; }
+  return r.status === 204 ? null : r.json();
+}
+const b64utf = s => I.b64(I.utf8(s));
+const unb64utf = s => I.unutf8(I.unb64(s.replace(/\s/g,"")));
+
+async function ghGetFile(branch, path) {
+  const r = await gh(`contents/${path}?ref=${branch}&_=${Date.now()}`, { raw: true });
+  if (r.status === 404) return null;
+  if (!r.ok) { const e = new Error("GitHub " + r.status); e.status = r.status; throw e; }
+  const j = await r.json();
+  return { sha: j.sha, text: unb64utf(j.content) };
+}
+async function ensureDataBranch() {
+  const r = await gh(`git/ref/heads/${DATA_BRANCH}`, { raw: true });
+  if (r.ok) return;
+  const tree = await gh("git/trees", { method: "POST", body: { tree: [{ path: "README.md", mode: "100644", type: "blob",
+    content: "# iCademiA admin data\nמסד הנתונים של אדמין הרשת, מוצפן (AES-256-GCM) במפתח שנגזר מ-keys.json. בלי המפתח אי אפשר לקרוא אותו.\n" }] } });
+  const c = await gh("git/commits", { method: "POST", body: { message: "admin data branch", tree: tree.sha, parents: [] } });
+  await gh("git/refs", { method: "POST", body: { ref: `refs/heads/${DATA_BRANCH}`, sha: c.sha } });
+}
+async function ghPutFile(branch, path, text, sha, message) {
+  const body = { message, content: b64utf(text), branch }; if (sha) body.sha = sha;
+  return gh(`contents/${path}`, { method: "PUT", body });
+}
+
+// ======================= מסד נתונים =======================
+function norm(s, sym) {
+  s.symbol = s.symbol || sym; s.name = s.name || `מוסד ${sym}`;
+  if (!s.status) s.status = s.active === false ? "paused" : "active";
+  delete s.active; s.seats = +(s.seats ?? s.quota ?? DEFAULT_SEATS); delete s.quota;
+  s.expiry = s.expiry || DEFAULT_EXPIRY; s.serial = +(s.serial || 0); s.token = s.token || ""; s.code = s.code || "";
+  for (const k of ["reg_teachers","reg_students","history","notes"]) if (!Array.isArray(s[k])) s[k] = [];
+  s.seen = s.seen || {}; s.contact = s.contact || {}; s.updated = s.updated || 0; s.created = s.created || Date.now();
+  return s;
+}
+function mergeDb(remote, local) {
+  const out = { v: 1, schools: {} };
+  const keys = new Set([...Object.keys(remote.schools || {}), ...Object.keys(local.schools || {})]);
+  for (const k of keys) {
+    const a = remote.schools?.[k], b = local.schools?.[k];
+    if (!a || !b) { out.schools[k] = norm(structuredClone(a || b), k); continue; }
+    const win = structuredClone((b.updated || 0) >= (a.updated || 0) ? b : a), lose = win === b ? a : b;
+    if ((lose.serial || 0) > (win.serial || 0)) Object.assign(win, { serial: lose.serial, token: lose.token, code: lose.code, seats: lose.seats, expiry: lose.expiry, status: lose.status });
+    const hk = h => h.ts + "|" + h.action + "|" + (h.serial || h.text || "");
+    const uni = (x, y) => { const m = new Map(); for (const h of [...(x||[]), ...(y||[])]) m.set(hk(h), h); return [...m.values()].sort((p, q) => p.ts - q.ts); };
+    win.history = uni(a.history, b.history); win.notes = uni(a.notes, b.notes);
+    win.reg_teachers = [...new Set([...(a.reg_teachers||[]), ...(b.reg_teachers||[])])];
+    win.reg_students = [...new Set([...(a.reg_students||[]), ...(b.reg_students||[])])];
+    win.seen = Object.assign({}, a.seen, b.seen);
+    out.schools[k] = norm(win, k);
+  }
+  return out;
+}
+async function cacheLocal() { try { ls.set("icad_db_cache", JSON.stringify(await I.encryptDb(ST.signer.seed, ST.db))); } catch(e){} }
+
+async function loadDb() {
+  let local = null;
+  try { const c = ls.get("icad_db_cache"); if (c) local = await I.decryptDb(ST.signer.seed, JSON.parse(c)); } catch(e) { local = null; }
+  let remote = null;
+  try {
+    const f = await ghGetFile(DATA_BRANCH, DATA_FILE);
+    if (f) { ST.sha = f.sha; remote = await I.decryptDb(ST.signer.seed, JSON.parse(f.text)); }
+    ST.syncMsg = f ? "מסונכרן עם GitHub" : "אין עדיין נתונים בענן";
+  } catch (e) {
+    ST.syncMsg = e.name === "OperationError" ? "⚠️ הנתונים בענן הוצפנו במפתח אחר" : "⚠️ אין חיבור ל-GitHub (" + (e.status || "רשת") + ")";
+  }
+  ST.db = remote && local ? mergeDb(remote, local) : (remote || local || { v: 1, schools: {} });
+  for (const [k, s] of Object.entries(ST.db.schools)) norm(s, k);
+  await importFromLicensesJson();
+  if (remote && local && JSON.stringify(remote) !== JSON.stringify(ST.db)) markDirty();
+}
+
+async function importFromLicensesJson() {
+  // רישיונות שהונפקו מהאדמין השולחני (licenses.json בענף release) נכנסים אוטומטית לתיקים
+  try {
+    const r = await fetch(`https://raw.githubusercontent.com/${ST.repo}/${REL_BRANCH}/licenses.json?_=${Date.now()}`, { cache: "no-store" });
+    if (!r.ok) return;
+    const toks = Object.values((await r.json()).licenses || {});
+    let n = 0;
+    for (const tok of toks) {
+      const p = await I.parseToken(tok, ST.signer.pub); if (!p) continue;
+      const sym = String(p.sym), s = ST.db.schools[sym];
+      if (s && (s.serial || 0) >= p.serial) continue;
+      const t = s || norm({ symbol: sym, name: p.school || nameOf(sym) || `מוסד ${sym}` }, sym);
+      Object.assign(t, { seats: p.seats, expiry: p.expires, serial: p.serial, token: tok, status: p.revoked ? (t.status === "cancelled" ? "cancelled" : "paused") : "active", updated: Date.now() });
+      if (p.school) t.name = p.school;
+      t.history.push({ ts: Date.now(), action: "sync", serial: p.serial, seats: p.seats, expiry: p.expires, status: t.status, text: "נקלט מ-licenses.json (אדמין שולחני)" });
+      ST.db.schools[sym] = t; n++;
+    }
+    if (n) { markDirty(); toast(`נקלטו ${n} רישיונות מהאדמין השולחני`); }
+  } catch (e) {}
+}
+const nameOf = sym => (KNOWN.find(k => k[0] === sym) || [])[1];
+
+function markDirty() { ST.dirty = true; cacheLocal(); clearTimeout(markDirty.h); markDirty.h = setTimeout(saveDb, 1500); paintSync(); }
+async function saveDb(retry = true) {
+  if (!ST.dirty || ST.saving) return;
+  if (!ST.token) { ST.syncMsg = "נשמר במכשיר בלבד (אין טוקן GitHub)"; paintSync(); return; }
+  ST.saving = true; ST.syncMsg = "שומר…"; paintSync();
+  try {
+    await ensureDataBranch();
+    const env = await I.encryptDb(ST.signer.seed, ST.db);
+    const res = await ghPutFile(DATA_BRANCH, DATA_FILE, JSON.stringify(env), ST.sha, "update admin data");
+    ST.sha = res.content.sha; ST.dirty = false; ST.syncMsg = "נשמר ב-GitHub " + fmtTs(Date.now()).slice(-5);
+  } catch (e) {
+    if (retry && (e.status === 409 || e.status === 422)) {
+      try { const f = await ghGetFile(DATA_BRANCH, DATA_FILE); if (f) { ST.sha = f.sha; ST.db = mergeDb(await I.decryptDb(ST.signer.seed, JSON.parse(f.text)), ST.db); } } catch(_) {}
+      ST.saving = false; return saveDb(false);
+    }
+    ST.syncMsg = "⚠️ השמירה נכשלה: " + (e.detail || e.status || e.message) + " (נשמר במכשיר)";
+  }
+  ST.saving = false; paintSync();
+}
+
+// ======================= רישיונות =======================
+const isValid = s => s.token && s.status === "active" && s.expiry >= today() && s.seats > 0;
+function statusOf(s) {
+  if (s.status === "cancelled") return ["cancelled", "מבוטל"];
+  if (s.status === "paused") return ["paused", "מושהה"];
+  if (!s.token) return ["none", "ניסיון בלבד"];
+  if (s.expiry < today()) return ["expired", "פג תוקף"];
+  if (s.seats <= 0) return ["expired", "אין מושבים"];
+  return ["active", "פעיל"];
+}
+
+async function issue(sym, chg, action, text) {
+  const s = ST.db.schools[sym]; Object.assign(s, chg);
+  const serial = Math.max((s.serial || 0) + 1, Math.floor(Date.now() / 1000));
+  const payload = { v: 1, id: "L-" + sym, serial, sym, school: s.name, seats: +s.seats, expires: s.expiry,
+                    revoked: s.status !== "active", issued: today() };
+  s.serial = serial; s.token = await I.makeToken(ST.signer, payload); s.code = await I.makeCompact(ST.signer, payload);
+  s.updated = Date.now();
+  s.history.push({ ts: Date.now(), action, serial, seats: s.seats, expiry: s.expiry, status: s.status, text: text || "" });
+  markDirty();
+  broadcast(sym);
+  syncLicensesJson();
+}
+
+const PLAIN = { "Content-Type": "text/plain; charset=utf-8" };
+const wrapPkt = o => "ICAD_PKT:" + JSON.stringify(o);
+async function ntfyPost(topic, body) { try { await fetch("https://ntfy.sh/" + topic, { method: "POST", body, headers: PLAIN }); return true; } catch (e) { return false; } }
+async function broadcast(sym) {
+  const s = ST.db.schools[sym]; if (!s?.token) return;
+  const a = await ntfyPost(I.cloudRoom(sym, "commands"), wrapPkt({ command: "LICENSE_TOKEN", school_symbol: sym, token: s.token, ts: Date.now() / 1000 }));
+  const b = await ntfyPost("ic280_lic_" + sym, s.token);
+  return a && b;
+}
+async function otaCheck(sym) {
+  const pkt = { ota_id: "ota-" + Date.now(), command: "OTA_UPDATE", target_role: "both", targets: "ALL", school_symbol: sym || null, ts: Date.now() / 1000 };
+  const syms = sym ? [sym] : Object.keys(ST.db.schools).filter(k => ST.db.schools[k].status !== "cancelled");
+  await Promise.all(syms.map(k => ntfyPost(I.cloudRoom(k, "commands"), wrapPkt(pkt))));
+  toast("בקשת בדיקת עדכון נשלחה ל-" + syms.length + " בתי ספר");
+}
+async function syncLicensesJson() {
+  if (!ST.token) { toast("הרישיון שודר בענן. כדי לגבות גם ב-licenses.json צריך טוקן GitHub (הגדרות)"); return; }
+  for (let i = 0; i < 2; i++) {
+    try {
+      const f = await ghGetFile(REL_BRANCH, "licenses.json");
+      const cur = f ? (JSON.parse(f.text).licenses || {}) : {};
+      const out = { ...cur };
+      for (const [sym, s] of Object.entries(ST.db.schools)) {
+        if (!s.token) continue;
+        const rp = cur[sym] ? await I.parseToken(cur[sym], ST.signer.pub) : null;
+        if (!rp || rp.serial < s.serial) out[sym] = s.token;
+      }
+      if (f && JSON.stringify(out) === JSON.stringify(cur)) return;
+      await ghPutFile(REL_BRANCH, "licenses.json", JSON.stringify({ v: 1, licenses: out, generated: new Date().toISOString().slice(0, 19) }, null, 1), f?.sha, "licenses (web admin)");
+      return;
+    } catch (e) { if (i) toast("⚠️ עדכון licenses.json נכשל: " + (e.detail || e.status || e.message)); }
+  }
+}
+
+// ======================= ניטור חי (ntfy) =======================
+function handlePkt(d) {
+  if (!d?.computer) return;
+  const sym = String(d.school_symbol || ""), s = ST.db.schools[sym]; if (!sym) return;
+  const now = Date.now(), L = ST.live, comp = d.computer;
+  const reg = (c, role) => { if (!s) return; const k = role === "teacher" ? "reg_teachers" : "reg_students";
+    if (!s[k].includes(c)) { s[k].push(c); ST.liveDirty = true; } s.seen[c] = now; };
+  if (d.role === "teacher") {
+    (L.t[sym] ||= {})[comp] = now; reg(comp, "teacher");
+    if ("lic_used" in d) (L.used[sym] ||= {})[comp] = [+d.lic_used || 0, now];
+    if ("lic_overflow" in d) (L.ovf[sym] ||= {})[comp] = [+d.lic_overflow || 0, now];
+    for (const c of d.connected_students || []) { (L.s[sym] ||= {})[c] = now; reg(c, "student"); }
+  } else if (d.role === "student" || d.type === "telemetry") {
+    (L.s[sym] ||= {})[comp] = now; reg(comp, "student");
+    if (d.lic_mark && String(d.lic_mark.sym) === sym) (L.marked[sym] ||= {})[comp] = now;
+  }
+}
+const alive = (o, ms = 35000) => Object.entries(o || {}).filter(([, t]) => Date.now() - t < ms).map(([k]) => k);
+function usedSeats(sym) {
+  const L = ST.live, fresh = Object.values(L.used[sym] || {}).filter(([, t]) => Date.now() - t < 120000).map(([u]) => u);
+  if (fresh.length) return Math.max(...fresh) + Math.max(0, alive(L.t[sym], 120000).length - 1);
+  return alive(L.marked[sym], 86400000).length;
+}
+const overflow = sym => Math.max(0, ...Object.values(ST.live.ovf[sym] || {}).filter(([, t]) => Date.now() - t < 120000).map(([v]) => v));
+const seenIds = new Set();
+async function pollLoop() {
+  for (;;) {
+    const syms = Object.keys(ST.db.schools).filter(k => ST.db.schools[k].status !== "cancelled");
+    for (const sym of syms) for (const back of [0, 1]) {
+      try {
+        const r = await fetch(`https://ntfy.sh/${I.cloudRoom(sym, "telemetry", back)}/json?poll=1&since=25s`, { cache: "no-store" });
+        for (const ln of (await r.text()).split("\n")) {
+          if (!ln.trim()) continue; const ev = JSON.parse(ln);
+          if (ev.id && seenIds.has(ev.id)) continue; seenIds.add(ev.id);
+          let m = (ev.message || "").trim(); if (m.startsWith("ICAD_PKT:")) m = m.slice(9).trim();
+          if (m.startsWith("{")) try { handlePkt(JSON.parse(m)); } catch(_) {}
+        }
+      } catch (e) {}
+    }
+    if (seenIds.size > 4000) seenIds.clear();
+    if (ST.liveDirty && Date.now() - (ST.lastLiveSave || 0) > 120000) { ST.liveDirty = false; ST.lastLiveSave = Date.now(); markDirty(); }
+    if (!document.querySelector("dialog[open]") && !document.activeElement?.matches("input,textarea,select")) render(true);
+    await new Promise(r => setTimeout(r, 7000));
+  }
+}
+
+// ======================= מסכים =======================
+function shell(active, body, head = "") {
+  const nav = [["home", "לוח בקרה"], ["new", "בית ספר חדש"], ["settings", "הגדרות"]];
+  return `<header class="top"><div class="wrap"><h1>iCademiA · ניהול רישיונות</h1><span class="sync" id="sync">${esc(ST.syncMsg)}</span>
+    <nav>${nav.map(([h, t]) => `<a href="#${h}" ${active === h ? 'aria-current="page"' : ""}>${t}</a>`).join("")}</nav></div></header>${head}<main class="wrap">${body}</main>`;
+}
+function paintSync() { const e = $("#sync"); if (e) e.textContent = (ST.dirty && !ST.saving ? "● " : "") + ST.syncMsg; }
+
+function viewHome() {
+  const all = Object.values(ST.db.schools), st = all.map(s => statusOf(s)[0]);
+  const exp30 = all.filter(s => isValid(s) && s.expiry <= addDays(30)).length;
+  const onlineT = all.reduce((a, s) => a + alive(ST.live.t[s.symbol]).length, 0), onlineS = all.reduce((a, s) => a + alive(ST.live.s[s.symbol]).length, 0);
+  const kpis = [[all.length, "בתי ספר"], [st.filter(x => x === "active").length, "רישיונות פעילים"], [st.filter(x => x === "paused").length, "מושהים"],
+    [exp30, "פגים בחודש הקרוב"], [all.filter(isValid).reduce((a, s) => a + s.seats, 0), "מושבים פעילים"], [onlineT + onlineS, `מחוברים עכשיו (${onlineT} מורים)`]];
+  const F = [["all", "הכל"], ["active", "פעילים"], ["paused", "מושהים"], ["expired", "פגי תוקף"], ["cancelled", "מבוטלים"], ["none", "ניסיון"]];
+  const q = ST.q.trim().toLowerCase();
+  const rows = all.filter(s => (ST.filter === "all" || statusOf(s)[0] === ST.filter) &&
+      (!q || [s.name, s.symbol, s.contact.city, s.contact.name].join(" ").toLowerCase().includes(q)))
+    .sort((a, b) => a.name.localeCompare(b.name, "he"));
+  const head = `<section class="band"><div class="wrap">${kpis.map(([n, t]) => `<div class="kpi"><b class="num">${n}</b><span>${t}</span></div>`).join("")}</div></section>`;
+  const warn = ST.keyCheck === false ? `<div class="banner e">המפתח שנטען לא תואם לחתימה של הגרסה המותקנת. רישיונות שתנפיק לא יתקבלו אצל המורים. בדוק שטענת את keys.json הנכון.</div>` : "";
+  const notok = !ST.token ? `<div class="banner w">אין טוקן GitHub: הנתונים נשמרים רק בדפדפן הזה, והרישיונות משודרים בענן בלבד. <a href="#settings">הוספת טוקן</a></div>` : "";
+  const body = `${warn}${notok}<div class="bar"><input type="search" id="q" placeholder="חיפוש לפי שם, סמל מוסד, עיר או איש קשר" value="${esc(ST.q)}" aria-label="חיפוש">
+    <div class="chips">${F.map(([k, t]) => `<button type="button" data-f="${k}" aria-pressed="${ST.filter === k}">${t}</button>`).join("")}</div>
+    <button class="pri" type="button" onclick="location.hash='new'">+ בית ספר חדש</button></div>
+    ${rows.length ? `<div class="scroll"><table class="stack"><thead><tr><th>בית ספר</th><th>סטטוס</th><th>מושבים</th><th>תוקף</th><th>מחוברים עכשיו</th><th>מחשבים שנראו</th></tr></thead><tbody>
+    ${rows.map(s => { const [k, t] = statusOf(s), used = usedSeats(s.symbol), pct = s.seats ? Math.min(100, used / s.seats * 100) : 0, ov = overflow(s.symbol);
+      const ot = alive(ST.live.t[s.symbol]).length, os = alive(ST.live.s[s.symbol]).length;
+      return `<tr data-s="${esc(s.symbol)}" tabindex="0"><td><div class="nm">${esc(s.name)}</div><div class="sub num">${esc(s.symbol)}${s.contact.city ? " · " + esc(s.contact.city) : ""}</div></td>
+      <td><span class="pill p-${k}">${t}</span></td>
+      <td><span class="num">${s.token ? `${used} / ${s.seats}` : "—"}</span>${ov ? ` <span class="pill p-expired">+${ov} חריגה</span>` : ""}${s.token ? `<div class="meter"><i class="${used > s.seats ? "over" : ""}" style="width:${pct}%"></i></div>` : ""}</td>
+      <td class="num">${s.token ? fmtD(s.expiry) : "—"}</td>
+      <td><span class="dot ${ot + os ? "on" : ""}"></span><span class="num">${ot}</span> מורים · <span class="num">${os}</span> תלמידים</td>
+      <td class="num">${s.reg_teachers.length} / ${s.reg_students.length}</td></tr>`; }).join("")}</tbody></table></div>`
+    : `<div class="empty">${all.length ? "אין בתי ספר שמתאימים לחיפוש." : "עוד אין בתי ספר. <a href='#new'>הוסף את הראשון</a> או ייבא את הנתונים מהאדמין השולחני ב<a href='#settings'>הגדרות</a>."}</div>`}`;
+  return shell("home", body, head);
+}
+
+function schoolForm(s = {}, isNew = false) {
+  const c = s.contact || {};
+  return `<div class="form">
+   ${isNew ? `<label class="full">שם בית הספר<input name="name" required list="known" value="${esc(s.name)}" autocomplete="off"></label>
+   <datalist id="known">${KNOWN.map(([sy, n]) => `<option value="${esc(n)}">${sy}</option>`).join("")}</datalist>
+   <label>סמל מוסד<input name="symbol" required inputmode="numeric" pattern="\\d+" value="${esc(s.symbol)}"></label>`
+   : `<label class="full">שם בית הספר<input name="name" required value="${esc(s.name)}"></label>`}
+   <label>עיר / יישוב<input name="city" value="${esc(c.city)}"></label>
+   <label>רשת / בעלות<input name="network" value="${esc(c.network)}"></label>
+   <label>איש קשר<input name="cname" value="${esc(c.name)}"></label>
+   <label>תפקיד<input name="role" value="${esc(c.role)}" placeholder="מנהל/ת, רכז/ת תקשוב…"></label>
+   <label>טלפון<input name="phone" type="tel" dir="ltr" value="${esc(c.phone)}"></label>
+   <label>אימייל<input name="email" type="email" dir="ltr" value="${esc(c.email)}"></label>
+   <label class="full">כתובת<input name="address" value="${esc(c.address)}"></label>
+   <label class="full">הסכם / מחיר / הערות קבועות<textarea name="terms" rows="2">${esc(c.terms)}</textarea></label></div>`;
+}
+const readContact = f => ({ city: f.city.value.trim(), network: f.network.value.trim(), name: f.cname.value.trim(), role: f.role.value.trim(),
+  phone: f.phone.value.trim(), email: f.email.value.trim(), address: f.address.value.trim(), terms: f.terms.value.trim() });
+
+function viewNew() {
+  const body = `<h2 style="font-size:34px;margin:6px 0 18px">בית ספר חדש</h2>
+  <form id="fNew" class="card" style="display:grid;gap:16px">${schoolForm({}, true)}
+   <fieldset style="border:1px solid var(--line);border-radius:12px;padding:14px"><legend style="padding:0 6px;font-weight:700">רישיון</legend>
+    <div class="form"><label>מספר מושבים (מחשבי תלמידים)<input name="seats" type="number" min="0" max="65535" value="${DEFAULT_SEATS}"></label>
+    <label>בתוקף עד<input name="expiry" type="date" value="${DEFAULT_EXPIRY}"></label>
+    <label class="full" style="display:flex;gap:8px;align-items:center;color:var(--ink)"><input name="now" type="checkbox" checked style="width:20px;height:20px"> להנפיק רישיון עכשיו ולשדר למורים</label></div></fieldset>
+   <div class="err" id="newErr"></div>
+   <div class="acts"><button class="pri" type="submit">שמירה ופתיחת תיק</button><a href="#home" style="align-self:center">ביטול</a></div></form>`;
+  return shell("new", body);
+}
+
+function viewSchool(sym) {
+  const s = ST.db.schools[sym]; if (!s) return shell("home", `<div class="empty">בית הספר לא נמצא. <a href="#home">חזרה</a></div>`);
+  const [k, t] = statusOf(s), used = usedSeats(sym), ov = overflow(sym), onT = alive(ST.live.t[sym]), onS = alive(ST.live.s[sym]);
+  const A = { created: "בית הספר נוסף", issue: "הנפקת רישיון", update: "עדכון רישיון", pause: "השהיה", resume: "חידוש", cancel: "ביטול", restore: "שחזור", sync: "סנכרון", rebroadcast: "שידור חוזר" };
+  const comps = [...s.reg_teachers.map(c => ["מורה", c]), ...s.reg_students.map(c => ["תלמיד", c])];
+  const head = `<section class="dhead"><div class="wrap"><a href="#home">← כל בתי הספר</a>
+   <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><h2>${esc(s.name)}</h2><span class="pill p-${k}" style="font-size:15px">${t}</span></div>
+   <div class="sub num">סמל מוסד ${esc(sym)}${s.contact.city ? " · " + esc(s.contact.city) : ""} · נוצר ${fmtD(new Date(s.created).toISOString().slice(0, 10))}</div>
+   <div class="acts">
+    ${s.status === "cancelled" ? `<button class="pri" data-a="restore">שחזור והנפקה מחדש</button>` : `<button class="pri" data-a="license">${s.token ? "עדכון רישיון (מושבים / תוקף)" : "הנפקת רישיון"}</button>`}
+    ${s.status === "active" && s.token ? `<button class="warn" data-a="pause">השהיית רישיון</button>` : ""}
+    ${s.status === "paused" ? `<button class="pri" data-a="resume">חידוש רישיון</button>` : ""}
+    ${s.status !== "cancelled" ? `<button class="dng" data-a="cancel">ביטול רישיון</button>` : ""}
+    ${s.token ? `<button data-a="rebroadcast">שידור חוזר למורים</button><button data-a="file">הורדת קובץ רישיון</button>` : ""}
+    <button data-a="ota">בקשת בדיקת עדכון</button></div></div></section>`;
+  const body = `${ov ? `<div class="banner e">${ov} מחשבים מחוברים כרגע בלי מושב פנוי ברישיון. אפשר להגדיל את מספר המושבים.</div>` : ""}
+  <div class="grid2">
+   <div class="card"><h3>רישיון נוכחי</h3>
+    <div class="lic"><div><b class="num">${s.token ? `${used}/${s.seats}` : "—"}</b><span>מושבים בשימוש</span></div><div><b class="num">${s.token ? fmtD(s.expiry) : "—"}</b><span>בתוקף עד</span></div><div><b class="num">${onT.length + onS.length}</b><span>מחוברים עכשיו</span></div></div>
+    ${s.token ? `<p class="hint">קוד מלא (להדבקה אצל המורה):</p><code class="tok">${esc(s.token)}</code>
+     <div class="acts" style="margin:8px 0 12px"><button data-copy="token">העתקת הקוד המלא</button></div>
+     ${s.code ? `<p class="hint">קוד קצר להקלדה:</p><code class="tok">${esc(I.prettyCompact(s.code))}</code><div class="acts" style="margin-top:8px"><button data-copy="code">העתקת הקוד הקצר</button></div>` : ""}
+     <p class="hint">serial <span class="num">${s.serial}</span>. כל שינוי מנפיק רישיון חדש שמחליף את הקודם אצל כל המורים (בענן, ב-licenses.json וברשת).</p>`
+     : `<p class="hint">לבית הספר הזה עוד לא הונפק רישיון חתום. המורים עובדים ברישיון הניסיון המובנה.</p>`}</div>
+   <form class="card" id="fContact"><h3>פרטי בית הספר ואנשי קשר</h3>${schoolForm(s)}<div class="acts" style="margin-top:12px"><button type="submit" class="pri">שמירת פרטים</button></div></form>
+   <div class="card"><h3>מחשבים שנראו (${s.reg_teachers.length} מורים · ${s.reg_students.length} תלמידים)</h3>
+    ${comps.length ? `<ul class="list">${comps.map(([r, c]) => `<li><span><span class="dot ${(r === "מורה" ? onT : onS).includes(c) ? "on" : ""}"></span>${r}: ${esc(c)}</span><span class="sub">${fmtTs(s.seen[c])}</span></li>`).join("")}</ul>` : `<p class="hint">עוד לא התקבל דיווח ממחשבים של בית הספר.</p>`}
+    <p class="hint">שחרור מושבים של מחשבים ספציפיים נעשה אצל המורה (רישיון ← שחרור מושב).</p></div>
+   <div class="card"><h3>יומן ותיעוד</h3>
+    <form id="fNote" style="display:flex;gap:8px;margin-bottom:10px"><input name="t" placeholder="הוספת הערה: שיחה, הצעת מחיר, תקלה…" aria-label="הערה חדשה"><button type="submit">הוספה</button></form>
+    <ul class="list">${[...s.notes.map(n => ({ ...n, note: 1 })), ...s.history].sort((a, b) => b.ts - a.ts).map(h => h.note
+      ? `<li><span>${esc(h.text)}</span><span class="sub">${fmtTs(h.ts)}</span></li>`
+      : `<li><span><b>${A[h.action] || esc(h.action)}</b>${h.expiry ? ` · <span class="num">${h.seats}</span> מושבים עד <span class="num">${fmtD(h.expiry)}</span>` : ""}${h.text && h.action !== "created" ? " · " + esc(h.text) : ""}</span><span class="sub">${fmtTs(h.ts)}</span></li>`).join("") || `<li class="hint">אין עדיין רשומות.</li>`}</ul></div>
+  </div>`;
+  return shell("home", body, head);
+}
+
+function viewSettings() {
+  const body = `<h2 style="font-size:34px;margin:6px 0 18px">הגדרות</h2><div class="grid2">
+  <form class="card" id="fGh" style="display:grid;gap:12px"><h3>חיבור GitHub</h3>
+   <p class="hint">הטוקן מאפשר לשמור את התיקים בענן (מוצפנים, בענף ${DATA_BRANCH}) ולגבות את הרישיונות ב-licenses.json שהמורים מושכים. צריך Fine-grained token עם הרשאת Contents: Read and write על המאגר בלבד. אפשר להשתמש באותו טוקן של האדמין השולחני.</p>
+   <label>מאגר<input name="repo" dir="ltr" value="${esc(ST.repo)}"></label>
+   <label>טוקן<input name="token" type="password" dir="ltr" value="${esc(ST.token)}" autocomplete="off"></label>
+   <div class="acts"><button class="pri" type="submit">שמירה ובדיקה</button></div><div id="ghMsg"></div></form>
+  <div class="card" style="display:grid;gap:12px;align-content:start"><h3>מפתח החתימה</h3>
+   <p>מזהה ציבורי: <code class="num" dir="ltr">${esc(ST.signer.pub.slice(0, 16))}…</code></p>
+   <p class="${ST.keyCheck ? "okc" : ST.keyCheck === false ? "err" : "hint"}">${ST.keyCheck ? "המפתח תואם לגרסה שמותקנת אצל המורים והתלמידים." : ST.keyCheck === false ? "המפתח לא תואם לגרסה המותקנת!" : "לא ניתן היה לבדוק מול הגרסה המותקנת."}</p>
+   <p class="hint">${ls.get("icad_seed") ? "המפתח שמור בדפדפן הזה. מי שפותח את הדפדפן הזה יכול להנפיק רישיונות." : "המפתח נשמר רק עד סגירת הלשונית."}</p>
+   <div class="acts"><button type="button" class="dng" id="logout">יציאה ומחיקת המפתח מהמכשיר</button></div></div>
+  <div class="card" style="display:grid;gap:12px;align-content:start"><h3>ייבוא וייצוא</h3>
+   <p class="hint">ייבוא מהאדמין השולחני: הקובץ נמצא ב-<code dir="ltr">%LOCALAPPDATA%\\iCademiaAdmin\\schools_db_v27_4.json</code>.</p>
+   <label>ייבוא schools_db מהאדמין השולחני<input type="file" id="imp" accept=".json,application/json"></label>
+   <div class="acts"><button type="button" id="csv">דוח CSV (Excel)</button><button type="button" id="lic">licenses.json</button><button type="button" id="bk">גיבוי מוצפן של הנתונים</button></div></div>
+  <div class="card" style="display:grid;gap:12px;align-content:start"><h3>פעולות לכל בתי הספר</h3>
+   <div class="acts"><button type="button" id="otaAll">בקשת בדיקת עדכון מכולם</button><button type="button" id="rbAll">שידור חוזר של כל הרישיונות</button><button type="button" id="syncNow">סנכרון licenses.json עכשיו</button></div></div>
+  </div>`;
+  return shell("settings", body);
+}
+
+function viewLogin(err = "") {
+  return `<div class="login"><div class="art"><h1>ניהול רישיונות iCademiA מכל מקום</h1>
+   <p>כל בתי הספר, הרישיונות והמחשבים המחוברים במסך אחד. מנפיקים, משהים ומבטלים רישיונות, והם מגיעים למורים תוך דקות.</p>
+   <p style="font-size:14px;opacity:.85">החתימה נעשית כאן בדפדפן. המפתח לא נשלח לשום שרת, והתיקים נשמרים מוצפנים.</p></div>
+  <form id="fLogin"><h2 style="font-size:28px">כניסה</h2>
+   <div class="drop" id="drop" tabindex="0" role="button">גרור לכאן את keys.json או לחץ לבחירה<br><span class="hint">נמצא ב-%ProgramData%\\iCademiaKeys\\keys.json או בגיבוי שלך</span></div>
+   <input type="file" id="kf" accept=".json,application/json" hidden>
+   <label>או הדבק את ה-seed (64 תווים)<input name="seed" type="password" dir="ltr" autocomplete="off"></label>
+   <label>טוקן GitHub (לשמירה בענן, אפשר להוסיף אחר כך)<input name="token" type="password" dir="ltr" value="${esc(ls.get("icad_token") || "")}" autocomplete="off"></label>
+   <label style="display:flex;gap:8px;align-items:center;color:var(--ink)"><input type="checkbox" name="rem" style="width:20px;height:20px"> לזכור במכשיר הזה (רק במחשב אישי)</label>
+   <div class="err" id="lerr">${esc(err)}</div><button class="pri" type="submit">כניסה</button></form></div>`;
+}
+
+// ======================= דיאלוגים =======================
+function dialog(html, onOk) {
+  const d = $("#dlg"), f = $("#dlgIn"); f.innerHTML = html; d.showModal();
+  f.onsubmit = async e => { if (e.submitter?.value === "cancel") return; e.preventDefault(); const r = await onOk(f); if (r !== false) d.close(); };
+}
+function licenseDialog(sym, mode) {
+  const s = ST.db.schools[sym];
+  dialog(`<h3>${mode === "restore" ? "שחזור רישיון" : s.token ? "עדכון רישיון" : "הנפקת רישיון"}: ${esc(s.name)}</h3>
+   <label>מספר מושבים<input name="seats" type="number" min="1" max="65535" required value="${s.seats || DEFAULT_SEATS}"></label>
+   <label>בתוקף עד<input name="expiry" type="date" required value="${esc(s.expiry || DEFAULT_EXPIRY)}"></label>
+   <div class="acts"><button type="button" data-y="1">+ שנה</button><button type="button" data-y="aug">עד סוף אוגוסט</button></div>
+   <label>הערה (לא חובה)<input name="text" placeholder="לדוגמה: חידוש לשנת הלימודים"></label>
+   <p class="hint">הרישיון החדש מחליף את הקודם אצל כל המורים, גם אם הוא מקטין את מספר המושבים.</p>
+   <div class="acts"><button class="pri" value="ok">הנפקה ושידור</button><button value="cancel" formnovalidate>ביטול</button></div>`,
+  async f => {
+    const seats = +f.seats.value, exp = f.expiry.value;
+    if (!(seats > 0) || !/^\d{4}-\d\d-\d\d$/.test(exp)) return false;
+    await issue(sym, { seats, expiry: exp, status: "active" }, mode === "restore" ? "restore" : s.token ? "update" : "issue", f.text.value.trim());
+    toast("הרישיון הונפק ושודר למורים"); render();
+  });
+  $("#dlgIn").querySelectorAll("[data-y]").forEach(b => b.onclick = () => {
+    const f = $("#dlgIn"), d = new Date(); let v;
+    if (b.dataset.y === "1") { const c = new Date((f.expiry.value || today()) + "T12:00"); c.setFullYear(c.getFullYear() + 1); v = c.toISOString().slice(0, 10); }
+    else { const y = d.getMonth() >= 6 ? d.getFullYear() + 1 : d.getFullYear(); v = `${y}-08-31`; }
+    f.expiry.value = v;
+  });
+}
+function confirmDialog(title, text, btn, cls, fn) {
+  dialog(`<h3>${title}</h3><p>${text}</p><label>סיבה (נשמרת בתיק)<input name="why"></label>
+   <div class="acts"><button class="${cls}" value="ok">${btn}</button><button value="cancel" formnovalidate>חזרה</button></div>`, async f => { await fn(f.why.value.trim()); render(); });
+}
+function download(name, text, type = "application/json") {
+  const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+
+// ======================= ניתוב ואירועים =======================
+function render(soft) {
+  if (!ST.signer) return;
+  const h = location.hash.slice(1) || "home";
+  if (soft && !["home"].includes(h) && !h.startsWith("s-")) return;
+  const y = scrollY;
+  $("#app").innerHTML = h === "new" ? viewNew() : h === "settings" ? viewSettings() : h.startsWith("s-") ? viewSchool(decodeURIComponent(h.slice(2))) : viewHome();
+  if (soft) scrollTo(0, y);
+  paintSync(); bind(h);
+}
+function bind(h) {
+  const q = $("#q"); if (q) q.oninput = () => { ST.q = q.value; const p = q.selectionStart; render(); const n = $("#q"); n.focus(); n.setSelectionRange(p, p); };
+  document.querySelectorAll("[data-f]").forEach(b => b.onclick = () => { ST.filter = b.dataset.f; render(); });
+  document.querySelectorAll("tr[data-s]").forEach(r => { r.onclick = () => location.hash = "s-" + r.dataset.s; r.onkeydown = e => { if (e.key === "Enter") r.click(); }; });
+  const fNew = $("#fNew");
+  if (fNew) fNew.onsubmit = async e => {
+    e.preventDefault(); const f = fNew, sym = f.symbol.value.trim(), name = f.name.value.trim();
+    if (!/^\d+$/.test(sym) || !name) { $("#newErr").textContent = "צריך שם וסמל מוסד (ספרות בלבד)"; return; }
+    if (ST.db.schools[sym]) { $("#newErr").innerHTML = `סמל ${esc(sym)} כבר קיים: <a href="#s-${esc(sym)}">פתיחת התיק</a>`; return; }
+    const s = norm({ symbol: sym, name, contact: readContact(f), seats: +f.seats.value || DEFAULT_SEATS, expiry: f.expiry.value || DEFAULT_EXPIRY, status: "active", updated: Date.now() }, sym);
+    s.history.push({ ts: Date.now(), action: "created", text: "בית הספר נוסף" });
+    ST.db.schools[sym] = s;
+    if (f.now.checked) await issue(sym, {}, "issue", "רישיון ראשון"); else markDirty();
+    toast("בית הספר נוסף"); location.hash = "s-" + sym;
+  };
+  const nm = document.querySelector("#fNew [name=name]");
+  if (nm) nm.oninput = () => { const k = KNOWN.find(x => x[1] === nm.value); if (k) fNew.symbol.value = k[0]; };
+  if (h.startsWith("s-")) bindSchool(decodeURIComponent(h.slice(2)));
+  if (h === "settings") bindSettings();
+}
+function bindSchool(sym) {
+  const s = ST.db.schools[sym]; if (!s) return;
+  const fc = $("#fContact");
+  if (fc) fc.onsubmit = e => { e.preventDefault(); const nn = fc.name.value.trim();
+    const renamed = nn && nn !== s.name; if (nn) s.name = nn; s.contact = readContact(fc); s.updated = Date.now(); markDirty(); toast("הפרטים נשמרו");
+    if (renamed && s.token) issue(sym, {}, "update", "שם בית הספר עודכן"); render(); };
+  const fn = $("#fNote");
+  if (fn) fn.onsubmit = e => { e.preventDefault(); const t = fn.t.value.trim(); if (!t) return; s.notes.push({ ts: Date.now(), text: t }); s.updated = Date.now(); markDirty(); render(); };
+  document.querySelectorAll("[data-copy]").forEach(b => b.onclick = async () => {
+    const v = b.dataset.copy === "code" ? I.prettyCompact(s.code) : s.token;
+    try { await navigator.clipboard.writeText(v); toast("הועתק"); } catch (e) { toast("ההעתקה נחסמה. סמן את הקוד והעתק ידנית"); }
+  });
+  document.querySelectorAll("[data-a]").forEach(b => b.onclick = () => {
+    const a = b.dataset.a;
+    if (a === "license" || a === "restore") licenseDialog(sym, a);
+    if (a === "pause") confirmDialog("השהיית רישיון", `המחשבים של ${esc(s.name)} יעברו למצב לא מורשה תוך דקות. אפשר לחדש בכל רגע עם אותם מושבים ותוקף.`, "השהיה", "warn",
+      async why => { await issue(sym, { status: "paused" }, "pause", why); toast("הרישיון הושהה"); });
+    if (a === "resume") confirmDialog("חידוש רישיון", `לחדש את הרישיון של ${esc(s.name)}: ${s.seats} מושבים עד ${fmtD(s.expiry)}?`, "חידוש", "pri",
+      async why => { await issue(sym, { status: "active" }, "resume", why); toast("הרישיון חודש"); });
+    if (a === "cancel") confirmDialog("ביטול רישיון", `הרישיון של ${esc(s.name)} יבוטל והמחשבים יינעלו. התיק נשמר, ואפשר לשחזר אותו בהמשך.`, "ביטול הרישיון", "dng",
+      async why => { await issue(sym, { status: "cancelled" }, "cancel", why); toast("הרישיון בוטל"); });
+    if (a === "rebroadcast") { broadcast(sym).then(ok => toast(ok ? "הרישיון שודר שוב" : "השידור נכשל")); syncLicensesJson(); }
+    if (a === "ota") otaCheck(sym);
+    if (a === "file") download(`icademia_license_${sym}.icadlic`, `iCademiA Control - License / רישיון\r\n${s.name} | seats=${s.seats} | expires=${s.expiry}\r\n\r\n${s.token}\r\n\r\nShort code / קוד קצר:\r\n${I.prettyCompact(s.code)}\r\n`, "text/plain");
+  });
+}
+function bindSettings() {
+  const f = $("#fGh");
+  f.onsubmit = async e => { e.preventDefault(); ST.repo = f.repo.value.trim() || DEF_REPO; ST.token = f.token.value.trim();
+    ls.set("icad_repo", ST.repo); if (ls.get("icad_seed") || ls.get("icad_token")) ls.set("icad_token", ST.token || null); ss.set("icad_token", ST.token);
+    const m = $("#ghMsg"); m.className = "hint"; m.textContent = "בודק…";
+    try { const r = await gh(""); if (!r.permissions?.push) throw new Error("לטוקן אין הרשאת כתיבה למאגר");
+      m.className = "okc"; m.textContent = "מחובר. טוען ומסנכרן…"; await loadDb(); ST.dirty = true; await saveDb(); m.textContent = "מחובר ומסונכרן"; }
+    catch (err) { m.className = "err"; m.textContent = "החיבור נכשל: " + (err.detail || err.message); } };
+  $("#logout").onclick = () => { ["icad_seed", "icad_token", "icad_db_cache"].forEach(k => ls.set(k, null)); ss.set("icad_seed", null); ss.set("icad_token", null); location.hash = ""; location.reload(); };
+  $("#csv").onclick = () => { const rows = [["סמל מוסד", "שם", "עיר", "איש קשר", "טלפון", "אימייל", "סטטוס", "מושבים", "בשימוש", "תוקף", "מורים שנראו", "תלמידים שנראו", "serial"]];
+    for (const s of Object.values(ST.db.schools)) rows.push([s.symbol, s.name, s.contact.city, s.contact.name, s.contact.phone, s.contact.email, statusOf(s)[1], s.seats, usedSeats(s.symbol), s.expiry, s.reg_teachers.length, s.reg_students.length, s.serial]);
+    download("icademia_licenses_report.csv", "﻿" + rows.map(r => r.map(v => `"${String(v ?? "").replace(/"/g, '""')}"`).join(",")).join("\r\n"), "text/csv"); };
+  $("#lic").onclick = () => download("licenses.json", JSON.stringify({ v: 1, licenses: Object.fromEntries(Object.entries(ST.db.schools).filter(([, s]) => s.token).map(([k, s]) => [k, s.token])) }, null, 1));
+  $("#bk").onclick = async () => download(`icademia_admin_backup_${today()}.json`, JSON.stringify(await I.encryptDb(ST.signer.seed, ST.db)));
+  $("#otaAll").onclick = () => otaCheck();
+  $("#rbAll").onclick = async () => { const k = Object.keys(ST.db.schools).filter(x => ST.db.schools[x].token); for (const x of k) await broadcast(x); toast(`שודרו ${k.length} רישיונות`); };
+  $("#syncNow").onclick = async () => { await syncLicensesJson(); toast("licenses.json סונכרן"); };
+  $("#imp").onchange = async e => { const file = e.target.files[0]; if (!file) return;
+    try { const d = JSON.parse(await file.text()); let n = 0;
+      for (const [sym, v] of Object.entries(d)) { if (!/^\d+$/.test(sym) || typeof v !== "object") continue;
+        const inc = norm({ ...v, updated: 0 }, sym), cur = ST.db.schools[sym];
+        if (!cur) { inc.history.push({ ts: Date.now(), action: "sync", seats: inc.seats, expiry: inc.expiry, serial: inc.serial, text: "יובא מהאדמין השולחני" }); ST.db.schools[sym] = inc; n++; }
+        else { ST.db.schools[sym] = mergeDb({ schools: { [sym]: inc } }, { schools: { [sym]: cur } }).schools[sym]; n++; } }
+      markDirty(); toast(`יובאו ${n} בתי ספר`); syncLicensesJson(); } catch (err) { toast("הקובץ לא תקין"); } };
+}
+
+async function unlock(seed, token, remember) {
+  ST.signer = await I.loadSigner(seed);
+  ST.token = token || ""; ST.repo = ls.get("icad_repo") || DEF_REPO;
+  ss.set("icad_seed", seed); ss.set("icad_token", ST.token);
+  if (remember) { ls.set("icad_seed", seed); ls.set("icad_token", ST.token || null); }
+  $("#app").innerHTML = `<p style="padding:40px">טוען את בתי הספר…</p>`;
+  try { const r = await fetch(`https://raw.githubusercontent.com/${ST.repo}/${REL_BRANCH}/manifest.json?_=${Date.now()}`, { cache: "no-store" });
+    if (r.ok) ST.keyCheck = !!(await I.openBlob(await r.json(), ST.signer.pub)); } catch (e) {}
+  await loadDb();
+  if (ST.dirty) saveDb();
+  render(); pollLoop();
+}
+
+function showLogin(err) {
+  $("#app").innerHTML = viewLogin(err);
+  const f = $("#fLogin"), kf = $("#kf"), drop = $("#drop");
+  const take = async file => { try { const d = JSON.parse(await file.text()); if (!d.seed) throw 0; f.seed.value = d.seed; drop.classList.add("ok"); drop.textContent = "✓ נטען " + file.name; }
+    catch (e) { $("#lerr").textContent = "זה לא קובץ keys.json תקין"; } };
+  drop.onclick = () => kf.click(); drop.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); kf.click(); } };
+  kf.onchange = () => kf.files[0] && take(kf.files[0]);
+  drop.ondragover = e => { e.preventDefault(); drop.classList.add("ok"); };
+  drop.ondrop = e => { e.preventDefault(); e.dataTransfer.files[0] && take(e.dataTransfer.files[0]); };
+  f.onsubmit = async e => { e.preventDefault(); $("#lerr").textContent = "";
+    try { await unlock(f.seed.value.trim(), f.token.value.trim(), f.rem.checked); } catch (err) { showLogin(err.message); } };
+}
+
+addEventListener("hashchange", () => { render(); scrollTo(0, 0); });
+addEventListener("beforeunload", e => { if (ST.dirty && ST.token) { saveDb(); e.preventDefault(); } });
+const saved = ls.get("icad_seed") || ss.get("icad_seed");
+if (saved) unlock(saved, ls.get("icad_token") || ss.get("icad_token") || "", false).catch(e => showLogin(e.message)); else showLogin();
+</script>
+</body>
