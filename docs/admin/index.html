@@ -107,6 +107,8 @@ import * as I from "./icad.js";
 
 // ======================= מצב =======================
 const DEF_REPO = "Sahar208/icademia-control";
+// המפתח הציבורי שמוטבע באפליקציות המותקנות (נבדק מתוך TeacherApp בענף release). רק המפתח הפרטי התואם יכול להנפיק רישיונות.
+const SYSTEM_PUB = "c0757b64c78783cab1031d58538be32d9c91a50152bd3d80968ed2188b1cb8e5";
 const DATA_BRANCH = "admin-data", DATA_FILE = "schools_db.enc.json", REL_BRANCH = "release";
 const DEFAULT_EXPIRY = "2027-06-30", DEFAULT_SEATS = 60;
 const KNOWN = [["313783","בית ספר יסודי ע\"ש יצחק רבין"],["311225","בית ספר גלילות"],["311217","בית ספר בית יהושע"],["384420","בית ספר כנפי נשרים"],["340091","תיכון מקיף נשר"],["313676","רמות יצחק א'"],["344291","חט\"ב עתידים"],["344333","חט\"ב שורשים"]];
@@ -129,7 +131,7 @@ async function gh(path, opt = {}) {
   const h = { Accept: "application/vnd.github+json" };
   if (ST.token) h.Authorization = "Bearer " + ST.token;
   if (opt.body) h["Content-Type"] = "application/json";
-  const r = await fetch(`https://api.github.com/repos/${ST.repo}/${path}`, { method: opt.method || "GET", headers: h, body: opt.body ? JSON.stringify(opt.body) : undefined, cache: "no-store" });
+  const r = await fetch(`https://api.github.com/repos/${ST.repo}/${path}`, { method: opt.method || "GET", headers: h, body: opt.body ? JSON.stringify(opt.body) : undefined });
   if (opt.raw) return r;
   if (!r.ok) { const e = new Error(`GitHub ${r.status}`); e.status = r.status; try { e.detail = (await r.json()).message; } catch(_){} throw e; }
   return r.status === 204 ? null : r.json();
@@ -207,7 +209,7 @@ async function loadDb() {
 async function importFromLicensesJson() {
   // רישיונות שהונפקו מהאדמין השולחני (licenses.json בענף release) נכנסים אוטומטית לתיקים
   try {
-    const r = await fetch(`https://raw.githubusercontent.com/${ST.repo}/${REL_BRANCH}/licenses.json?_=${Date.now()}`, { cache: "no-store" });
+    const r = await fetch(`https://raw.githubusercontent.com/${ST.repo}/${REL_BRANCH}/licenses.json?_=${Date.now()}`);
     if (!r.ok) return;
     const toks = Object.values((await r.json()).licenses || {});
     let n = 0;
@@ -334,7 +336,7 @@ async function pollLoop() {
     const syms = Object.keys(ST.db.schools).filter(k => ST.db.schools[k].status !== "cancelled");
     for (const sym of syms) for (const back of [0, 1]) {
       try {
-        const r = await fetch(`https://ntfy.sh/${I.cloudRoom(sym, "telemetry", back)}/json?poll=1&since=25s`, { cache: "no-store" });
+        const r = await fetch(`https://ntfy.sh/${I.cloudRoom(sym, "telemetry", back)}/json?poll=1&since=25s`);
         for (const ln of (await r.text()).split("\n")) {
           if (!ln.trim()) continue; const ev = JSON.parse(ln);
           if (ev.id && seenIds.has(ev.id)) continue; seenIds.add(ev.id);
@@ -613,13 +615,17 @@ function bindImport() {
 }
 
 async function unlock(seed, token, remember) {
-  ST.signer = await I.loadSigner(seed);
+  const sg = await I.loadSigner(seed);
+  if (sg.pub !== SYSTEM_PUB) {
+    ls.set("icad_seed", null); ss.set("icad_seed", null);
+    throw new Error(`זה לא מפתח החתימה של המערכת (המפתח שנטען מתחיל ב-${sg.pub.slice(0, 8)}, והמפתח שהמורים והתלמידים מכירים מתחיל ב-${SYSTEM_PUB.slice(0, 8)}). רישיון שייחתם בו לא יתקבל, ולכן הכניסה נחסמה.`);
+  }
+  ST.signer = sg;
   ST.token = token || ""; ST.repo = ls.get("icad_repo") || DEF_REPO;
   ss.set("icad_seed", seed); ss.set("icad_token", ST.token);
   if (remember) { ls.set("icad_seed", seed); ls.set("icad_token", ST.token || null); }
   $("#app").innerHTML = `<p style="padding:40px">טוען את בתי הספר…</p>`;
-  try { const r = await fetch(`https://raw.githubusercontent.com/${ST.repo}/${REL_BRANCH}/manifest.json?_=${Date.now()}`, { cache: "no-store" });
-    if (r.ok) ST.keyCheck = !!(await I.openBlob(await r.json(), ST.signer.pub)); } catch (e) {}
+  ST.keyCheck = true;
   await loadDb();
   if (ST.dirty) saveDb();
   render(); pollLoop();
