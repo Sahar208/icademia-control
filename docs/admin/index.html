@@ -340,6 +340,7 @@ function handlePkt(d, ts = Date.now(), hist = false) {
   if (d.role === "teacher") {
     reg(comp, "teacher");
     for (const c of d.connected_students || []) { reg(c, "student"); if (!hist) (L.s[sym] ||= {})[c] = ts; }
+    for (const c of d.seat_list || []) if (c && !String(c).startsWith("T:") && c !== comp && !(s?.reg_teachers.includes(c))) reg(c, "student");
     if (s && "lic_serial" in d && !(s.lastReport?.ts >= ts)) {
       s.lastReport = { ts, comp, id: String(d.lic_id || ""), serial: +d.lic_serial || 0, seats: +d.lic_seats || 0, used: +d.lic_used || 0,
                        expires: String(d.lic_expires || ""), overflow: +d.lic_overflow || 0, students: (d.connected_students || []).length, ver: String(d.version || "") };
@@ -377,11 +378,10 @@ async function backfill(syms) {
   render(true);
 }
 const alive = (o, ms = 35000) => Object.entries(o || {}).filter(([, t]) => Date.now() - t < ms).map(([k]) => k);
+// כלל: כל מחשב (מורה או תלמיד) שהתחבר פעם אחת לבית הספר נגרע מהרישיון, גם כשהוא כבוי
 function usedSeats(sym) {
-  const L = ST.live, fresh = Object.values(L.used[sym] || {}).filter(([, t]) => Date.now() - t < 120000).map(([u]) => u);
-  if (fresh.length) return Math.max(...fresh) + Math.max(0, alive(L.t[sym], 120000).length - 1);
-  const m = alive(L.marked[sym], 86400000).length; if (m) return m;
-  const lr = ST.db.schools[sym]?.lastReport; return lr && lr.serial === ST.db.schools[sym].serial ? lr.used : 0;
+  const s = ST.db.schools[sym]; if (!s) return 0;
+  return new Set([...s.reg_teachers, ...s.reg_students]).size;
 }
 const overflow = sym => Math.max(0, ...Object.values(ST.live.ovf[sym] || {}).filter(([, t]) => Date.now() - t < 120000).map(([v]) => v));
 const seenIds = new Set();
@@ -425,7 +425,7 @@ function viewHome() {
   const body = `${warn}${notok}<div class="bar"><input type="search" id="q" placeholder="חיפוש לפי שם, סמל מוסד, עיר או איש קשר" value="${esc(ST.q)}" aria-label="חיפוש">
     <div class="chips">${F.map(([k, t]) => `<button type="button" data-f="${k}" aria-pressed="${ST.filter === k}">${t}</button>`).join("")}</div>
     <button class="pri" type="button" onclick="location.hash='new'">+ בית ספר חדש</button></div>
-    ${rows.length ? `<div class="scroll"><table class="stack"><thead><tr><th>בית ספר</th><th>סטטוס</th><th>מושבים</th><th>תוקף</th><th>מחוברים עכשיו</th><th>מחשבים שנראו</th></tr></thead><tbody>
+    ${rows.length ? `<div class="scroll"><table class="stack"><thead><tr><th>בית ספר</th><th>סטטוס</th><th>נגרעו / מושבים</th><th>תוקף</th><th>מחוברים עכשיו</th><th>מחשבים שנראו</th></tr></thead><tbody>
     ${rows.map(s => { const [k, t] = statusOf(s), used = usedSeats(s.symbol), pct = s.seats ? Math.min(100, used / s.seats * 100) : 0, ov = overflow(s.symbol);
       const ot = alive(ST.live.t[s.symbol]).length, os = alive(ST.live.s[s.symbol]).length;
       return `<tr data-s="${esc(s.symbol)}" tabindex="0"><td><div class="nm">${esc(s.name)}</div><div class="sub num">${esc(s.symbol)}${s.contact.city ? " · " + esc(s.contact.city) : ""}</div></td>
@@ -491,7 +491,7 @@ function viewSchool(sym) {
   const body = `${pb}${ov ? `<div class="banner e">${ov} מחשבים מחוברים כרגע בלי מושב פנוי ברישיון. אפשר להגדיל את מספר המושבים.</div>` : ""}
   <div class="grid2">
    <div class="card"><h3>רישיון נוכחי</h3>
-    <div class="lic"><div><b class="num">${s.token ? `${used}/${s.seats}` : "—"}</b><span>מושבים בשימוש</span></div><div><b class="num">${s.token ? fmtD(s.expiry) : "—"}</b><span>בתוקף עד</span></div><div><b class="num">${onT.length + onS.length}</b><span>מחוברים עכשיו</span></div></div>
+    <div class="lic"><div><b class="num">${s.token ? `${used}/${s.seats}` : "—"}</b><span>נגרעו מהרישיון</span></div><div><b class="num">${s.token ? fmtD(s.expiry) : "—"}</b><span>בתוקף עד</span></div><div><b class="num">${onT.length + onS.length}</b><span>מחוברים עכשיו</span></div></div>
     ${s.token ? `<p class="hint">קוד מלא (להדבקה אצל המורה):</p><code class="tok">${esc(s.token)}</code>
      <div class="acts" style="margin:8px 0 12px"><button data-copy="token">העתקת הקוד המלא</button></div>
      ${s.code ? `<p class="hint">קוד קצר להקלדה:</p><code class="tok">${esc(I.prettyCompact(s.code))}</code><div class="acts" style="margin-top:8px"><button data-copy="code">העתקת הקוד הקצר</button></div>` : ""}
@@ -502,11 +502,11 @@ function viewSchool(sym) {
      if (!r) return `<p class="hint">עוד לא התקבל דיווח ממחשב מורה של בית הספר הזה (בודקים גם את 12 השעות האחרונות). דיווח מגיע כשתוכנת המורה פתוחה, ובית הספר נבחר בה עם סמל ${esc(sym)}.</p>`;
      const ok = s.token && r.serial === s.serial, trial = r.id === "TRIAL" || !r.serial;
      return `<p class="${ok ? "okc" : trial && s.token ? "err" : "hint"}">${ok ? "הרישיון שהנפקת התקבל אצל המורה." : trial ? (s.token ? "המורה עדיין ברישיון הניסיון. הרישיון החדש יגיע כשהמחשב יהיה פתוח (עד 10 דקות)." : "המורה עובד ברישיון הניסיון המובנה.") : "אצל המורה רישיון אחר (serial " + r.serial + ")."}</p>
-      <div class="lic"><div><b class="num">${r.used}/${r.seats}</b><span>מושבים בשימוש</span></div><div><b class="num">${fmtD(r.expires)}</b><span>תוקף אצל המורה</span></div><div><b class="num">${r.students}</b><span>תלמידים מחוברים</span></div></div>
+      <div class="lic"><div><b class="num">${r.used}/${r.seats}</b><span>מושבים לפי תוכנת המורה</span></div><div><b class="num">${fmtD(r.expires)}</b><span>תוקף אצל המורה</span></div><div><b class="num">${r.students}</b><span>תלמידים מחוברים</span></div></div>
       <p class="hint">דיווח אחרון: ${fmtTs(r.ts)} ממחשב ${esc(r.comp)}${r.ver ? ", גרסה " + esc(r.ver) : ""}${r.overflow ? `. <b style="color:var(--red)">${r.overflow} מחשבים מעבר למכסה</b>` : ""}</p>`; })()}</div>
    <div class="card"><h3>מחשבים שנראו (${s.reg_teachers.length} מורים · ${s.reg_students.length} תלמידים)</h3>
     ${comps.length ? `<ul class="list">${comps.map(([r, c]) => `<li><span><span class="dot ${(r === "מורה" ? onT : onS).includes(c) ? "on" : ""}"></span>${r}: ${esc(c)}</span><span class="sub">${fmtTs(s.seen[c])}</span></li>`).join("")}</ul>` : `<p class="hint">עוד לא התקבל דיווח ממחשבים של בית הספר.</p>`}
-    <p class="hint">שחרור מושבים של מחשבים ספציפיים נעשה אצל המורה (רישיון ← שחרור מושב).</p></div>
+    <p class="hint">כל מחשב שהתחבר פעם אחת נגרע מהרישיון, גם כשהוא כבוי.</p></div>
    <div class="card"><h3>יומן ותיעוד</h3>
     <form id="fNote" style="display:flex;gap:8px;margin-bottom:10px"><input name="t" placeholder="הוספת הערה: שיחה, הצעת מחיר, תקלה…" aria-label="הערה חדשה"><button type="submit">הוספה</button></form>
     <ul class="list">${[...s.notes.map(n => ({ ...n, note: 1 })), ...s.history].sort((a, b) => b.ts - a.ts).map(h => h.note
