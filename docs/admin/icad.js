@@ -213,3 +213,24 @@ export async function wrapForTeacher(K, tpubHex) {
   const wmac = (await hmac(kek, cat(utf8("mac|"), wk))).slice(0, 16);
   return { tpub: tpubHex, epub: b2hex(epub), wk: b2hex(wk), wmac: b2hex(wmac), kid: await keyId(K) };
 }
+// הצפנה לחדר סודי (תואם ל-seal ב-icad_core.py): ICAD_ENC:b64u(nonce|ct|tag)
+export async function seal(K, txt, aad) {
+  const data = utf8(txt), nonce = randBytes(12), ke = await hmac(K, utf8("icad-enc")), ct = new Uint8Array(data.length);
+  for (let c = 0, i = 0; i < data.length; c++) {
+    const blk = await hmac(ke, cat(nonce, Uint8Array.of(c >>> 24, (c >>> 16) & 255, (c >>> 8) & 255, c & 255)));
+    for (let j = 0; j < 32 && i < data.length; j++, i++) ct[i] = data[i] ^ blk[j];
+  }
+  const tag = (await hmac(await hmac(K, utf8("icad-mac")), cat(utf8(aad + "|"), nonce, ct))).slice(0, 16);
+  return "ICAD_ENC:" + b64u(cat(nonce, ct, tag));
+}
+// חשבונות מנהל: זוג מפתחות X25519 לכל מנהל; מפתח המאגר נעטף למפתח הציבורי של כל מנהל
+export function xKeyPair() { const priv = randBytes(32); return { priv, pub: x25519(priv, n2le(9n)) }; }
+export async function unwrapForKey(priv, w) {
+  const tpub = hex2b(w.tpub), epub = hex2b(w.epub), shared = x25519(priv, epub);
+  const kek = await hmac(shared, cat(utf8("icad-grant|"), tpub, epub)), wk = hex2b(w.wk);
+  const mac = (await hmac(kek, cat(utf8("mac|"), wk))).slice(0, 16);
+  if (b2hex(mac) !== w.wmac) throw new Error("bad wrap");
+  const pad = await hmac(kek, utf8("wrap"));
+  return wk.map((x, i) => x ^ pad[i]);
+}
+export const aesKey = raw => subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);

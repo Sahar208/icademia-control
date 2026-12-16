@@ -115,6 +115,7 @@ LIC = core.LicenseManager(os.path.join(DATA_DIR, "license_v2.json"), PUBKEY, lam
 # מפתח הענן של בית הספר: מגיע מהמורה רק ברשת המקומית, עם אישור חתום מהאדמין. איתו הענן מוצפן,
 # ופקודה מהחדר הפתוח מתקבלת רק אם היא חתומה בעצמה (רישיון) או לא מזיקה (בדיקת עדכון).
 CK = core.CloudKey(os.path.join(DATA_DIR, "cloud_keys.json"), PUBKEY, lambda: SCHOOL_SYMBOL)
+ADMIN_SEEN = set()
 PUBLIC_OK_WITH_KEY = ("LICENSE_TOKEN", "OTA_UPDATE", "PING_STUDENT")
 MARK_FILE = os.path.join(DATA_DIR, "license_mark.json")
 try: lic_mark = json.loads(open(MARK_FILE, "r", encoding="utf-8").read())
@@ -671,6 +672,17 @@ def handle_incoming(raw_str, sender_ip=None):
             lic_mark = None; save_mark(); send_instant_status_ping()
         return
 
+    if c0 == "ADMIN_CMD":          # מהאדמין, רק דרך הענן (לא מהרשת המקומית). המורה מעביר את אותה פקודה גם ברשת
+        if sender_ip or not core.admin_cmd_ok(payload, ADMIN_SEEN, SCHOOL_SYMBOL): return
+        if payload.get("role") != "students" or not core.admin_match(payload.get("scope") or {}, COMPUTER_NAME, assigned_classes): return
+        cid = "adm_" + str(payload.get("id"))
+        with cmd_lock:
+            if cid in seen_cmd_ids: return
+            seen_cmd_ids.add(cid)
+        if payload.get("action") == "UNLOCK": cmd_queue.put(("UNLOCK", None))
+        elif payload.get("action") == "MSG" and payload.get("text"): cmd_queue.put(("TEACHER_MSG", "📢 הודעה מהנהלה: " + str(payload.get("text"))[:500]))
+        return
+
     if c0 == "UPDATE_AVAILABLE":   # הודעת עדכון חתומה; האימות נעשה מול המפתח הציבורי המוטבע
         threading.Thread(target=student_update_worker, args=(payload.get("manifest"), payload.get("relay") or sender_ip), daemon=True).start()
         return
@@ -711,6 +723,7 @@ def handle_incoming(raw_str, sender_ip=None):
 
     if not is_license_valid():
         if cmd in ("UNLOCK", "EXIT_EXAM", "STOP_TEACHER_BROADCAST", "CLEAR_HELP"): cmd_queue.put(("UNLOCK", None))
+        elif cmd == "TEACHER_MSG" and payload.get("from_admin") and payload.get("text"): cmd_queue.put(("TEACHER_MSG", str(payload.get("text"))[:520]))
         return
 
     if cmd == "LOCK": cmd_queue.put(("LOCK", None))

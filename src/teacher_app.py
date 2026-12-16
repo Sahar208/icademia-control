@@ -799,11 +799,46 @@ def cloud_telemetry_poll_loop():
                     m = unwrap_cloud_msg(msg)
                 if m:
                     cloud_state["rx"] += 1
+                    if '"ADMIN_CMD"' in m:                         # פקודה מהאדמין (שחרור נעילה / הודעה)
+                        if K and room not in sec: continue           # יש מפתח: מהאדמין מתקבל רק מוצפן
+                        try: handle_admin_cmd(json.loads(m))
+                        except Exception: pass
+                        continue
                     handle_incoming(m)
         except Exception as e:
             cloud_state["err"] = str(e)[:90]
         if len(seen_ids) > 4000: seen_ids.clear()
         time.sleep(60)
+
+# ---------- פקודות מהאדמין: מגיעות בענן (כל דקה) ומועברות לתלמידים ברשת המקומית ----------
+_admin_seen = set()
+
+def show_admin_msg(text):
+    try:
+        w = tk.Toplevel(app); w.title("הודעה מהנהלת המערכת"); w.attributes("-topmost", True); w.configure(bg="#fff")
+        tk.Label(w, text="📢 הודעה מהנהלת המערכת", font=("Segoe UI", 14, "bold"), bg="#fff", fg="#0f172a").pack(padx=24, pady=(18, 6))
+        tk.Label(w, text=text, font=("Segoe UI", 12), bg="#fff", fg="#1e293b", wraplength=460, justify="right").pack(padx=24, pady=6)
+        tk.Button(w, text="אישור", font=("Segoe UI", 11), command=w.destroy, width=10).pack(pady=(6, 18))
+        w.lift(); w.focus_force()
+    except Exception: pass
+
+def handle_admin_cmd(p):
+    if p.get("command") != "ADMIN_CMD" or not core.admin_cmd_ok(p, _admin_seen, SCHOOL_SYMBOL): return
+    role, act, scope = p.get("role"), p.get("action"), p.get("scope") or {}
+    text = str(p.get("text") or "").strip()[:500]
+    if role == "teachers":
+        if act == "MSG" and text and core.admin_match(scope, TEACHER_COMP, []):
+            app.after(0, lambda: show_admin_msg(text))
+        return
+    if role != "students": return
+    lvl = scope.get("level")
+    if lvl == "school": tg = ["ALL"]
+    elif lvl == "computer": tg = [str(c) for c in (scope.get("values") or [])][:200]
+    else: tg = [c for c, i in list(active_students.items()) if core.admin_match(scope, c, i.get("classes"))]
+    if not tg: return
+    base = {"targets": tg, "cmd_id": "adm_" + str(p.get("id")), "ts": time.time(), "from_admin": True, "school_symbol": SCHOOL_SYMBOL}
+    if act == "UNLOCK": cmd_tx_queue.put(dict(base, command="UNLOCK"))
+    elif act == "MSG" and text: cmd_tx_queue.put(dict(base, command="TEACHER_MSG", text="📢 הודעה מהנהלה: " + text))
 
 # ---------- מדידת שימוש (נשלח לאדמין) ----------
 # לכל יום: m = שניות שהתוכנה פתוחה, s = שניות עם תלמידים מחוברים, c = {כיתה: [שניות עם תלמידים, מקסימום תלמידים]}
@@ -878,7 +913,13 @@ def teacher_heartbeat_loop():
             _u, _c = lic_usage()
             pkt.update({"lic_id": _c["id"], "lic_seats": _c["seats"], "lic_used": _u, "lic_serial": _c["serial"], "lic_expires": _c["expires"],
                         "seat_list": sorted(licensed_set()), "lic_overflow": lic_overflow()})
+            # מצב הכיתה לדשבורד באדמין (מספרים בלבד, בלי תמונות)
+            _now = time.time(); _on = [i for i in list(active_students.values()) if _now - i.get("last_seen", 0) < 60]
+            pkt.update({"st_locked": sum(1 for i in _on if i.get("is_locked")), "st_exam": sum(1 for i in _on if i.get("exam_mode")),
+                        "st_help": sum(1 for i in _on if i.get("help_requested")), "cur_class": str(CURRENT_CLASS[0] or "")[:30],
+                        "classes": sorted({str(c)[:24] for c in list(school_classes_seen) + list(classes_list or []) if str(c).strip()})[:60]})
             # הודעת ענן מעל 4KB הופכת לקובץ מצורף שלא נקרא: מקצרים (רשימת המושבים המלאה נשלחת גם בחבילות "seats")
+            if cloud_too_big(pkt): pkt["classes"] = pkt["classes"][:15]
             if cloud_too_big(pkt):
                 now_ = time.time()
                 pkt["connected_students"] = [c for c, i in list(active_students.items()) if now_ - i.get("last_seen", 0) < 60][:120]
