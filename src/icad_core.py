@@ -959,3 +959,113 @@ class CloudKey:
         except Exception: return False
         if not p or len(K) != 32 or key_id(K) != p.get("kid"): return False
         return self._store(str(p["sym"]), K, p, blob)
+
+
+# =====================================================================
+#  9.  ממסר ענן משלנו (Cloudflare), עם ntfy.sh כגיבוי
+#  ntfy.sh הציבורי מגביל כל כתובת אינטרנט ל-250 הודעות ביום, וכל בית הספר יוצא מכתובת אחת.
+#  לכן ההודעות עוברות קודם דרך הממסר שלנו (relay/worker.js, אותו API), ורק אם הוא לא זמין – ntfy.sh.
+#  כתובת הממסר: CLOUD_RELAYS כאן, או relay.json בענף release (מתעדכן בלי גרסה חדשה).
+# =====================================================================
+import urllib.error
+NTFY = "https://ntfy.sh"
+CLOUD_RELAYS = []          # מתמלא אחרי הקמת הממסר (relay.yml כותב גם relay.json)
+_relay = {"list": [], "bad": {}, "lock": threading.Lock(), "cache": None}
+_RELAY_RE = re.compile(r"^https://[A-Za-z0-9.-]{3,200}(/[A-Za-z0-9._/-]*)?$")
+
+def _set_relays(lst):
+    good = []
+    for u in (lst or []):
+        u = str(u).strip().rstrip("/")
+        if _RELAY_RE.match(u) and u != NTFY and u not in good: good.append(u)
+    with _relay["lock"]: _relay["list"] = good[:3]
+    return good
+
+def relay_bases():
+    with _relay["lock"]: lst = list(_relay["list"])
+    for u in CLOUD_RELAYS:
+        u = u.rstrip("/")
+        if u not in lst: lst.append(u)
+    return lst
+
+def relay_refresh(base):
+    """קורא relay.json ממקור העדכונים (ענף release) ושומר עותק מקומי למקרה שאין רשת."""
+    try:
+        d = json.loads(read_source(base, "relay.json", timeout=8, max_bytes=4096).decode("utf-8"))
+        got = _set_relays(d.get("relays") if isinstance(d, dict) else [])
+        if got and _relay["cache"]:
+            try: open(_relay["cache"], "w", encoding="utf-8").write(json.dumps({"relays": got}))
+            except Exception: pass
+        return got
+    except Exception:
+        return None
+
+def start_relay_updater(get_base, cache_path):
+    """רקע: טוען את העותק המקומי מיד, ואז מרענן מהענף release כל שעה. לא מעכב את עליית התוכנה."""
+    _relay["cache"] = cache_path
+    try: _set_relays(json.loads(open(cache_path, "r", encoding="utf-8").read()).get("relays"))
+    except Exception: pass
+    def loop():
+        while True:
+            try:
+                b = get_base()
+                if b: relay_refresh(b)
+            except Exception: pass
+            time.sleep(3600)
+    threading.Thread(target=loop, daemon=True).start()
+
+class _Body:
+    def __init__(self, b): self._b = b
+    def read(self, n=-1): return self._b if n is None or n < 0 else self._b[:n]
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+def cloud_urlopen(req, timeout=5, context=None):
+    """כמו urllib.request.urlopen. בקשה ל-ntfy.sh הולכת קודם לממסר שלנו, ואם הוא נכשל – ל-ntfy.sh.
+    כל כתובת אחרת עוברת כרגיל. כתובת שנכשלה נדחית לסוף התור ל-5 דקות, כדי לא להאט."""
+    url = req if isinstance(req, str) else req.full_url
+    if not url.startswith(NTFY + "/"):
+        return urllib.request.urlopen(req, timeout=timeout, context=context)
+    path = url[len(NTFY):]
+    data = None if isinstance(req, str) else req.data
+    method = "GET" if isinstance(req, str) else req.get_method()
+    headers = {} if isinstance(req, str) else dict(req.header_items())
+    now = time.time()
+    bases = relay_bases() + [NTFY]
+    bases.sort(key=lambda b: _relay["bad"].get(b, 0) > now)       # sort יציב: התקינים קודם, לפי הסדר
+    err = None
+    for b in bases:
+        try:
+            r2 = urllib.request.Request(b + path, data=data, method=method, headers=headers)
+            body = urllib.request.urlopen(r2, timeout=timeout, context=context or _ssl).read()
+            if body.lstrip()[:1] == b"<":
+                raise IOError("blocked by network filter")              # דף חסימה של מסנן תוכן
+            _relay["bad"].pop(b, None)
+            return _Body(body)
+        except urllib.error.HTTPError as e:
+            if e.code in (400, 413): raise                                 # בקשה פגומה – לא יעזור לנסות במקום אחר
+            err = e; _relay["bad"][b] = now + 300
+        except Exception as e:
+            err = e; _relay["bad"][b] = now + 300
+    raise err or IOError("cloud unreachable")
+
+def cloud_poll_url(topics, since):
+    """בקשה אחת לכמה חדרים (ntfy והממסר תומכים בפסיק)."""
+    return "%s/%s/json?poll=1&since=%s" % (NTFY, ",".join(topics), since)
+
+
+# =====================================================================
+#  10.  רשימת בתי הספר מהרישיונות החתומים שהאדמין הוציא
+# =====================================================================
+def schools_from_licenses(base, pub_hex):
+    """[(סמל, שם)] מכל רישיון חתום ותקף בענף release. רק אחרי בדיקת חתימה."""
+    out = []
+    for tok in fetch_license_bundle(base):
+        try:
+            p = parse_token(tok, pub_hex)
+            if not isinstance(p, dict) or p.get("revoked"): continue
+            sy, nm = str(p.get("sym", "")).strip(), str(p.get("school", "")).strip()
+            if sy.isdigit() and nm: out.append((sy, nm[:120]))
+        except Exception:
+            pass
+    return out

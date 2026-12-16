@@ -1,0 +1,79 @@
+name: deploy-relay
+# מקים/מעדכן את ממסר הענן (relay/worker.js) ב-Cloudflare, וכותב את הכתובת שלו ל-relay.json בענף release.
+# התוכנות קוראות את relay.json ועוברות לממסר לבד. צריך שני סודות בריפו: CLOUDFLARE_API_TOKEN ו-CLOUDFLARE_ACCOUNT_ID.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["relay/**", ".github/workflows/relay.yml"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: relay
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check secrets
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::warning::חסרים הסודות CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID - הממסר לא הוקם. התוכנות ממשיכות לעבוד עם ntfy.sh."
+            echo "SKIP=1" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/setup-node@v4
+        if: env.SKIP != '1'
+        with:
+          node-version: "20"
+
+      - name: Deploy worker
+        if: env.SKIP != '1'
+        working-directory: relay
+        run: npx --yes wrangler@4 deploy
+
+      - name: Find the relay address and check it
+        if: env.SKIP != '1'
+        run: |
+          SUB=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/subdomain" | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['subdomain'])")
+          URL="https://icad-relay.$SUB.workers.dev"
+          for i in 1 2 3 4 5 6; do
+            if curl -fsS "$URL/v1/health" | grep -q healthy; then break; fi
+            echo "waiting for $URL ($i)"; sleep 10
+          done
+          curl -fsS "$URL/v1/health" | grep -q healthy
+          T="ic274_0_commands_1"
+          curl -fsS -X POST -d "ICAD_PKT:{\"probe\":1}" "$URL/$T" > /dev/null
+          curl -fsS "$URL/$T/json?poll=1&since=60s" | grep -q probe
+          echo "RELAY_URL=$URL" >> "$GITHUB_ENV"
+          echo "relay OK: $URL"
+
+      - name: Publish relay.json to the release branch
+        if: env.SKIP != '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          for attempt in 1 2 3 4 5; do
+            rm -rf rel
+            git clone -q --depth 1 --filter=blob:none --no-checkout --branch release \
+              "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" rel
+            git -C rel sparse-checkout set --no-cone /relay.json
+            git -C rel checkout -q release
+            printf '{"relays": ["%s"]}\n' "$RELAY_URL" > rel/relay.json
+            git -C rel add relay.json
+            if git -C rel diff --cached --quiet; then echo "relay.json unchanged"; exit 0; fi
+            git -C rel -c user.name="iCademiA relay" -c user.email="build@users.noreply.github.com" commit -q -m "relay: $RELAY_URL"
+            if git -C rel push -q origin HEAD:release; then echo "pushed"; exit 0; fi
+            echo "release branch moved - retrying ($attempt)"; sleep $((attempt * 5))
+          done
+          exit 1

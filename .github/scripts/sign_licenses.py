@@ -100,6 +100,16 @@ if mode == "sign":
 elif mode == "broadcast":
     lic = load(LIC).get("licenses") or {}
     hdr = {"User-Agent": "Mozilla/5.0", "Content-Type": "text/plain; charset=utf-8"}
+    # שולחים גם לממסר שלנו (relay.json) וגם ל-ntfy.sh, כדי שכל מחשב יקבל בכל ערוץ שזמין לו
+    relays = [u.rstrip("/") for u in (load(os.path.join(rel, "relay.json")).get("relays") or []) if str(u).startswith("https://")]
+    def post(topic, body):
+        ok, last = False, None
+        for base in relays + ["https://ntfy.sh"]:
+            try:
+                urllib.request.urlopen(urllib.request.Request(base + "/" + topic, data=body.encode("utf-8"), method="POST", headers=hdr), timeout=15).read(); ok = True
+            except Exception as e:
+                last = e; print("post warning", base, e)
+        if not ok: raise last
     rels = load(REL)
     for r in releases:
         sym = str(r["sym"])
@@ -109,7 +119,7 @@ elif mode == "broadcast":
         room = "ic274_%s_commands_%d" % (sym, int(time.time() // 600))
         pkt = "ICAD_PKT:" + json.dumps({"command": "SEAT_RELEASE", "school_symbol": sym, "blob": blob, "ts": time.time()}, ensure_ascii=False)
         try:
-            urllib.request.urlopen(urllib.request.Request("https://ntfy.sh/" + room, data=pkt.encode("utf-8"), method="POST", headers=hdr), timeout=15).read()
+            post(room, pkt)
         except Exception as e:
             print("broadcast warning", sym, e)
         print("broadcast release", sym)
@@ -120,7 +130,7 @@ elif mode == "broadcast":
         for blob in blobs:
             pkt = "ICAD_PKT:" + json.dumps({"command": "KEY_GRANT", "school_symbol": sym, "blob": blob, "ts": time.time()}, ensure_ascii=False)
             try:
-                urllib.request.urlopen(urllib.request.Request("https://ntfy.sh/" + room, data=pkt.encode("utf-8"), method="POST", headers=hdr), timeout=15).read()
+                post(room, pkt)
             except Exception as e:
                 print("broadcast warning", sym, e)
         print("broadcast grants", sym, len(blobs))
@@ -130,9 +140,9 @@ elif mode == "broadcast":
             continue
         room = "ic274_%s_commands_%d" % (sym, int(time.time() // 600))
         pkt = "ICAD_PKT:" + json.dumps({"command": "LICENSE_TOKEN", "school_symbol": sym, "token": tok, "ts": time.time()}, ensure_ascii=False)
-        for url, body in (("https://ntfy.sh/" + room, pkt), ("https://ntfy.sh/ic280_lic_" + sym, tok)):
+        for topic, body in ((room, pkt), ("ic280_lic_" + sym, tok)):
             try:
-                urllib.request.urlopen(urllib.request.Request(url, data=body.encode("utf-8"), method="POST", headers=hdr), timeout=15).read()
+                post(topic, body)
             except Exception as e:
                 print("broadcast warning", sym, e)
         print("broadcast", sym)
