@@ -1,0 +1,978 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>iCademiA · ניהול רישיונות</title>
+<meta name="robots" content="noindex">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700;800&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;
+ --bg:light-dark(#ffffff,#07130d);--ink:light-dark(#0b0b10,#e8f5ee);--mute:light-dark(#5b6170,#9bb3a6);
+ --line:light-dark(#e4e7ec,#1d3328);--mist:light-dark(#eafaf2,#0d2418);--card:light-dark(#ffffff,#0a1a12);
+ --green:#00a862;--greenInk:light-dark(#00804a,#3ddc97);--amber:light-dark(#b45309,#fbbf24);--amberBg:light-dark(#fef3c7,#2a1f05);
+ --red:light-dark(#c0262d,#ff8a8a);--redBg:light-dark(#fde8e8,#2a0e0e);--grey:light-dark(#6b7280,#9ca3af);--greyBg:light-dark(#f1f3f5,#15231c)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Heebo,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{margin:0;line-height:1.1}
+.num{font-family:"Space Grotesk",Heebo,sans-serif;font-variant-numeric:tabular-nums}
+button,input,select,textarea{font:inherit;color:inherit}
+input,select,textarea{font-size:16px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card);width:100%}
+input:focus-visible,select:focus-visible,textarea:focus-visible,button:focus-visible,a:focus-visible{outline:3px solid var(--green);outline-offset:2px}
+label{display:grid;gap:4px;font-size:14px;font-weight:500;color:var(--mute)}
+button{min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--line);background:var(--card);cursor:pointer;font-weight:500}
+button:hover{border-color:var(--ink)}
+button.pri{background:var(--green);border-color:var(--green);color:#fff;font-weight:700}
+button.warn{color:var(--amber)}button.dng{color:var(--red)}
+button:disabled{opacity:.5;cursor:default}
+a{color:var(--greenInk)}
+.wrap{max-width:1240px;margin:0 auto;padding:0 20px}
+header.top{background:#0b0b10;color:#fff}
+header.top .wrap{display:flex;align-items:center;gap:14px;min-height:64px;flex-wrap:wrap}
+header.top h1{font:700 20px "Space Grotesk",Heebo;letter-spacing:0}
+header.top nav{display:flex;gap:4px;flex-wrap:wrap;margin-inline-start:auto}
+header.top nav a{color:#cfe9db;text-decoration:none;padding:10px 12px;border-radius:8px;font-weight:500}
+header.top nav a[aria-current]{background:#1b2a22;color:#fff}
+.sync{font-size:13px;color:#9bd8b8}
+.band{background:var(--green);color:#fff}
+.band .wrap{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:0;padding-block:26px}
+.kpi{padding:6px 18px;border-inline-start:1px solid #ffffff40}
+.kpi:first-child{border:0;padding-inline-start:0}
+.kpi b{display:block;font:700 44px/1.05 "Space Grotesk",Heebo}
+.kpi span{font-size:14px;opacity:.92}
+main{padding-block:26px 60px}
+.bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:16px}
+.bar input[type=search]{flex:1 1 260px;width:auto}
+.chips{display:flex;gap:6px;flex-wrap:wrap}
+.chips button{min-height:38px;border-radius:999px;font-size:14px}
+.chips button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+table{width:100%;border-collapse:collapse}
+th{font-size:13px;color:var(--mute);font-weight:500;text-align:start;padding:8px 10px;border-bottom:1px solid var(--line)}
+td{padding:12px 10px;border-bottom:1px solid var(--line);vertical-align:middle}
+.mini td{padding:6px 10px}.mini{margin:10px 0}
+tbody tr{cursor:pointer}tbody tr:hover{background:var(--mist)}
+.nm{font-weight:700}.sub{font-size:13px;color:var(--mute)}
+.pill{display:inline-block;padding:3px 10px;border-radius:999px;font-size:13px;font-weight:700;white-space:nowrap}
+.p-active{background:var(--mist);color:var(--greenInk)}.p-paused{background:var(--amberBg);color:var(--amber)}
+.p-cancelled,.p-expired{background:var(--redBg);color:var(--red)}.p-none{background:var(--greyBg);color:var(--grey)}
+.meter{height:8px;background:var(--greyBg);border-radius:9px;overflow:hidden;margin-top:5px;width:120px;max-width:100%}
+.meter i{display:block;height:100%;background:var(--green)}.meter i.over{background:var(--red)}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--grey);margin-inline-end:6px}.dot.on{background:var(--green)}
+.empty{padding:40px;text-align:center;color:var(--mute);border:1px dashed var(--line);border-radius:14px}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:18px}
+.card{border:1px solid var(--line);border-radius:14px;padding:18px;background:var(--card)}
+.card h3{font-size:17px;margin-bottom:12px}
+.form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:12px}
+.form .full{grid-column:1/-1}
+.dhead{background:var(--mist);border-bottom:1px solid var(--line)}
+.dhead .wrap{padding-block:22px;display:grid;gap:14px}
+.dhead h2{font:800 clamp(28px,4vw,44px)/1.05 Heebo}
+.acts{display:flex;gap:8px;flex-wrap:wrap}
+.lic{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:14px}
+.lic div{background:var(--mist);border-radius:10px;padding:10px}
+.lic b{display:block;font:700 clamp(19px,2.2vw,24px) "Space Grotesk",Heebo;white-space:nowrap}
+.lic span{font-size:13px;color:var(--mute)}
+code.tok{display:block;font:13px/1.45 ui-monospace,Consolas,monospace;background:var(--greyBg);padding:10px;border-radius:8px;overflow-wrap:anywhere;direction:ltr;text-align:left;max-height:110px;overflow:auto}
+ul.list{list-style:none;margin:0;padding:0;max-height:340px;overflow:auto}
+ul.list li{padding:8px 0;border-bottom:1px solid var(--line);display:flex;gap:10px;justify-content:space-between;flex-wrap:wrap}
+.login{min-height:100vh;display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr)}
+.login .art{background:var(--green);color:#fff;padding:48px;display:flex;flex-direction:column;justify-content:flex-end;gap:16px}
+.login .art h1{font:800 clamp(34px,5vw,52px)/1.05 Heebo}
+.login .art p{max-width:46ch;font-size:17px;opacity:.95}
+.login form{padding:48px;display:grid;gap:16px;align-content:center;max-width:520px}
+.drop{border:2px dashed var(--line);border-radius:14px;padding:22px;text-align:center;cursor:pointer}
+.drop.ok{border-color:var(--green);background:var(--mist)}
+.err{color:var(--red);font-weight:500}.okc{color:var(--greenInk);font-weight:500}
+.hint{font-size:14px;color:var(--mute)}
+dialog{border:0;border-radius:16px;padding:0;width:min(560px,94vw);background:var(--card);color:var(--ink);box-shadow:0 30px 80px #0006}
+dialog::backdrop{background:#0b0b1099}
+dialog .in{padding:22px;display:grid;gap:14px}
+dialog h3{font-size:22px}
+.toast{position:fixed;bottom:18px;inset-inline-start:18px;background:#0b0b10;color:#fff;padding:12px 16px;border-radius:10px;z-index:9;max-width:90vw;opacity:0;transform:translateY(10px);transition:.2s}
+.toast.show{opacity:1;transform:none}
+.banner{padding:10px 14px;border-radius:10px;margin-bottom:14px;font-weight:500}
+.banner.w{background:var(--amberBg);color:var(--amber)}.banner.e{background:var(--redBg);color:var(--red)}.banner.g{background:var(--mist);color:var(--greenInk)}
+.scroll{overflow-x:auto}
+@media(max-width:800px){.login{grid-template-columns:1fr}.login .art{padding:28px;min-height:38vh}.login form{padding:28px}.kpi{border:0;padding-inline-start:0}.lic{grid-template-columns:1fr 1fr}}
+@media(max-width:600px){table{font-size:14px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:7.5em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7em;margin-inline-start:-7.5em;color:var(--mute);font-size:13px}.stack td:empty{display:none}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div id="app"><p style="padding:40px">טוען…</p></div>
+<dialog id="dlg"><form method="dialog" class="in" id="dlgIn"></form></dialog>
+<div class="toast" id="toast" role="status"></div>
+<script type="module">
+import * as I from "./icad.js";
+
+// ======================= מצב =======================
+const DEF_REPO = "Sahar208/icademia-control";
+// המפתח הציבורי שמוטבע באפליקציות המותקנות (נבדק מתוך TeacherApp בענף release). רק המפתח הפרטי התואם יכול להנפיק רישיונות.
+const SYSTEM_PUB = "c0757b64c78783cab1031d58538be32d9c91a50152bd3d80968ed2188b1cb8e5";
+const DATA_BRANCH = "admin-data", DATA_FILE = "schools_db.v2.enc.json", REL_BRANCH = "release", SIGN_WF = "licenses.yml";
+const DEFAULT_EXPIRY = "2027-06-30", DEFAULT_SEATS = 60;
+const KNOWN = [["313783","בית ספר יסודי ע\"ש יצחק רבין"],["311225","בית ספר גלילות"],["311217","בית ספר בית יהושע"],["384420","בית ספר כנפי נשרים"],["340091","תיכון מקיף נשר"],["313676","רמות יצחק א'"],["344291","חט\"ב עתידים"],["344333","חט\"ב שורשים"]];
+const ST = {nosym:{}, key:null, salt:"", repo:DEF_REPO, token:"", db:{v:1,schools:{}}, sha:null, dirty:false, saving:false, syncMsg:"", keyCheck:null,
+            live:{t:{},s:{},used:{},ovf:{},marked:{}}, filter:"all", q:""};
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const pad = n => String(n).padStart(2,"0");
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`; };
+const addDays = n => { const d = new Date(); d.setDate(d.getDate()+n); return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`; };
+const fmtD = iso => iso ? iso.split("-").reverse().join("/") : "—";
+const fmtTs = ts => { if (!ts) return "—"; const d = new Date(ts); return `${pad(d.getDate())}/${pad(d.getMonth()+1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const ls = { get:k=>{try{return localStorage.getItem(k)}catch(e){return null}}, set:(k,v)=>{try{v==null?localStorage.removeItem(k):localStorage.setItem(k,v)}catch(e){}} };
+const ss = { get:k=>{try{return sessionStorage.getItem(k)}catch(e){return null}}, set:(k,v)=>{try{v==null?sessionStorage.removeItem(k):sessionStorage.setItem(k,v)}catch(e){}} };
+
+function toast(msg){ const t=$("#toast"); t.textContent=msg; t.classList.add("show"); clearTimeout(toast.h); toast.h=setTimeout(()=>t.classList.remove("show"),3800); }
+
+// ======================= GitHub =======================
+async function gh(path, opt = {}) {
+  const h = { Accept: "application/vnd.github+json" };
+  if (ST.token) h.Authorization = "Bearer " + ST.token;
+  if (opt.body) h["Content-Type"] = "application/json";
+  const r = await fetch(`https://api.github.com/repos/${ST.repo}` + (path ? "/" + path : ""), { method: opt.method || "GET", headers: h, body: opt.body ? JSON.stringify(opt.body) : undefined });
+  if (opt.raw) return r;
+  if (!r.ok) { const e = new Error(`GitHub ${r.status}`); e.status = r.status; try { e.detail = (await r.json()).message; } catch(_){} throw e; }
+  return r.status === 204 ? null : r.json();
+}
+const b64utf = s => I.b64(I.utf8(s));
+const unb64utf = s => I.unutf8(I.unb64(s.replace(/\s/g,"")));
+
+// קריאת קובץ מ-GitHub. "אין קובץ" (null) מוחזר רק כשבטוח שהוא לא קיים: רשתות עם סינון תוכן
+// חוסמות לפעמים את הקריאה ומחזירות 404, ואז אסור לחשוב שזו כניסה ראשונה. מנסים עוד שתי דרכים לקרוא.
+function netBlocked(st) {
+  const e = new Error("הרשת שאתה מחובר אליה חוסמת את קריאת הנתונים מ-GitHub (כנראה מסנן תוכן). התיקים שלך שמורים ולא נפגעו. התחבר מרשת אחרת או דרך נקודה חמה בטלפון.");
+  e.status = "blocked"; e.http = st; return e;
+}
+async function ghGetFile(branch, path) {
+  const bust = `_=${Date.now()}`;
+  const r = await gh(`contents/${path}?ref=${branch}&${bust}`, { raw: true });
+  if (r.ok) { try { const j = await r.json(); if (j.encoding === "base64" && typeof j.content === "string") return { sha: j.sha, text: unb64utf(j.content) }; } catch (_) {} }
+  else if (r.status !== 404) { const e = new Error("GitHub " + r.status); e.status = r.status; throw e; }
+  // 404 או תשובה משובשת: בודקים ברשימת הקבצים של הענף אם הקובץ קיים
+  let t = null; try { t = await gh(`git/trees/${branch}?${bust}`, { raw: true }); } catch (_) {}
+  if (t && t.status === 404 && r.status === 404) {
+    let names = null; try { names = (await gh(`branches?per_page=100&${bust}`)).map(b => b.name); } catch (_) {}
+    if (names && !names.includes(branch)) return null;             // הענף באמת לא קיים
+    throw netBlocked(404);
+  }
+  if (!t || !t.ok) throw netBlocked(t ? t.status : r.status);
+  const ent = ((await t.json()).tree || []).find(x => x.path === path);
+  if (!ent) { if (r.status === 404) return null; throw netBlocked(r.status); }
+  try { const b = await gh(`git/blobs/${ent.sha}?${bust}`); if (typeof b.content === "string") return { sha: ent.sha, text: unb64utf(b.content) }; } catch (_) {}
+  try { const raw = await fetch(`https://raw.githubusercontent.com/${ST.repo}/${branch}/${path}?${bust}`); if (raw.ok) return { sha: ent.sha, text: await raw.text() }; } catch (_) {}
+  throw netBlocked(r.status);
+}
+async function ensureDataBranch() {
+  const r = await gh(`git/ref/heads/${DATA_BRANCH}`, { raw: true });
+  if (r.ok) return;
+  const tree = await gh("git/trees", { method: "POST", body: { tree: [{ path: "README.md", mode: "100644", type: "blob",
+    content: "# iCademiA admin data\nמסד הנתונים של אדמין הרשת, מוצפן (AES-256-GCM) במפתח שנגזר מ-keys.json. בלי המפתח אי אפשר לקרוא אותו.\n" }] } });
+  const c = await gh("git/commits", { method: "POST", body: { message: "admin data branch", tree: tree.sha, parents: [] } });
+  await gh("git/refs", { method: "POST", body: { ref: `refs/heads/${DATA_BRANCH}`, sha: c.sha } });
+}
+async function ghPutFile(branch, path, text, sha, message) {
+  const body = { message, content: b64utf(text), branch }; if (sha) body.sha = sha;
+  return gh(`contents/${path}`, { method: "PUT", body });
+}
+
+// ======================= מסד נתונים =======================
+function norm(s, sym) {
+  s.symbol = s.symbol || sym; s.name = s.name || `מוסד ${sym}`;
+  if (!s.status) s.status = s.active === false ? "paused" : "active";
+  delete s.active; s.seats = +(s.seats ?? s.quota ?? DEFAULT_SEATS); delete s.quota;
+  s.expiry = s.expiry || DEFAULT_EXPIRY; s.serial = +(s.serial || 0); s.token = s.token || ""; s.code = s.code || "";
+  for (const k of ["reg_teachers","reg_students","history","notes"]) if (!Array.isArray(s[k])) s[k] = [];
+  s.seen = s.seen || {}; s.tnames = s.tnames || {}; s.released = s.released || {}; s.first = s.first || {}; s.usage = s.usage || {}; s.tkeys = s.tkeys || {}; s.approved = s.approved || {}; s.contact = s.contact || {}; s.updated = s.updated || 0; s.created = s.created || Date.now();
+  return s;
+}
+function mergeDb(remote, local) {
+  const out = { v: 1, schools: {} };
+  const keys = new Set([...Object.keys(remote.schools || {}), ...Object.keys(local.schools || {})]);
+  for (const k of keys) {
+    const a = remote.schools?.[k], b = local.schools?.[k];
+    if (!a || !b) { out.schools[k] = norm(structuredClone(a || b), k); continue; }
+    const win = structuredClone((b.updated || 0) >= (a.updated || 0) ? b : a), lose = win === b ? a : b;
+    if ((lose.serial || 0) > (win.serial || 0)) Object.assign(win, { serial: lose.serial, token: lose.token, code: lose.code, seats: lose.seats, expiry: lose.expiry, status: lose.status });
+    const hk = h => h.ts + "|" + h.action + "|" + (h.serial || h.text || "");
+    const uni = (x, y) => { const m = new Map(); for (const h of [...(x||[]), ...(y||[])]) m.set(hk(h), h); return [...m.values()].sort((p, q) => p.ts - q.ts); };
+    win.history = uni(a.history, b.history); win.notes = uni(a.notes, b.notes);
+    win.reg_teachers = [...new Set([...(a.reg_teachers||[]), ...(b.reg_teachers||[])])];
+    win.reg_students = [...new Set([...(a.reg_students||[]), ...(b.reg_students||[])])];
+    win.seen = Object.assign({}, a.seen, b.seen);
+    win.tnames = Object.assign({}, a.tnames); for (const [c, v] of Object.entries(b.tnames || {})) if (!(win.tnames[c]?.ts > v.ts)) win.tnames[c] = v;
+    win.released = Object.assign({}, a.released); for (const [c, t] of Object.entries(b.released || {})) win.released[c] = Math.max(win.released[c] || 0, t);
+    win.first = Object.assign({}, a.first); for (const [c, t] of Object.entries(b.first || {})) win.first[c] = Math.min(win.first[c] || Infinity, t);
+    win.usage = structuredClone(a.usage || {}); for (const [c, u] of Object.entries(b.usage || {})) { const w = (win.usage[c] ||= { days: {} });
+      for (const [d, r] of Object.entries(u.days || {})) if (!w.days[d] || (r.m || 0) >= (w.days[d].m || 0)) w.days[d] = r; }
+    win.tkeys = Object.assign({}, a.tkeys); for (const [c, v] of Object.entries(b.tkeys || {})) if (!(win.tkeys[c]?.ts > v.ts)) win.tkeys[c] = v;
+    { const ka = a.ckeyTs || 0, kb = b.ckeyTs || 0, src = kb >= ka ? b : a; win.ckey = src.ckey; win.ckeyPrev = src.ckeyPrev; win.ckeyTs = src.ckeyTs; win.ckeyKid = src.ckeyKid; win.approved = Object.assign({}, src.approved); }
+    win.grantPending = (a.grantPending?.ts || 0) > (b.grantPending?.ts || 0) ? a.grantPending : b.grantPending;
+    win.relPending = (a.relPending?.ts || 0) > (b.relPending?.ts || 0) ? a.relPending : b.relPending;
+    // מחשב ששוחרר ע"י האדמין לא חוזר לרשימה, אלא אם נראה שוב אחרי השחרור
+    win.reg_teachers = win.reg_teachers.filter(c => !(win.released["T:" + c] >= (win.seen[c] || 0)));
+    win.reg_students = win.reg_students.filter(c => !(win.released[c] >= (win.seen[c] || 0)));
+    win.lastReport = (a.lastReport?.ts || 0) > (b.lastReport?.ts || 0) ? a.lastReport : b.lastReport;
+    out.schools[k] = norm(win, k);
+  }
+  return out;
+}
+async function cacheLocal() { try { ls.set("icad_db_cache2", JSON.stringify(await I.sealWith(ST.key, ST.salt, ST.db))); } catch(e){} }
+
+async function loadDb(remoteFile) {
+  let local = null;
+  try { const c = JSON.parse(ls.get("icad_db_cache2") || "null"); if (c && c.salt === ST.salt) local = await I.openWith(ST.key, c); } catch(e) { local = null; }
+  let remote = null;
+  if (remoteFile) { ST.sha = remoteFile.sha; remote = await I.openWith(ST.key, JSON.parse(remoteFile.text)); }
+  ST.syncMsg = remoteFile ? "מסונכרן עם GitHub" : "מאגר חדש";
+  ST.db = remote && local ? mergeDb(remote, local) : (remote || local || { v: 1, schools: {} });
+  for (const [k, s] of Object.entries(ST.db.schools)) norm(s, k);
+  await importFromLicensesJson();
+  if (!remote || (local && JSON.stringify(remote) !== JSON.stringify(ST.db))) markDirty();
+}
+
+async function importFromLicensesJson() {
+  // רישיונות שהונפקו מהאדמין השולחני (licenses.json בענף release) נכנסים אוטומטית לתיקים
+  try {
+    const f = await ghGetFile(REL_BRANCH, "licenses.json"); if (!f || !f.text.trim()) return;
+    const toks = Object.values(JSON.parse(f.text).licenses || {});
+    let n = 0;
+    for (const tok of toks) {
+      const p = await I.parseToken(tok, SYSTEM_PUB); if (!p) continue;
+      const sym = String(p.sym), s = ST.db.schools[sym];
+      if (s && (s.serial || 0) >= p.serial) continue;
+      const t = s || norm({ symbol: sym, name: p.school || nameOf(sym) || `מוסד ${sym}` }, sym);
+      Object.assign(t, { seats: p.seats, expiry: p.expires, serial: p.serial, token: tok, code: "", status: p.revoked ? (t.status === "cancelled" ? "cancelled" : "paused") : "active", updated: Date.now() });
+      if (p.school) t.name = p.school;
+      t.history.push({ ts: Date.now(), action: "sync", serial: p.serial, seats: p.seats, expiry: p.expires, status: t.status, text: "נקלט מ-licenses.json" });
+      ST.db.schools[sym] = t; n++;
+    }
+    try { const c = await ghGetFile(REL_BRANCH, "license_codes.json"); const codes = c ? JSON.parse(c.text) : {};
+      for (const [sym, v] of Object.entries(codes)) { const s = ST.db.schools[sym]; if (s && v.serial === s.serial && v.code && s.code !== v.code) { s.code = v.code; n++; } } } catch (e) {}
+    if (n) { markDirty(); toast(`נקלטו ${n} רישיונות מ-GitHub`); }
+  } catch (e) {}
+}
+const nameOf = sym => (KNOWN.find(k => k[0] === sym) || [])[1];
+
+function markDirty() { ST.dirty = true; cacheLocal(); clearTimeout(markDirty.h); markDirty.h = setTimeout(saveDb, 1500); paintSync(); }
+async function saveDb(retry = true) {
+  if (!ST.dirty || ST.saving) return;
+  ST.saving = true; ST.syncMsg = "שומר…"; paintSync();
+  try {
+    await ensureDataBranch();
+    const env = await I.sealWith(ST.key, ST.salt, ST.db);
+    const res = await ghPutFile(DATA_BRANCH, DATA_FILE, JSON.stringify(env), ST.sha, "update admin data");
+    ST.sha = res.content.sha; ST.dirty = false; ST.syncMsg = "נשמר ב-GitHub " + fmtTs(Date.now()).slice(-5);
+  } catch (e) {
+    if (retry && (e.status === 409 || e.status === 422)) {
+      try { const f = await ghGetFile(DATA_BRANCH, DATA_FILE); if (f) { ST.sha = f.sha; ST.db = mergeDb(await I.openWith(ST.key, JSON.parse(f.text)), ST.db); } } catch(_) {}
+      ST.saving = false; return saveDb(false);
+    }
+    ST.syncMsg = "⚠️ השמירה נכשלה: " + (e.detail || e.status || e.message) + " (נשמר במכשיר)";
+  }
+  ST.saving = false; paintSync();
+}
+
+// ======================= רישיונות =======================
+const isValid = s => s.token && s.status === "active" && s.expiry >= today() && s.seats > 0;
+function statusOf(s) {
+  if (s.status === "cancelled") return ["cancelled", "מבוטל"];
+  if (s.status === "paused") return ["paused", "מושהה"];
+  if (!s.token) return ["none", "ניסיון בלבד"];
+  if (s.expiry < today()) return ["expired", "פג תוקף"];
+  if (s.seats <= 0) return ["expired", "אין מושבים"];
+  return ["active", "פעיל"];
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const ACT = { issue: "הנפקת רישיון", update: "עדכון רישיון", pause: "השהיה", resume: "חידוש", cancel: "ביטול", restore: "שחזור" };
+// כל הנפקה / שינוי נחתמים ב-GitHub Actions (הסוד ICAD_SEED). הדפדפן לא מחזיק שום מפתח.
+async function issue(sym, chg, action, text) {
+  const s = ST.db.schools[sym];
+  if (s.pending && !s.pending.error) { toast("יש כבר בקשה בתהליך לבית הספר הזה"); return false; }
+  const prev = { seats: s.seats, expiry: s.expiry, status: s.status };
+  Object.assign(s, chg);
+  const rid = "w" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  s.pending = { rid, action, prev, text: text || "", ts: Date.now(), want: { seats: +s.seats, expires: s.expiry, revoked: s.status !== "active" } };
+  s.updated = Date.now(); markDirty(); render();
+  const ops = [{ sym, school: s.name, seats: +s.seats, expires: s.expiry, revoked: s.status !== "active" }];
+  try {
+    await gh(`actions/workflows/${SIGN_WF}/dispatches`, { method: "POST", body: { ref: "main", inputs: { request: JSON.stringify({ id: rid, ops }) } } });
+  } catch (e) {
+    s.pending.error = e.status === 403 || e.status === 404
+      ? "לטוקן אין הרשאה להפעיל את החתימה. צריך טוקן עם Actions: Read and write ו-Contents: Read and write."
+      : "שליחת הבקשה ל-GitHub נכשלה (" + (e.detail || e.status || e.message) + ")";
+    markDirty(); render(); toast(s.pending.error); return false;
+  }
+  return waitSigned(sym);
+}
+
+async function waitSigned(sym) {
+  const s = ST.db.schools[sym], P = s.pending; if (!P) return;
+  const deadline = P.ts + 8 * 60000;
+  while (Date.now() < deadline) {
+    await sleep(6000);
+    if (s.pending !== P) return;
+    try {
+      const c = await ghGetFile(REL_BRANCH, "license_codes.json");
+      const e = c ? (JSON.parse(c.text)[sym] || {}) : {};
+      if (e.req === P.rid) {
+        const lic = JSON.parse((await ghGetFile(REL_BRANCH, "licenses.json")).text).licenses || {};
+        const p = await I.parseToken(lic[sym], SYSTEM_PUB);
+        const ok = p && p.serial === e.serial && String(p.sym) === sym && p.seats === P.want.seats && p.expires === P.want.expires && p.revoked === P.want.revoked
+                   && (!e.code || (await I.parseToken(e.code, SYSTEM_PUB))?.serial === e.serial);
+        if (!ok) { P.error = "הרישיון שחזר מ-GitHub לא עבר אימות. לא נשמר."; break; }
+        Object.assign(s, { token: lic[sym], code: e.code || "", serial: p.serial, updated: Date.now() });
+        s.history.push({ ts: Date.now(), action: P.action, serial: p.serial, seats: p.seats, expiry: p.expires, status: s.status, text: P.text });
+        delete s.pending; markDirty(); (document.activeElement?.matches("input,textarea,select") || document.querySelector("dialog[open]") ? 0 : render(true));
+        toast(`${ACT[P.action] || "הרישיון"} של ${s.name}: נחתם, נבדק ושודר למורים`); return true;
+      }
+      const runs = await gh(`actions/workflows/${SIGN_WF}/runs?per_page=15&event=workflow_dispatch&_=${Date.now()}`);
+      const run = (runs.workflow_runs || []).find(r => (r.display_title || r.name || "").includes(P.rid));
+      if (run && run.status === "completed" && run.conclusion !== "success") { P.error = "החתימה ב-GitHub נכשלה"; P.run = run.html_url; break; }
+    } catch (err) {}
+  }
+  if (!P.error) P.error = "לא התקבלה תשובה מ-GitHub בזמן";
+  markDirty(); (document.activeElement?.matches("input,textarea,select") || document.querySelector("dialog[open]") ? 0 : render(true)); toast(P.error); return false;
+}
+async function retryPending(sym) {
+  const s = ST.db.schools[sym], P = s.pending; if (!P) return;
+  delete s.pending;
+  const r = issue(sym, { seats: P.want.seats, expiry: P.want.expires }, P.action, P.text);
+  if (s.pending) s.pending.prev = P.prev;
+  return r;
+}
+
+// שחרור מושבים: רק האדמין. נחתם ב-GitHub Actions (ICAD_SEED) ונכתב ל-seat_releases.json, כך שאי אפשר לזייף שחרור.
+// key: "T:<מחשב>" למחשב מורה, שם המחשב לתלמיד (כמו ברשימת המושבים של תוכנת המורה).
+// אישור מורים: מפתח הענן של בית הספר נעטף בדפדפן למפתח של כל מורה, ונחתם ב-GitHub Actions (key_grants.json).
+// rotate = מפתח חדש (ביטול אישור של מורה): נשלח לכל המורים המאושרים חוץ ממנו.
+async function grantKeys(sym, comps, opt = {}) {
+  const s = ST.db.schools[sym]; if (!s) return;
+  if (s.grantPending && !s.grantPending.error) { toast("יש כבר אישור בתהליך לבית הספר הזה"); return; }
+  const targets = comps.filter(c => /^[0-9a-f]{64}$/.test(s.tkeys[c]?.pub || ""));
+  if (!targets.length && !opt.revoked) { toast("למחשב הזה עוד אין מפתח הצפנה. הוא יופיע אחרי שתוכנת המורה תתעדכן לגרסה החדשה."); return; }
+  const fresh = opt.rotate || !s.ckey, K = fresh ? I.randBytes(32) : I.hex2b(s.ckey);
+  const rid = "k" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  s.grantPending = { rid, comps: targets, ts: Date.now(), why: opt.why || "", newKey: fresh ? I.b2hex(K) : null, rotate: !!opt.rotate, revoked: opt.revoked || null, pubs: Object.fromEntries(targets.map(c => [c, s.tkeys[c].pub])) };
+  s.updated = Date.now(); markDirty(); await saveDb();           // המפתח החדש נשמר בתיק המוצפן לפני שהוא נשלח
+  if (opt.revoked && !targets.length) return finishGrant(s, s.grantPending);
+  const grants = [];
+  for (const c of targets) grants.push({ sym, ...(await I.wrapForTeacher(K, s.tkeys[c].pub)) });
+  try {
+    await gh(`actions/workflows/${SIGN_WF}/dispatches`, { method: "POST", body: { ref: "main", inputs: { request: JSON.stringify({ id: rid, ops: [], grants }) } } });
+  } catch (e) {
+    s.grantPending.error = e.status === 403 || e.status === 404 ? "לטוקן אין הרשאה להפעיל את החתימה (Actions: Read and write)." : "שליחת הבקשה ל-GitHub נכשלה (" + (e.detail || e.status || e.message) + ")";
+    markDirty(); render(); toast(s.grantPending.error); return;
+  }
+  const P = s.grantPending, deadline = P.ts + 8 * 60000, kid = await I.keyId(K);
+  while (Date.now() < deadline) {
+    await sleep(6000);
+    if (s.grantPending !== P) return;
+    try {
+      const f = await ghGetFile(REL_BRANCH, "key_grants.json");
+      const mine = (f ? (JSON.parse(f.text)[sym] || []) : []).filter(b => b.payload?.includes(`"req":"${P.rid}"`));
+      if (mine.length >= targets.length) {
+        for (const b of mine) { const p = await I.openBlob(b, SYSTEM_PUB); if (!p || p.kind !== "key_grant" || p.kid !== kid || String(p.sym) !== sym) { P.error = "האישור שחזר מ-GitHub לא עבר אימות"; break; } }
+        if (!P.error) return finishGrant(s, P);
+        break;
+      }
+      const runs = await gh(`actions/workflows/${SIGN_WF}/runs?per_page=15&event=workflow_dispatch&_=${Date.now()}`);
+      const run = (runs.workflow_runs || []).find(r => (r.display_title || r.name || "").includes(P.rid));
+      if (run && run.status === "completed" && run.conclusion !== "success") { P.error = "החתימה ב-GitHub נכשלה"; P.run = run.html_url; break; }
+    } catch (err) {}
+  }
+  if (!P.error) P.error = "לא התקבלה תשובה מ-GitHub בזמן";
+  markDirty(); render(true); toast(P.error);
+}
+async function finishGrant(s, P) {
+  if (P.newKey) { if (s.ckey) s.ckeyPrev = s.ckey; s.ckey = P.newKey; s.ckeyTs = Date.now(); }
+  s.ckeyKid = s.ckey ? await I.keyId(I.hex2b(s.ckey)) : "";
+  if (P.rotate) s.approved = {};
+  for (const c of P.comps) s.approved[c] = P.pubs[c];
+  if (P.revoked) delete s.approved[P.revoked];
+  const nm = c => s.tnames[c]?.n || c;
+  s.history.push({ ts: Date.now(), action: P.revoked ? "revoke" : "approve", text: (P.revoked ? "בוטל אישור: " + nm(P.revoked) + ". מפתח חדש נשלח ל: " : "") + (P.comps.map(nm).join(", ") || "—") + (P.why ? " · " + P.why : "") });
+  delete s.grantPending; s.updated = Date.now(); markDirty();
+  (document.activeElement?.matches("input,textarea,select") || document.querySelector("dialog[open]") ? 0 : render(true));
+  toast(P.revoked ? "האישור בוטל והמפתח הוחלף" : `אושרו ${P.comps.length} מורים. המפתח יגיע אליהם תוך כמה דקות.`);
+}
+
+async function releaseSeats(sym, keys, why) {
+  const s = ST.db.schools[sym]; if (!s || !keys.length) return;
+  if (s.relPending && !s.relPending.error) { toast("יש כבר שחרור בתהליך לבית הספר הזה"); return; }
+  const rid = "r" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  s.relPending = { rid, keys, why: why || "", ts: Date.now() }; s.updated = Date.now(); markDirty(); render();
+  try {
+    await gh(`actions/workflows/${SIGN_WF}/dispatches`, { method: "POST", body: { ref: "main", inputs: { request: JSON.stringify({ id: rid, ops: [], releases: [{ sym, comps: keys }] }) } } });
+  } catch (e) {
+    s.relPending.error = e.status === 403 || e.status === 404 ? "לטוקן אין הרשאה להפעיל את החתימה (Actions: Read and write)." : "שליחת הבקשה ל-GitHub נכשלה (" + (e.detail || e.status || e.message) + ")";
+    markDirty(); render(); toast(s.relPending.error); return;
+  }
+  const P = s.relPending, deadline = P.ts + 8 * 60000;
+  while (Date.now() < deadline) {
+    await sleep(6000);
+    if (s.relPending !== P) return;
+    try {
+      const f = await ghGetFile(REL_BRANCH, "seat_releases.json");
+      const lst = f ? (JSON.parse(f.text)[sym] || []) : [];
+      for (const b of lst) {
+        let p; try { p = JSON.parse(b.payload); } catch (_) { continue; }
+        if (p.req !== P.rid) continue;
+        if (!(await I.openBlob(b, SYSTEM_PUB)) || p.kind !== "seat_release" || String(p.sym) !== sym || JSON.stringify(p.comps) !== JSON.stringify(P.keys)) { P.error = "השחרור שחזר מ-GitHub לא עבר אימות"; break; }
+        const at = p.ts * 1000;
+        for (const k of P.keys) {
+          s.released[k] = Math.max(s.released[k] || 0, at);
+          const c = k.startsWith("T:") ? k.slice(2) : k, list = k.startsWith("T:") ? "reg_teachers" : "reg_students";
+          if (!(s.seen[c] > at)) s[list] = s[list].filter(x => x !== c);
+        }
+        s.history.push({ ts: Date.now(), action: "release", text: P.keys.map(k => k.startsWith("T:") ? "מורה " + k.slice(2) : k).join(", ") + (P.why ? " · " + P.why : "") });
+        delete s.relPending; s.updated = Date.now(); markDirty();
+        (document.activeElement?.matches("input,textarea,select") || document.querySelector("dialog[open]") ? 0 : render(true));
+        toast(`שוחררו ${P.keys.length} מושבים ב${s.name}. המורה יעדכן תוך דקות.`); return;
+      }
+      if (P.error) break;
+      const runs = await gh(`actions/workflows/${SIGN_WF}/runs?per_page=15&event=workflow_dispatch&_=${Date.now()}`);
+      const run = (runs.workflow_runs || []).find(r => (r.display_title || r.name || "").includes(P.rid));
+      if (run && run.status === "completed" && run.conclusion !== "success") { P.error = "החתימה ב-GitHub נכשלה"; P.run = run.html_url; break; }
+    } catch (err) {}
+  }
+  if (!P.error) P.error = "לא התקבלה תשובה מ-GitHub בזמן";
+  markDirty(); render(true); toast(P.error);
+}
+
+const PLAIN = { "Content-Type": "text/plain; charset=utf-8" };
+const wrapPkt = o => "ICAD_PKT:" + JSON.stringify(o);
+async function ntfyPost(topic, body) { try { await fetch("https://ntfy.sh/" + topic, { method: "POST", body, headers: PLAIN }); return true; } catch (e) { return false; } }
+async function broadcast(sym) {
+  const s = ST.db.schools[sym]; if (!s?.token) return;
+  const a = await ntfyPost(I.cloudRoom(sym, "commands"), wrapPkt({ command: "LICENSE_TOKEN", school_symbol: sym, token: s.token, ts: Date.now() / 1000 }));
+  const b = await ntfyPost("ic280_lic_" + sym, s.token);
+  return a && b;
+}
+async function otaCheck(sym) {
+  const pkt = { ota_id: "ota-" + Date.now(), command: "OTA_UPDATE", target_role: "both", targets: "ALL", school_symbol: sym || null, ts: Date.now() / 1000 };
+  const syms = sym ? [sym] : Object.keys(ST.db.schools).filter(k => ST.db.schools[k].status !== "cancelled");
+  await Promise.all(syms.map(k => ntfyPost(I.cloudRoom(k, "commands"), wrapPkt(pkt))));
+  toast("בקשת בדיקת עדכון נשלחה ל-" + syms.length + " בתי ספר");
+}
+// ======================= ניטור חי (ntfy) =======================
+// ts = זמן ההודעה בענן; hist = נתון היסטורי (לא "מחובר עכשיו")
+function handlePkt(d, ts = Date.now(), hist = false) {
+  if (!d?.computer) return;
+  const sym = String(d.school_symbol || ""), s = ST.db.schools[sym], L = ST.live, comp = d.computer;
+  if (!sym) { const o = ST.nosym[comp]; if (!o || o.ts < ts) ST.nosym[comp] = { ts, role: d.role === "teacher" ? "מורה" : "תלמיד", school: d.school_name || "" }; return; }
+  const reg = (c, role) => { if (!s) return; const k = role === "teacher" ? "reg_teachers" : "reg_students";
+    if (s.released[(role === "teacher" ? "T:" : "") + c] >= ts) return;      // דיווח ישן ממחשב שהאדמין שחרר
+    if (!s[k].includes(c)) { s[k].push(c); ST.liveDirty = true; } if (!(s.seen[c] >= ts)) s.seen[c] = ts; if (!(s.first[c] <= ts)) s.first[c] = ts; };
+  if (d.role === "teacher" && d.type === "usage") {         // דוח שימוש יומי מתוכנת המורה
+    if (!s) return; reg(comp, "teacher"); const u = (s.usage[comp] ||= { days: {} });
+    for (const [day, r] of Object.entries(d.days || {})) if (/^\d{4}-\d\d-\d\d$/.test(day) && !((u.days[day]?.m || 0) > (+r.m || 0))) u.days[day] = { m: +r.m || 0, s: +r.s || 0, c: r.c || {} };
+    for (const day of Object.keys(u.days).sort().slice(0, -120)) delete u.days[day];
+    ST.liveDirty = true; return;
+  }
+  if (d.role === "teacher" && d.type === "seats") {         // רשימת המושבים של המורה, עם זמן התחברות ראשון ואחרון
+    if (!s) return; reg(comp, "teacher");
+    for (const [key, v] of Object.entries(d.seats || {})) {
+      const isT = key.startsWith("T:"), c = isT ? key.slice(2) : key, f = Math.min(Date.now(), (+v?.[0] || 0) * 1000), l = Math.min(Date.now(), (+v?.[1] || 0) * 1000);
+      if (!c || !f || s.released[key] >= f) continue;      // מושב שנתפס לפני שחרור – המורה עוד לא קיבל את השחרור
+      const list = isT ? "reg_teachers" : "reg_students";
+      if (!s[list].includes(c)) { s[list].push(c); ST.liveDirty = true; }
+      if (!(s.first[c] <= f)) { s.first[c] = f; ST.liveDirty = true; } if (!(s.seen[c] >= l)) s.seen[c] = l;
+    }
+    return;
+  }
+  if (d.role === "teacher") {
+    reg(comp, "teacher");
+    if (s && /^[0-9a-f]{64}$/.test(d.tpub || "")) { const o = s.tkeys[comp];         // מפתח ההצפנה של מחשב המורה (לאישור)
+      if (!o || ts > o.ts) { if (!o || o.pub !== d.tpub || o.kid !== String(d.kid || "")) ST.liveDirty = true; s.tkeys[comp] = { pub: d.tpub, kid: String(d.kid || ""), ts }; } }
+    const tn = String(d.teacher_name || "").trim().slice(0, 60);
+    if (s && tn && !(s.tnames[comp]?.ts >= ts)) { if (s.tnames[comp]?.n !== tn) ST.liveDirty = true; s.tnames[comp] = { n: tn, ts }; }
+    for (const c of d.connected_students || []) { reg(c, "student"); if (!hist) (L.s[sym] ||= {})[c] = ts; }
+    for (const c of d.seat_list || []) if (c && !String(c).startsWith("T:") && c !== comp && !(s?.reg_teachers.includes(c))) reg(c, "student");
+    if (s && "lic_serial" in d && !(s.lastReport?.ts >= ts)) {
+      s.lastReport = { ts, comp, id: String(d.lic_id || ""), serial: +d.lic_serial || 0, seats: +d.lic_seats || 0, used: +d.lic_used || 0,
+                       expires: String(d.lic_expires || ""), overflow: +d.lic_overflow || 0, students: (d.connected_students || []).length, ver: String(d.version || "") };
+      ST.liveDirty = true;
+    }
+    if (!hist) {
+      (L.t[sym] ||= {})[comp] = ts;
+      if ("lic_used" in d) (L.used[sym] ||= {})[comp] = [+d.lic_used || 0, ts];
+      if ("lic_overflow" in d) (L.ovf[sym] ||= {})[comp] = [+d.lic_overflow || 0, ts];
+    }
+  } else if (d.role === "student" || d.type === "telemetry") {
+    reg(comp, "student");
+    if (!hist) { (L.s[sym] ||= {})[comp] = ts; if (d.lic_mark && String(d.lic_mark.sym) === sym) (L.marked[sym] ||= {})[comp] = ts; }
+  }
+}
+const attBudget = { n: 150 };       // כמה קבצים מצורפים מותר לקרוא (מתמלא מחדש בכל סבב חי)
+// מצב החיבור לענן (ntfy.sh): רשתות עם סינון חוסמות אותו לפעמים, ואז לא רואים אף מחשב
+const NET = { ok: 0, fail: 0, err: "" };
+async function pollRoom(room, since, hist, K) {
+  let r;
+  try { r = await fetch(`https://ntfy.sh/${room}/json?poll=1&since=${since}`); if (!r.ok) throw new Error("HTTP " + r.status); NET.ok = Date.now(); }
+  catch (e) { NET.fail = Date.now(); NET.err = String(e.message || e).slice(0, 60); throw e; }
+  for (const ln of (await r.text()).split("\n")) {
+    if (!ln.trim()) continue; const ev = JSON.parse(ln);
+    if (!hist) { if (ev.id && seenIds.has(ev.id)) continue; seenIds.add(ev.id); }
+    let m = (ev.message || "").trim();
+    // גרסאות קודמות שלחו דיווח גדול מ-4KB, והענן שמר אותו כקובץ מצורף: קוראים את הקובץ (במגבלה, כדי לא להעמיס)
+    if (ev.attachment?.url && !m.startsWith("ICAD_PKT:") && !m.startsWith("{") && attBudget.n > 0 && /^https:\/\/ntfy\.sh\//.test(ev.attachment.url) && (ev.attachment.size || 0) < 200000) {
+      attBudget.n--; try { const a = await fetch(ev.attachment.url); if (a.ok) m = (await a.text()).trim(); } catch (_) {}
+    }
+    if (m.startsWith("ICAD_PKT:")) m = m.slice(9).trim();
+    if (K) { if (!m.startsWith("ICAD_ENC:")) continue; m = (await I.openSealed(K, m, room)) || ""; }   // חדר סודי: רק הודעות מוצפנות ומאומתות
+    if (m.startsWith("{")) try { handlePkt(JSON.parse(m), hist ? (ev.time || 0) * 1000 : Math.min(Date.now(), (ev.time || Infinity) * 1000), hist); } catch (_) {}
+  }
+}
+// מפתחות הענן של בית ספר (הנוכחי והקודם, למקרה של החלפת מפתח)
+const schoolKeys = s => [s?.ckey, s?.ckeyPrev].filter(Boolean).map(h => I.hex2b(h));
+// היסטוריה: הענן שומר את הדיווחים כ-12 שעות. דוגמים את 20 השניות האחרונות של כל חלון של 10 דקות.
+const backfilled = new Set();
+async function backfill(syms) {
+  syms = syms.filter(x => !backfilled.has(x)); syms.forEach(x => backfilled.add(x));
+  const jobs = [], w0 = Math.floor(Date.now() / 600000);
+  for (const sym of syms) for (let back = 1; back <= 72; back++) { jobs.push([sym, w0 - back, null]); for (const K of schoolKeys(ST.db.schools[sym])) jobs.push([sym, w0 - back, K]); }
+  const run = async () => { for (let j; (j = jobs.shift());) { const [sym, w, K] = j;
+    try { await pollRoom(K ? await I.secretRoom(K, sym, "telemetry", w) : `ic274_${sym}_telemetry_${w}`, (w + 1) * 600 - 25, true, K); } catch (e) {} } };
+  await Promise.all(Array.from({ length: 6 }, run));
+  if (ST.liveDirty) { ST.liveDirty = false; markDirty(); }
+  render(true);
+}
+const alive = (o, ms = 35000) => Object.entries(o || {}).filter(([, t]) => Date.now() - t < ms).map(([k]) => k);
+// כלל: כל מחשב (מורה או תלמיד) שהתחבר פעם אחת לבית הספר נגרע מהרישיון, גם כשהוא כבוי
+function usedSeats(sym) {
+  const s = ST.db.schools[sym]; if (!s) return 0;
+  return new Set([...s.reg_teachers, ...s.reg_students]).size;
+}
+const overflow = sym => Math.max(0, ...Object.values(ST.live.ovf[sym] || {}).filter(([, t]) => Date.now() - t < 120000).map(([v]) => v));
+const seenIds = new Set();
+async function pollLoop() {
+  for (;;) {
+    attBudget.n = Math.max(attBudget.n, 60);
+    const syms = [...Object.keys(ST.db.schools).filter(k => ST.db.schools[k].status !== "cancelled"), ""];
+    const w = Math.floor(Date.now() / 600000), tasks = [];
+    for (const sym of syms) for (const back of [0, 1]) {
+      tasks.push(() => pollRoom(I.cloudRoom(sym, "telemetry", back), "25s", false));
+      for (const K of schoolKeys(ST.db.schools[sym])) tasks.push(async () => pollRoom(await I.secretRoom(K, sym, "telemetry", w - back), "25s", false, K));
+    }
+    await Promise.all(Array.from({ length: 8 }, async () => { for (let t; (t = tasks.shift());) try { await t(); } catch (e) {} }));
+    if (seenIds.size > 4000) seenIds.clear();
+    if (ST.liveDirty && Date.now() - (ST.lastLiveSave || 0) > 120000) { ST.liveDirty = false; ST.lastLiveSave = Date.now(); markDirty(); }
+    if (!document.querySelector("dialog[open]") && !document.activeElement?.matches("input,textarea,select")) render(true);
+    await new Promise(r => setTimeout(r, 7000));
+  }
+}
+
+// ======================= מסכים =======================
+function shell(active, body, head = "") {
+  const nav = [["home", "לוח בקרה"], ["new", "בית ספר חדש"], ["settings", "הגדרות"]];
+  return `<header class="top"><div class="wrap"><h1>iCademiA · ניהול רישיונות</h1><span class="sync" id="sync">${esc(ST.syncMsg)}</span>
+    <nav>${nav.map(([h, t]) => `<a href="#${h}" ${active === h ? 'aria-current="page"' : ""}>${t}</a>`).join("")}</nav></div></header>${head}<main class="wrap">${body}</main>`;
+}
+function paintSync() { const e = $("#sync"); if (e) e.textContent = (ST.dirty && !ST.saving ? "● " : "") + ST.syncMsg; }
+
+function viewHome() {
+  const all = Object.values(ST.db.schools), st = all.map(s => statusOf(s)[0]);
+  const exp30 = all.filter(s => isValid(s) && s.expiry <= addDays(30)).length;
+  const onlineT = all.reduce((a, s) => a + alive(ST.live.t[s.symbol]).length, 0), onlineS = all.reduce((a, s) => a + alive(ST.live.s[s.symbol]).length, 0);
+  const kpis = [[all.length, "בתי ספר"], [st.filter(x => x === "active").length, "רישיונות פעילים"], [st.filter(x => x === "paused").length, "מושהים"],
+    [exp30, "פגים בחודש הקרוב"], [all.filter(isValid).reduce((a, s) => a + s.seats, 0), "מושבים פעילים"], [onlineT + onlineS, `מחוברים עכשיו (${onlineT} מורים)`]];
+  const F = [["all", "הכל"], ["active", "פעילים"], ["paused", "מושהים"], ["expired", "פגי תוקף"], ["cancelled", "מבוטלים"], ["none", "ניסיון"]];
+  const q = ST.q.trim().toLowerCase();
+  const rows = all.filter(s => (ST.filter === "all" || statusOf(s)[0] === ST.filter) &&
+      (!q || q.split(/\s+/).every(w => [s.name, s.symbol, s.contact.city, s.contact.name, s.contact.phone, s.contact.email, ...Object.values(s.tnames).map(x => x.n), ...s.reg_teachers].join(" ").toLowerCase().includes(w))))
+    .sort((a, b) => a.name.localeCompare(b.name, "he"));
+  const head = `<section class="band"><div class="wrap">${kpis.map(([n, t]) => `<div class="kpi"><b class="num">${n}</b><span>${t}</span></div>`).join("")}</div></section>`;
+  const pend = all.filter(s => s.pending && !s.pending.error).length, fail = all.filter(s => s.pending?.error).length;
+  const ns = Object.entries(ST.nosym);
+  const warn = (ns.length ? `<div class="banner w">${ns.length} מחשבים מתחברים בלי סמל מוסד, ולכן לא משויכים לאף בית ספר ולא יקבלו רישיון: ${ns.slice(0, 8).map(([c, o]) => esc(c) + " (" + o.role + (o.school ? ", " + esc(o.school) : "") + ", " + fmtTs(o.ts).slice(-5) + ")").join(" · ")}. צריך לבחור בית ספר במסך הכניסה של תוכנת המורה.</div>` : "") + (pend ? `<div class="banner g">${pend} בקשות רישיון נחתמות עכשיו ב-GitHub (בערך דקה).</div>` : "") + (fail ? `<div class="banner e">${fail} בקשות רישיון לא הושלמו. פתח את התיק כדי לנסות שוב.</div>` : "");
+  const notok = NET.fail && (!NET.ok || NET.fail - NET.ok > 30000)
+    ? `<div class="banner e"><b>אין חיבור לערוץ הענן (ntfy.sh) מהרשת הזו</b>, ולכן לא רואים כאן אף מחשב. כנראה שהרשת מסננת וחוסמת אותו. המחשבים בבתי הספר ממשיכים לעבוד כרגיל. כדי לראות אותם, התחבר מרשת אחרת או דרך נקודה חמה בטלפון. (${esc(NET.err)})</div>`
+    : (!NET.ok ? `<div class="banner g">מתחבר לערוץ הענן…</div>` : "");
+  const body = `${warn}${notok}<div class="bar"><input type="search" id="q" placeholder="חיפוש: בית ספר, סמל מוסד, עיר, איש קשר או שם מורה" value="${esc(ST.q)}" aria-label="חיפוש">
+    <div class="chips">${F.map(([k, t]) => `<button type="button" data-f="${k}" aria-pressed="${ST.filter === k}">${t}</button>`).join("")}</div>
+    <button class="pri" type="button" onclick="location.hash='new'">+ בית ספר חדש</button></div>
+    ${q || ST.filter !== "all" ? `<p class="hint" aria-live="polite">מוצגים ${rows.length} מתוך ${all.length} בתי ספר</p>` : ""}
+    ${rows.length ? `<div class="scroll"><table class="stack"><thead><tr><th>בית ספר</th><th>יישוב</th><th>סטטוס</th><th>נגרעו / מושבים</th><th>תוקף</th><th>מחוברים עכשיו / שימוש</th></tr></thead><tbody>
+    ${rows.map(s => { const [k, t] = statusOf(s), used = usedSeats(s.symbol), pct = s.seats ? Math.min(100, used / s.seats * 100) : 0, ov = overflow(s.symbol);
+      const ot = alive(ST.live.t[s.symbol]).length, os = alive(ST.live.s[s.symbol]).length;
+      return `<tr data-s="${esc(s.symbol)}" tabindex="0"><td><div class="nm">${esc(s.name)}</div><div class="sub num">${esc(s.symbol)}</div>${(() => { const n = [...new Set(Object.values(s.tnames).map(x => x.n))]; return n.length ? `<div class="sub">מורים: ${esc(n.slice(0, 4).join(", "))}${n.length > 4 ? ` ועוד ${n.length - 4}` : ""}</div>` : ""; })()}</td>
+      <td>${esc(s.contact.city || "") || `<span class="sub">—</span>`}</td>
+      <td><span class="pill p-${k}">${t}</span>${s.pending ? `<div class="sub" style="color:var(--${s.pending.error ? "red" : "amber"})">${s.pending.error ? "הבקשה נכשלה" : "ממתין לחתימה…"}</div>` : ""}</td>
+      <td><span class="num">${s.token ? `${used} / ${s.seats}` : s.seats}</span><div class="sub">${s.reg_teachers.length} מורים · ${s.reg_students.length} תלמידים</div>${s.token ? "" : `<div class="sub">טרם הונפק רישיון חתום</div>`}${ov ? ` <span class="pill p-expired">+${ov} חריגה</span>` : ""}${s.token ? `<div class="meter"><i class="${used > s.seats ? "over" : ""}" style="width:${pct}%"></i></div>` : ""}</td>
+      <td class="num">${fmtD(s.expiry)}</td>
+      <td><span class="dot ${ot + os ? "on" : ""}"></span><span class="num">${ot}</span> מורים · <span class="num">${os}</span> תלמידים${(() => { const t = Math.max(0, ...Object.values(s.seen)); return t && !(ot + os) ? `<div class="sub">נראה לאחרונה ${fmtTs(t)}</div>` : ""; })()}${(() => { const u = usageSum(s, 7); return u.s ? `<div class="sub">שימוש ב-7 ימים: ${hrs(u.s)}</div>` : ""; })()}</td>
+</tr>`; }).join("")}</tbody></table></div>`
+    : `<div class="empty">${all.length ? "אין בתי ספר שמתאימים לחיפוש." : `<b>עוד אין בתי ספר באדמין הרשת.</b><br>כדי להביא את כל בתי הספר והרישיונות מהאדמין השולחני, בחר את הקובץ <code dir="ltr">schools_db_v27_4.json</code><br><span class="hint">(במחשב של האדמין השולחני: Win+R ← <code dir="ltr">%LOCALAPPDATA%\\iCademiaAdmin</code>)</span><br><br><label style="max-width:360px;margin:auto">ייבוא מהאדמין השולחני<input type="file" id="imp" accept=".json,application/json"></label><br><a href='#new'>או הוסף בית ספר ידנית</a>`}</div>`}`;
+  return shell("home", body, head);
+}
+
+function schoolForm(s = {}, isNew = false) {
+  const c = s.contact || {};
+  return `<div class="form">
+   ${isNew ? `<label class="full">שם בית הספר<input name="name" required list="known" value="${esc(s.name)}" autocomplete="off"></label>
+   <datalist id="known">${KNOWN.map(([sy, n]) => `<option value="${esc(n)}">${sy}</option>`).join("")}</datalist>
+   <label>סמל מוסד<input name="symbol" required inputmode="numeric" pattern="\\d+" value="${esc(s.symbol)}"></label>`
+   : `<label class="full">שם בית הספר<input name="name" required value="${esc(s.name)}"></label>`}
+   <label>עיר / יישוב<input name="city" value="${esc(c.city)}"></label>
+   <label>רשת / בעלות<input name="network" value="${esc(c.network)}"></label>
+   <label>איש קשר<input name="cname" value="${esc(c.name)}"></label>
+   <label>תפקיד<input name="role" value="${esc(c.role)}" placeholder="מנהל/ת, רכז/ת תקשוב…"></label>
+   <label>טלפון<input name="phone" type="tel" dir="ltr" value="${esc(c.phone)}"></label>
+   <label>אימייל<input name="email" type="email" dir="ltr" value="${esc(c.email)}"></label>
+   <label class="full">כתובת<input name="address" value="${esc(c.address)}"></label>
+   <label class="full">הסכם / מחיר / הערות קבועות<textarea name="terms" rows="2">${esc(c.terms)}</textarea></label></div>`;
+}
+const readContact = f => ({ city: f.city.value.trim(), network: f.network.value.trim(), name: f.cname.value.trim(), role: f.role.value.trim(),
+  phone: f.phone.value.trim(), email: f.email.value.trim(), address: f.address.value.trim(), terms: f.terms.value.trim() });
+
+function viewNew() {
+  const body = `<h2 style="font-size:34px;margin:6px 0 18px">בית ספר חדש</h2>
+  <form id="fNew" class="card" style="display:grid;gap:16px">${schoolForm({}, true)}
+   <fieldset style="border:1px solid var(--line);border-radius:12px;padding:14px"><legend style="padding:0 6px;font-weight:700">רישיון</legend>
+    <div class="form"><label>מספר מושבים (מחשבי תלמידים)<input name="seats" type="number" min="0" max="65535" value="${DEFAULT_SEATS}"></label>
+    <label>בתוקף עד<input name="expiry" type="date" value="${DEFAULT_EXPIRY}"></label>
+    <label class="full" style="display:flex;gap:8px;align-items:center;color:var(--ink)"><input name="now" type="checkbox" checked style="width:20px;height:20px"> להנפיק רישיון עכשיו ולשדר למורים</label></div></fieldset>
+   <div class="err" id="newErr"></div>
+   <div class="acts"><button class="pri" type="submit">שמירה ופתיחת תיק</button><a href="#home" style="align-self:center">ביטול</a></div></form>`;
+  return shell("new", body);
+}
+
+// סיכום שימוש מכל מחשבי המורים: ימים אחרונים, לפי כיתה ולפי מורה
+function usageSum(s, days) {
+  const from = addDays(-days + 1), out = { m: 0, s: 0, days: new Set(), cls: {}, t: {} };
+  for (const [comp, u] of Object.entries(s.usage || {})) for (const [d, r] of Object.entries(u.days || {})) {
+    if (d < from) continue;
+    out.m += r.m || 0; out.s += r.s || 0; if (r.s) out.days.add(d);
+    const tn = s.tnames[comp]?.n || comp; out.t[tn] = (out.t[tn] || 0) + (r.s || 0);
+    for (const [c, [mins, mx]] of Object.entries(r.c || {})) { const o = (out.cls[c] ||= { m: 0, mx: 0, days: new Set() }); o.m += mins; o.mx = Math.max(o.mx, mx); o.days.add(d); }
+  }
+  return out;
+}
+const hrs = m => m >= 60 ? (m / 60).toFixed(m >= 600 ? 0 : 1) + " ש׳" : m + " דק׳";
+function usageHtml(s) {
+  if (!Object.keys(s.usage || {}).length) return `<p class="hint">עוד לא התקבל דוח שימוש. הדוח נשלח מתוכנת המורה כל 10 דקות, מהגרסה החדשה ואילך.</p>`;
+  const w = usageSum(s, 7), m = usageSum(s, 30);
+  const cls = Object.entries(m.cls).sort((a, b) => b[1].m - a[1].m), ts = Object.entries(m.t).sort((a, b) => b[1] - a[1]);
+  return `<div class="lic"><div><b class="num">${hrs(w.s)}</b><span>עם תלמידים, 7 ימים</span></div><div><b class="num">${hrs(m.s)}</b><span>עם תלמידים, 30 יום</span></div><div><b class="num">${m.days.size}</b><span>ימי שימוש ב-30 יום</span></div></div>
+    ${cls.length ? `<table class="mini"><thead><tr><th>כיתה</th><th>זמן עם תלמידים (30 יום)</th><th>ימים</th><th>שיא תלמידים</th></tr></thead><tbody>${cls.map(([c, o]) => `<tr><td>${esc(c)}</td><td class="num">${hrs(o.m)}</td><td class="num">${o.days.size}</td><td class="num">${o.mx}</td></tr>`).join("")}</tbody></table>` : ""}
+    ${ts.length ? `<p class="hint">לפי מורה (30 יום): ${ts.map(([n, v]) => esc(n) + " " + hrs(v)).join(" · ")}</p>` : ""}
+    <p class="hint">התוכנה הייתה פתוחה ${hrs(m.m)} ב-30 הימים האחרונים. כיתה נספרת לפי הכיתה שנבחרה אצל המורה כשתלמידים שלה מחוברים.</p>`;
+}
+
+function viewSchool(sym) {
+  const s = ST.db.schools[sym]; if (!s) return shell("home", `<div class="empty">בית הספר לא נמצא. <a href="#home">חזרה</a></div>`);
+  const P = s.pending;
+  const [k, t] = statusOf(s), used = usedSeats(sym), ov = overflow(sym), onT = alive(ST.live.t[sym]), onS = alive(ST.live.s[sym]);
+  const A = { approve: "אישור מורה", revoke: "ביטול אישור מורה", release: "שחרור מושבים", created: "בית הספר נוסף", issue: "הנפקת רישיון", update: "עדכון רישיון", pause: "השהיה", resume: "חידוש", cancel: "ביטול", restore: "שחזור", sync: "סנכרון", rebroadcast: "שידור חוזר" };
+  const comps = [...s.reg_teachers.map(c => ["מורה", c, "T:" + c]), ...s.reg_students.map(c => ["תלמיד", c, c])];
+  const RP = s.relPending, tn = c => s.tnames[c]?.n || "", GP = s.grantPending;
+  const tstat = c => { const k = s.tkeys[c]; if (!k) return `<span class="sub">גרסה ישנה, בלי הצפנה</span>`;
+    if (s.approved[c] && s.approved[c] === k.pub) return k.kid && s.ckeyKid && k.kid === s.ckeyKid ? `<span class="pill p-active">🔐 מאושר</span> <button type="button" class="dng" data-revoke="${esc(c)}" ${GP && !GP.error ? "disabled" : ""}>ביטול אישור</button>` : `<span class="pill p-none">🔐 מאושר, המפתח בדרך</span>`;
+    return `<button type="button" class="pri" data-approve="${esc(c)}" ${GP && !GP.error ? "disabled" : ""}>אישור מורה</button>`; };
+  const head = `<section class="dhead"><div class="wrap"><a href="#home">← כל בתי הספר</a>
+   <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><h2>${esc(s.name)}</h2><span class="pill p-${k}" style="font-size:15px">${t}</span></div>
+   <div class="sub num">סמל מוסד ${esc(sym)}${s.contact.city ? " · " + esc(s.contact.city) : ""} · נוצר ${fmtD(new Date(s.created).toISOString().slice(0, 10))}</div>
+   <div class="acts" ${P && !P.error ? 'style="pointer-events:none;opacity:.45"' : ""}>
+    ${s.status === "cancelled" ? `<button class="pri" data-a="restore">שחזור והנפקה מחדש</button>` : `<button class="pri" data-a="license">${s.token ? "עדכון רישיון (מושבים / תוקף)" : "הנפקת רישיון"}</button>`}
+    ${s.status === "active" && s.token ? `<button class="warn" data-a="pause">השהיית רישיון</button>` : ""}
+    ${s.status === "paused" ? `<button class="pri" data-a="resume">חידוש רישיון</button>` : ""}
+    ${s.status !== "cancelled" ? `<button class="dng" data-a="cancel">ביטול רישיון</button>` : ""}
+    ${s.token ? `<button data-a="rebroadcast">שידור חוזר למורים</button><button data-a="file">הורדת קובץ רישיון</button>` : ""}
+    <button data-a="ota">בקשת בדיקת עדכון</button></div></div></section>`;
+  const pb = !P ? "" : P.error
+    ? `<div class="banner e">${esc(A[P.action] || "הבקשה")} לא הושלמה: ${esc(P.error)}${P.run ? ` <a href="${esc(P.run)}" target="_blank" rel="noopener">פרטים ב-GitHub</a>` : ""} <div class="acts" style="margin-top:8px"><button data-a="retry" class="pri">לנסות שוב</button><button data-a="dismiss">ביטול הבקשה</button></div></div>`
+    : `<div class="banner g">${esc(A[P.action] || "הבקשה")} נחתם עכשיו ב-GitHub (${P.want.seats} מושבים עד ${fmtD(P.want.expires)}${P.want.revoked ? ", לא פעיל" : ""}). זה לוקח בערך דקה, ואפשר להמשיך לעבוד בינתיים.</div>`;
+  const body = `${pb}${ov ? `<div class="banner e">${ov} מחשבים מחוברים כרגע בלי מושב פנוי ברישיון. אפשר להגדיל את מספר המושבים.</div>` : ""}
+  <div class="grid2">
+   <div class="card"><h3>רישיון נוכחי</h3>
+    <div class="lic"><div><b class="num">${s.token ? `${used}/${s.seats}` : "—"}</b><span>נגרעו מהרישיון: ${s.reg_teachers.length} מורים, ${s.reg_students.length} תלמידים</span></div><div><b class="num">${s.token ? fmtD(s.expiry) : "—"}</b><span>בתוקף עד</span></div><div><b class="num">${onT.length + onS.length}</b><span>מחוברים עכשיו</span></div></div>
+    ${s.token ? `<p class="hint">קוד מלא (רק אם מחשב לא מקבל את הרישיון לבד):</p><code class="tok">${esc(s.token)}</code>
+     <div class="acts" style="margin:8px 0 12px"><button data-copy="token">העתקת הקוד המלא</button></div>
+     ${s.code ? `<p class="hint">קוד קצר להקלדה:</p><code class="tok">${esc(I.prettyCompact(s.code))}</code><div class="acts" style="margin-top:8px"><button data-copy="code">העתקת הקוד הקצר</button></div>` : ""}
+     <div class="acts" style="margin-top:12px"><button data-send="wa">שליחת הקודים בווטסאפ${s.contact.phone ? "" : "…"}</button><button data-send="mail">שליחת הקודים במייל${s.contact.email ? "" : "…"}</button></div>
+     <p class="hint">${s.contact.phone || s.contact.email ? `נשלח אל ${esc([s.contact.name, s.contact.phone, s.contact.email].filter(Boolean).join(" · "))}. ` : "אין טלפון או אימייל בתיק, אז תבחר את הנמען בווטסאפ או במייל. "}ההודעה נפתחת אצלך לבדיקה לפני השליחה.</p>
+     <p class="hint">serial <span class="num">${s.serial}</span>. <b>לא צריך להדביק קוד אחרי שינוי:</b> כל שינוי (למשל עוד מושבים) נשלח לבד לכל המורים של בית הספר ומחליף את הרישיון הקודם תוך עד 10 דקות. הקוד הוא גיבוי למחשב בלי אינטרנט.</p>`
+     : `<p class="hint">לבית הספר הזה עוד לא הונפק רישיון חתום. המורים עובדים ברישיון הניסיון המובנה.</p>`}</div>
+   <form class="card" id="fContact"><h3>פרטי בית הספר ואנשי קשר</h3>${schoolForm(s)}<div class="acts" style="margin-top:12px"><button type="submit" class="pri">שמירת פרטים</button></div></form>
+   <div class="card"><h3>מה רואים אצל המורה</h3>${(() => { const r = s.lastReport;
+     if (!r) return `<p class="hint">עוד לא התקבל דיווח ממחשב מורה של בית הספר הזה (בודקים גם את 12 השעות האחרונות). דיווח מגיע כשתוכנת המורה פתוחה, ובית הספר נבחר בה עם סמל ${esc(sym)}.</p>`;
+     const ok = s.token && r.serial === s.serial, trial = r.id === "TRIAL" || !r.serial;
+     return `<p class="${ok ? "okc" : trial && s.token ? "err" : "hint"}">${ok ? "הרישיון שהנפקת התקבל אצל המורה." : trial ? (s.token ? "המורה עדיין ברישיון הניסיון. הרישיון החדש יגיע כשהמחשב יהיה פתוח (עד 10 דקות)." : "המורה עובד ברישיון הניסיון המובנה.") : "אצל המורה רישיון אחר (serial " + r.serial + ")."}</p>
+      <div class="lic"><div><b class="num">${r.used}/${r.seats}</b><span>מושבים לפי תוכנת המורה</span></div><div><b class="num">${fmtD(r.expires)}</b><span>תוקף אצל המורה</span></div><div><b class="num">${r.students}</b><span>תלמידים מחוברים</span></div></div>
+      <p class="hint">דיווח אחרון: ${fmtTs(r.ts)} ממחשב ${esc(r.comp)}${tn(r.comp) ? " (" + esc(tn(r.comp)) + ")" : ""}${r.ver ? ", גרסה " + esc(r.ver) : ""}${r.overflow ? `. <b style="color:var(--red)">${r.overflow} מחשבים מעבר למכסה</b>` : ""}</p>`; })()}</div>
+   <div class="card"><h3>מחשבים שנראו (${s.reg_teachers.length} מורים · ${s.reg_students.length} תלמידים)</h3>
+    ${GP ? (GP.error ? `<div class="banner e">אישור המורים לא הושלם: ${esc(GP.error)}${GP.run ? ` <a href="${esc(GP.run)}" target="_blank" rel="noopener">פרטים ב-GitHub</a>` : ""} <div class="acts" style="margin-top:8px"><button data-a="grantretry" class="pri">לנסות שוב</button><button data-a="grantdismiss">ביטול</button></div></div>`
+      : `<div class="banner g">שולח את מפתח ההצפנה ל-${GP.comps.length} מורים (נחתם ב-GitHub, בערך דקה)…</div>`) : ""}
+    ${(() => { const pend = s.reg_teachers.filter(c => s.tkeys[c] && s.approved[c] !== s.tkeys[c].pub); return pend.length > 1 && !(GP && !GP.error) ? `<div class="acts" style="margin-bottom:8px"><button class="pri" data-a="approveall">אישור כל ${pend.length} המורים שממתינים</button></div>` : ""; })()}
+    ${RP ? (RP.error ? `<div class="banner e">שחרור המושבים לא הושלם: ${esc(RP.error)}${RP.run ? ` <a href="${esc(RP.run)}" target="_blank" rel="noopener">פרטים ב-GitHub</a>` : ""} <div class="acts" style="margin-top:8px"><button data-a="relretry" class="pri">לנסות שוב</button><button data-a="reldismiss">ביטול</button></div></div>`
+      : `<div class="banner g">משחרר ${RP.keys.length} מושבים (נחתם ב-GitHub, בערך דקה)…</div>`) : ""}
+    ${comps.length ? `<ul class="list">${comps.map(([r, c, key]) => `<li><label style="display:flex;gap:8px;align-items:center;margin:0;font-weight:400"><input type="checkbox" data-rel="${esc(key)}" ${RP && !RP.error ? "disabled" : ""} style="width:auto"><span class="dot ${(r === "מורה" ? onT : onS).includes(c) ? "on" : ""}"></span>${r === "מורה" && tn(c) ? `מורה: <b>${esc(tn(c))}</b> <span class="sub">(${esc(c)})</span>` : `${r}: ${esc(c)}`}</label>${r === "מורה" ? `<span style="margin-inline-start:auto;display:flex;gap:6px;align-items:center">${tstat(c)}</span>` : ""}<span class="sub">${s.first[c] ? "התחבר לראשונה " + fmtTs(s.first[c]) + " · " : ""}לאחרונה ${fmtTs(s.seen[c])}</span></li>`).join("")}</ul>
+      <div class="acts" style="margin-top:8px"><button class="warn" data-a="release" ${RP && !RP.error ? "disabled" : ""}>שחרור המושבים שסומנו</button></div>` : `<p class="hint">עוד לא התקבל דיווח ממחשבים של בית הספר.</p>`}
+    <p class="hint">🔐 <b>הצפנת הענן:</b> מורה שאושר מקבל את מפתח בית הספר, ומעביר אותו לתלמידים ברשת של בית הספר. מאז הפקודות והדיווחים בענן מוצפנים, ופקודה לא מוצפנת לא מתקבלת אצל תלמיד שיש לו מפתח. מורה שלא אושר שולט בתלמידים רק ברשת המקומית.</p>
+    <p class="hint">כל מחשב שהתחבר פעם אחת נגרע מהרישיון, גם כשהוא כבוי. רק מכאן אפשר לשחרר מושב (למשל מחשב שיצא מהשירות). מחשב ששוחרר ויתחבר שוב יתפוס מושב מחדש.</p></div>
+   <div class="card"><h3>שימוש בתוכנה</h3>${usageHtml(s)}</div>
+   <div class="card"><h3>יומן ותיעוד</h3>
+    <form id="fNote" style="display:flex;gap:8px;margin-bottom:10px"><input name="t" placeholder="הוספת הערה: שיחה, הצעת מחיר, תקלה…" aria-label="הערה חדשה"><button type="submit">הוספה</button></form>
+    <ul class="list">${[...s.notes.map(n => ({ ...n, note: 1 })), ...s.history].sort((a, b) => b.ts - a.ts).map(h => h.note
+      ? `<li><span>${esc(h.text)}</span><span class="sub">${fmtTs(h.ts)}</span></li>`
+      : `<li><span><b>${A[h.action] || esc(h.action)}</b>${h.expiry ? ` · <span class="num">${h.seats}</span> מושבים עד <span class="num">${fmtD(h.expiry)}</span>` : ""}${h.text && h.action !== "created" ? " · " + esc(h.text) : ""}</span><span class="sub">${fmtTs(h.ts)}</span></li>`).join("") || `<li class="hint">אין עדיין רשומות.</li>`}</ul></div>
+  </div>`;
+  return shell("home", body, head);
+}
+
+function viewSettings() {
+  const body = `<h2 style="font-size:34px;margin:6px 0 18px">הגדרות</h2><div class="grid2">
+  <form class="card" id="fGh" style="display:grid;gap:12px"><h3>חיבור GitHub</h3>
+   <p class="hint">Fine-grained token על המאגר הזה בלבד, עם ההרשאות Contents: Read and write ו-Actions: Read and write.</p>
+   <label>מאגר<input name="repo" dir="ltr" value="${esc(ST.repo)}"></label>
+   <label>טוקן<input name="token" type="password" dir="ltr" value="${esc(ST.token)}" autocomplete="off"></label>
+   <div class="acts"><button class="pri" type="submit">שמירה ובדיקה</button></div><div id="ghMsg"></div></form>
+  <div class="card" style="display:grid;gap:12px;align-content:start"><h3>חתימת רישיונות</h3>
+   <p>הרישיונות נחתמים ב-GitHub Actions עם הסוד <code dir="ltr">ICAD_SEED</code>. במחשב הזה אין שום מפתח.</p>
+   <p class="okc">כל רישיון נבדק מול המפתח שמובנה באפליקציות (<code dir="ltr">${SYSTEM_PUB.slice(0, 8)}…</code>) לפני שהוא נשמר.</p>
+   <p class="hint">${ls.get("icad_token") ? "הטוקן והסיסמה שמורים בדפדפן הזה." : "הכניסה נשמרת רק עד סגירת הלשונית."}</p>
+   <div class="acts"><button type="button" class="dng" id="logout">יציאה ומחיקת הכניסה מהמכשיר</button></div></div>
+  <div class="card" style="display:grid;gap:12px;align-content:start"><h3>ייבוא וייצוא</h3>
+   <p class="hint">ייבוא מהאדמין השולחני: הקובץ נמצא ב-<code dir="ltr">%LOCALAPPDATA%\\iCademiaAdmin\\schools_db_v27_4.json</code>.</p>
+   <label>ייבוא schools_db מהאדמין השולחני<input type="file" id="imp" accept=".json,application/json"></label>
+   <div class="acts"><button type="button" id="csv">דוח CSV (Excel)</button><button type="button" id="lic">licenses.json</button><button type="button" id="bk">גיבוי מוצפן של הנתונים</button></div></div>
+  <div class="card" style="display:grid;gap:12px;align-content:start"><h3>גרסאות וחזרה לאחור</h3>
+   <p class="hint">כל גרסה שיוצאת נשמרת כגיבוי. אם גרסה חדשה עושה בעיה, בוחרים גרסה קודמת והיא נבנית מחדש כגרסה הכי חדשה, כך שכל המורים והתלמידים חוזרים אליה לבד (בערך 15 דקות). הרישיונות והתיקים לא משתנים.</p>
+   <div id="vers" class="hint">טוען גרסאות…</div></div>
+  <div class="card" style="display:grid;gap:12px;align-content:start"><h3>פעולות לכל בתי הספר</h3>
+   <div class="acts"><button type="button" id="otaAll">בקשת בדיקת עדכון מכולם</button><button type="button" id="rbAll">שידור חוזר של כל הרישיונות</button><button type="button" id="syncNow">משיכת רישיונות מ-GitHub</button></div></div>
+  </div>`;
+  return shell("settings", body);
+}
+
+function viewLogin(err = "") {
+  return `<div class="login"><div class="art"><h1>ניהול רישיונות iCademiA מכל מקום</h1>
+   <p>כל בתי הספר, הרישיונות והמחשבים המחוברים במסך אחד. מנפיקים, משהים ומבטלים רישיונות, והם מגיעים למורים תוך דקות.</p>
+   <p style="font-size:14px;opacity:.85">הרישיונות נחתמים ב-GitHub עם המפתח של המערכת, ונבדקים לפני שהם נשמרים. התיקים נשמרים מוצפנים בסיסמת הניהול שלך.</p></div>
+  <form id="fLogin"><h2 style="font-size:28px">כניסה</h2>
+   <label>טוקן GitHub<input name="token" type="password" dir="ltr" required value="${esc(ls.get("icad_token") || ss.get("icad_token") || "")}" autocomplete="off"></label>
+   <p class="hint" style="margin:-8px 0 0">Fine-grained token למאגר icademia-control בלבד, עם Contents: Read and write ו-Actions: Read and write. <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">יצירת טוקן</a></p>
+   <label>סיסמת ניהול<input name="pw" type="password" required minlength="8" autocomplete="current-password"></label>
+   <label id="pw2l" hidden>אימות סיסמה (בכניסה הראשונה קובעים את הסיסמה)<input name="pw2" type="password" autocomplete="new-password"></label>
+   <label style="display:flex;gap:8px;align-items:center;color:var(--ink)"><input type="checkbox" name="rem" style="width:20px;height:20px"> לזכור במכשיר הזה (רק במחשב אישי)</label>
+   <div class="err" id="lerr">${esc(err)}</div><button class="pri" type="submit">כניסה</button></form></div>`;
+}
+
+// ======================= דיאלוגים =======================
+function dialog(html, onOk) {
+  const d = $("#dlg"), f = $("#dlgIn"); f.innerHTML = html; d.showModal();
+  f.onsubmit = async e => { if (e.submitter?.value === "cancel") return; e.preventDefault(); const r = await onOk(f); if (r !== false) d.close(); };
+}
+function licenseDialog(sym, mode) {
+  const s = ST.db.schools[sym];
+  dialog(`<h3>${mode === "restore" ? "שחזור רישיון" : s.token ? "עדכון רישיון" : "הנפקת רישיון"}: ${esc(s.name)}</h3>
+   <label>מספר מושבים<input name="seats" type="number" min="1" max="65535" required value="${s.seats || DEFAULT_SEATS}"></label>
+   <label>בתוקף עד<input name="expiry" type="date" required value="${esc(s.expiry || DEFAULT_EXPIRY)}"></label>
+   <div class="acts"><button type="button" data-y="1">+ שנה</button><button type="button" data-y="aug">עד סוף אוגוסט</button></div>
+   <label>הערה (לא חובה)<input name="text" placeholder="לדוגמה: חידוש לשנת הלימודים"></label>
+   <p class="hint">הרישיון החדש מחליף את הקודם אצל כל המורים, גם אם הוא מקטין את מספר המושבים.</p>
+   <div class="acts"><button class="pri" value="ok">הנפקה ושידור</button><button value="cancel" formnovalidate>ביטול</button></div>`,
+  async f => {
+    const seats = +f.seats.value, exp = f.expiry.value;
+    if (!(seats > 0) || !/^\d{4}-\d\d-\d\d$/.test(exp)) return false;
+    issue(sym, { seats, expiry: exp, status: "active" }, mode === "restore" ? "restore" : s.token ? "update" : "issue", f.text.value.trim());
+  });
+  $("#dlgIn").querySelectorAll("[data-y]").forEach(b => b.onclick = () => {
+    const f = $("#dlgIn"), d = new Date(); let v;
+    if (b.dataset.y === "1") { const c = new Date((f.expiry.value || today()) + "T12:00"); c.setFullYear(c.getFullYear() + 1); v = c.toISOString().slice(0, 10); }
+    else { const y = d.getMonth() >= 6 ? d.getFullYear() + 1 : d.getFullYear(); v = `${y}-08-31`; }
+    f.expiry.value = v;
+  });
+}
+function confirmDialog(title, text, btn, cls, fn) {
+  dialog(`<h3>${title}</h3><p>${text}</p><label>סיבה (נשמרת בתיק)<input name="why"></label>
+   <div class="acts"><button class="${cls}" value="ok">${btn}</button><button value="cancel" formnovalidate>חזרה</button></div>`, async f => { await fn(f.why.value.trim()); render(); });
+}
+function download(name, text, type = "application/json") {
+  const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+
+// ======================= ניתוב ואירועים =======================
+function render(soft) {
+  if (!ST.key) return;
+  const h = location.hash.slice(1) || "home";
+  if (soft && !["home"].includes(h) && !h.startsWith("s-")) return;
+  const y = scrollY;
+  $("#app").innerHTML = h === "new" ? viewNew() : h === "settings" ? viewSettings() : h.startsWith("s-") ? viewSchool(decodeURIComponent(h.slice(2))) : viewHome();
+  if (soft) scrollTo(0, y);
+  paintSync(); bind(h);
+}
+function bind(h) {
+  const q = $("#q"); if (q) q.oninput = () => { ST.q = q.value; const p = q.selectionStart; render(); const n = $("#q"); n.focus(); n.setSelectionRange(p, p); };
+  document.querySelectorAll("[data-f]").forEach(b => b.onclick = () => { ST.filter = b.dataset.f; render(); });
+  document.querySelectorAll("tr[data-s]").forEach(r => { r.onclick = () => location.hash = "s-" + r.dataset.s; r.onkeydown = e => { if (e.key === "Enter") r.click(); }; });
+  const fNew = $("#fNew");
+  if (fNew) fNew.onsubmit = async e => {
+    e.preventDefault(); const f = fNew, sym = f.symbol.value.trim(), name = f.name.value.trim();
+    if (!/^\d+$/.test(sym) || !name) { $("#newErr").textContent = "צריך שם וסמל מוסד (ספרות בלבד)"; return; }
+    if (ST.db.schools[sym]) { $("#newErr").innerHTML = `סמל ${esc(sym)} כבר קיים: <a href="#s-${esc(sym)}">פתיחת התיק</a>`; return; }
+    const s = norm({ symbol: sym, name, contact: readContact(f), seats: +f.seats.value || DEFAULT_SEATS, expiry: f.expiry.value || DEFAULT_EXPIRY, status: "active", updated: Date.now() }, sym);
+    s.history.push({ ts: Date.now(), action: "created", text: "בית הספר נוסף" });
+    ST.db.schools[sym] = s;
+    markDirty(); backfill([sym]); if (f.now.checked) issue(sym, {}, "issue", "רישיון ראשון");
+    toast("בית הספר נוסף"); location.hash = "s-" + sym;
+  };
+  const nm = document.querySelector("#fNew [name=name]");
+  if (nm) nm.oninput = () => { const k = KNOWN.find(x => x[1] === nm.value); if (k) fNew.symbol.value = k[0]; };
+  if (h.startsWith("s-")) bindSchool(decodeURIComponent(h.slice(2)));
+  if (h === "settings") bindSettings(); else bindImport();
+}
+function bindSchool(sym) {
+  const s = ST.db.schools[sym]; if (!s) return;
+  const fc = $("#fContact");
+  if (fc) fc.onsubmit = e => { e.preventDefault(); const nn = fc.name.value.trim();
+    const renamed = nn && nn !== s.name; if (nn) s.name = nn; s.contact = readContact(fc); s.updated = Date.now(); markDirty(); toast("הפרטים נשמרו");
+    if (renamed && s.token) issue(sym, {}, "update", "שם בית הספר עודכן"); render(); };
+  const fn = $("#fNote");
+  if (fn) fn.onsubmit = e => { e.preventDefault(); const t = fn.t.value.trim(); if (!t) return; s.notes.push({ ts: Date.now(), text: t }); s.updated = Date.now(); markDirty(); render(); };
+  document.querySelectorAll("[data-copy]").forEach(b => b.onclick = async () => {
+    const v = b.dataset.copy === "code" ? I.prettyCompact(s.code) : s.token;
+    try { await navigator.clipboard.writeText(v); toast("הועתק"); } catch (e) { toast("ההעתקה נחסמה. סמן את הקוד והעתק ידנית"); }
+  });
+  document.querySelectorAll("[data-approve]").forEach(b => b.onclick = () => { const c = b.dataset.approve;
+    confirmDialog("אישור מורה", `לאשר את <b>${esc(s.tnames[c]?.n || c)}</b> (מחשב ${esc(c)}) ב${esc(s.name)}? המורה יקבל את מפתח ההצפנה של בית הספר ויוכל לשלוט בתלמידים גם דרך הענן.`, "אישור", "pri", async why => { grantKeys(sym, [c], { why }); }); });
+  document.querySelectorAll("[data-revoke]").forEach(b => b.onclick = () => { const c = b.dataset.revoke;
+    const keep = Object.keys(s.approved).filter(x => x !== c && s.tkeys[x]?.pub === s.approved[x]);
+    confirmDialog("ביטול אישור מורה", `לבטל את האישור של <b>${esc(s.tnames[c]?.n || c)}</b>? נוצר מפתח חדש לבית הספר ונשלח רק ל-${keep.length} המורים המאושרים האחרים. התלמידים יקבלו אותו מהם ברשת.`, "ביטול האישור", "dng",
+      async why => { grantKeys(sym, keep, { rotate: true, revoked: c, why }); }); });
+  document.querySelectorAll("[data-send]").forEach(b => b.onclick = () => {
+    const txt = `רישיון iCademiA Control – ${s.name} (סמל ${s.symbol})\n${s.seats} מושבים, בתוקף עד ${fmtD(s.expiry)}\n\nהרישיון מגיע לתוכנת המורה לבד תוך עד 10 דקות. רק אם הוא לא הגיע: בתוכנת המורה לוחצים 🔑 רישיון ומדביקים את הקוד.\n\n${s.code ? "קוד קצר:\n" + I.prettyCompact(s.code) + "\n\n" : ""}קוד מלא:\n${s.token}`;
+    if (b.dataset.send === "wa") {
+      let ph = String(s.contact.phone || "").replace(/\D/g, "");
+      if (ph.startsWith("0")) ph = "972" + ph.slice(1);          // מספר ישראלי מקומי
+      window.open(`https://wa.me/${ph}?text=${encodeURIComponent(txt)}`, "_blank", "noopener");
+    } else {
+      location.href = `mailto:${encodeURIComponent(s.contact.email || "")}?subject=${encodeURIComponent("רישיון iCademiA Control – " + s.name)}&body=${encodeURIComponent(txt)}`;
+    }
+    s.notes.push({ ts: Date.now(), text: `הקודים נפתחו לשליחה ב${b.dataset.send === "wa" ? "ווטסאפ" : "מייל"}` }); s.updated = Date.now(); markDirty();
+  });
+  document.querySelectorAll("[data-a]").forEach(b => b.onclick = () => {
+    const a = b.dataset.a;
+    if (a === "license" || a === "restore") licenseDialog(sym, a);
+    if (a === "pause") confirmDialog("השהיית רישיון", `המחשבים של ${esc(s.name)} יעברו למצב לא מורשה תוך דקות. אפשר לחדש בכל רגע עם אותם מושבים ותוקף.`, "השהיה", "warn",
+      async why => { issue(sym, { status: "paused" }, "pause", why);  });
+    if (a === "resume") confirmDialog("חידוש רישיון", `לחדש את הרישיון של ${esc(s.name)}: ${s.seats} מושבים עד ${fmtD(s.expiry)}?`, "חידוש", "pri",
+      async why => { issue(sym, { status: "active" }, "resume", why);  });
+    if (a === "cancel") confirmDialog("ביטול רישיון", `הרישיון של ${esc(s.name)} יבוטל והמחשבים יינעלו. התיק נשמר, ואפשר לשחזר אותו בהמשך.`, "ביטול הרישיון", "dng",
+      async why => { issue(sym, { status: "cancelled" }, "cancel", why);  });
+    if (a === "rebroadcast") broadcast(sym).then(ok => toast(ok ? "הרישיון שודר שוב" : "השידור נכשל"));
+    if (a === "retry") retryPending(sym);
+    if (a === "dismiss") { if (s.pending?.prev) Object.assign(s, s.pending.prev); delete s.pending; s.updated = Date.now(); markDirty(); render(); }
+    if (a === "ota") otaCheck(sym);
+    if (a === "release") {
+      const keys = [...document.querySelectorAll("[data-rel]:checked")].map(x => x.dataset.rel);
+      if (!keys.length) { toast("סמן קודם את המחשבים לשחרור"); return; }
+      const names = keys.map(k => k.startsWith("T:") ? "מורה " + (s.tnames[k.slice(2)]?.n || k.slice(2)) : k);
+      confirmDialog("שחרור מושבים", `לשחרר ${keys.length} מושבים ב${esc(s.name)}? ${esc(names.join(", "))}. המחשבים יוסרו מהרישיון אצל המורה, ואם יתחברו שוב יתפסו מושב מחדש.`, "שחרור", "warn",
+        async why => { releaseSeats(sym, keys, why); });
+    }
+    if (a === "approveall") grantKeys(sym, s.reg_teachers.filter(c => s.tkeys[c] && s.approved[c] !== s.tkeys[c].pub));
+    if (a === "grantretry") { const G = s.grantPending; delete s.grantPending; G.revoked ? grantKeys(sym, G.comps, { rotate: true, revoked: G.revoked, why: G.why }) : grantKeys(sym, G.comps, { why: G.why }); }
+    if (a === "grantdismiss") { delete s.grantPending; s.updated = Date.now(); markDirty(); render(); }
+    if (a === "relretry") { const R = s.relPending; delete s.relPending; releaseSeats(sym, R.keys, R.why); }
+    if (a === "reldismiss") { delete s.relPending; s.updated = Date.now(); markDirty(); render(); }
+    if (a === "file") download(`icademia_license_${sym}.icadlic`, `iCademiA Control - License / רישיון\r\n${s.name} | seats=${s.seats} | expires=${s.expiry}\r\n\r\n${s.token}\r\n\r\nShort code / קוד קצר:\r\n${I.prettyCompact(s.code)}\r\n`, "text/plain");
+  });
+}
+async function loadVersions() {
+  const el = $("#vers"); if (!el) return;
+  try {
+    const tags = (await gh(`git/matching-refs/tags/v29.?per_page=100&_=${Date.now()}`)).map(r => r.ref.slice(10)).sort((a, b) => b.localeCompare(a, "en", { numeric: true }));
+    const br = (await gh(`git/matching-refs/heads/backup/src-?_=${Date.now()}`)).map(r => r.ref.slice(11));
+    const fmtV = v => { const m = v.match(/^v29\.(\d\d)(\d\d)(\d\d)\.(\d\d)(\d\d)$/); return m ? `${m[3]}/${m[2]}/20${m[1]} ${m[4]}:${m[5]} UTC` : v; };
+    const list = [...tags.slice(0, 15).map((v, i) => [v, `${fmtV(v)}${i === 0 ? " · הגרסה הנוכחית" : ""}`, i === 0]), ...br.map(b => [b, b === "backup/src-before-pr7" ? "הגרסה שלפני ממשק הניהול החדש (15/12/2026)" : b, false])];
+    el.className = ""; el.innerHTML = list.length ? `<ul class="list">${list.map(([v, t, cur]) => `<li><span class="num">${esc(t)}</span>${cur ? "" : `<button type="button" class="warn" data-roll="${esc(v)}">חזרה לגרסה הזו</button>`}</li>`).join("")}</ul>`
+      : `<p class="hint">עוד אין גרסאות שמורות. הגיבוי הראשון ייווצר בגרסה הבאה שתצא.</p>`;
+    el.querySelectorAll("[data-roll]").forEach(b => b.onclick = () => confirmDialog("חזרה לגרסה קודמת", `לבנות מחדש את הגרסה <b>${esc(b.closest("li").innerText.replace("חזרה לגרסה הזו", "").trim())}</b> ולהפיץ אותה לכל המורים והתלמידים? אפשר לחזור לגרסה החדשה באותה דרך.`, "חזרה לגרסה הזו", "warn",
+      async () => { try { await gh("actions/workflows/release.yml/dispatches", { method: "POST", body: { ref: "main", inputs: { source_ref: b.dataset.roll } } }); toast("הבנייה התחילה ב-GitHub. הגרסה תגיע למחשבים בעוד כ-15 דקות."); }
+        catch (e) { toast("ההפעלה נכשלה (" + (e.detail || e.status || e.message) + "). צריך טוקן עם Actions: Read and write."); } }));
+  } catch (e) { el.textContent = "לא ניתן לטעון את רשימת הגרסאות (" + (e.status || e.message) + ")"; }
+}
+function bindSettings() {
+  loadVersions();
+  const f = $("#fGh");
+  f.onsubmit = async e => { e.preventDefault(); ST.repo = f.repo.value.trim() || DEF_REPO; ST.token = f.token.value.replace(/[^\x21-\x7e]/g, "");
+    ls.set("icad_repo", ST.repo); if (ls.get("icad_token")) ls.set("icad_token", ST.token || null); ss.set("icad_token", ST.token);
+    const m = $("#ghMsg"); m.className = "hint"; m.textContent = "בודק…";
+    try { const r = await gh(""); if (!r.permissions?.push) throw new Error("לטוקן אין הרשאת כתיבה למאגר");
+      m.className = "okc"; m.textContent = "מחובר"; await importFromLicensesJson(); ST.dirty = true; await saveDb(); m.textContent = "מחובר ומסונכרן"; }
+    catch (err) { m.className = "err"; m.textContent = "החיבור נכשל: " + (err.detail || err.message); } };
+  $("#logout").onclick = () => { ["icad_pw", "icad_token", "icad_db_cache2", "icad_seed", "icad_db_cache"].forEach(k => ls.set(k, null)); ss.set("icad_pw", null); ss.set("icad_token", null); location.hash = ""; location.reload(); };
+  $("#csv").onclick = () => { const rows = [["סמל מוסד", "שם", "עיר", "איש קשר", "טלפון", "אימייל", "סטטוס", "מושבים", "בשימוש", "תוקף", "מורים שנראו", "תלמידים שנראו", "serial"]];
+    for (const s of Object.values(ST.db.schools)) rows.push([s.symbol, s.name, s.contact.city, s.contact.name, s.contact.phone, s.contact.email, statusOf(s)[1], s.seats, usedSeats(s.symbol), s.expiry, s.reg_teachers.length, s.reg_students.length, s.serial]);
+    download("icademia_licenses_report.csv", "﻿" + rows.map(r => r.map(v => `"${String(v ?? "").replace(/"/g, '""')}"`).join(",")).join("\r\n"), "text/csv"); };
+  $("#lic").onclick = () => download("licenses.json", JSON.stringify({ v: 1, licenses: Object.fromEntries(Object.entries(ST.db.schools).filter(([, s]) => s.token).map(([k, s]) => [k, s.token])) }, null, 1));
+  $("#bk").onclick = async () => download(`icademia_admin_backup_${today()}.json`, JSON.stringify(await I.sealWith(ST.key, ST.salt, ST.db)));
+  $("#otaAll").onclick = () => otaCheck();
+  $("#rbAll").onclick = async () => { const k = Object.keys(ST.db.schools).filter(x => ST.db.schools[x].token); for (const x of k) await broadcast(x); toast(`שודרו ${k.length} רישיונות`); };
+  $("#syncNow").onclick = async () => { await importFromLicensesJson(); render(); toast("נמשכו הרישיונות מ-GitHub"); };
+  bindImport();
+}
+function bindImport() {
+  const imp = $("#imp"); if (!imp) return;
+  imp.onchange = async e => { const file = e.target.files[0]; if (!file) return;
+    try { const d = JSON.parse(await file.text()); let n = 0;
+      for (const [sym, v] of Object.entries(d)) { if (!/^\d+$/.test(sym) || typeof v !== "object") continue;
+        const inc = norm({ ...v, updated: 0 }, sym), cur = ST.db.schools[sym];
+        if (inc.token && !(await I.parseToken(inc.token, SYSTEM_PUB))) { inc.token = ""; inc.code = ""; inc.serial = 0; inc.notes.push({ ts: Date.now(), text: "הרישיון מהאדמין השולחני לא חתום במפתח של המערכת ולא נקלט. צריך להנפיק מחדש." }); }
+        if (!cur) { inc.history.push({ ts: Date.now(), action: "sync", seats: inc.seats, expiry: inc.expiry, serial: inc.serial, text: "יובא מהאדמין השולחני" }); ST.db.schools[sym] = inc; n++; }
+        else { ST.db.schools[sym] = mergeDb({ schools: { [sym]: inc } }, { schools: { [sym]: cur } }).schools[sym]; n++; } }
+      markDirty(); toast(`יובאו ${n} בתי ספר`); render(); } catch (err) { toast("הקובץ לא תקין"); } };
+}
+
+async function unlock(token, pw, pw2, remember, silent) {
+  token = String(token || "").replace(/[^\x21-\x7e]/g, "");      // תווים נסתרים מהעתקה (כיווניות, רווחים) שוברים את הבקשה
+  ST.token = token; ST.repo = ls.get("icad_repo") || DEF_REPO;
+  let repo;
+  try { repo = await gh(""); } catch (e) {
+    if (e.status === 401) throw new Error("הטוקן לא תקין או שפג תוקפו");
+    if (e.status === 404 || e.status === 403) throw new Error("לטוקן אין גישה למאגר " + ST.repo + ". בהגדרות הטוקן: Only select repositories ← icademia-control");
+    let open = false; try { open = (await fetch("https://api.github.com/repos/" + ST.repo)).ok; } catch (_) {}
+    throw new Error(open ? "GitHub זמין, אבל הבקשה עם הטוקן נחסמה. בדוק שהעתקת את הטוקן במלואו (מתחיל ב-github_pat_) ונסה שוב."
+                         : "הדפדפן לא מצליח להגיע ל-api.github.com. ייתכן שתוסף חסימה או סינון ברשת חוסמים אותו. נסה חלון גלישה בסתר או רשת אחרת. (" + (e.status || e.message) + ")");
+  }
+  if (!repo.permissions?.push) throw new Error("לטוקן אין הרשאת כתיבה (Contents: Read and write)");
+  const f = await ghGetFile(DATA_BRANCH, DATA_FILE);
+  if (f) {
+    const env = JSON.parse(f.text); ST.salt = env.salt; ST.key = await I.passKey(pw, ST.salt);
+    try { await I.openWith(ST.key, env); } catch (e) { ST.key = null; throw new Error("סיסמת הניהול שגויה"); }
+  } else {
+    if (silent) throw new Error("");
+    if (pw.length < 8) throw new Error("סיסמת ניהול: לפחות 8 תווים");
+    if (pw !== pw2) { const e = new Error("זו הכניסה הראשונה: קבע סיסמת ניהול והקלד אותה שוב באימות. שמור אותה במקום בטוח, בלעדיה אי אפשר לפתוח את התיקים."); e.first = true; throw e; }
+    ST.salt = I.newSalt(); ST.key = await I.passKey(pw, ST.salt);
+  }
+  ss.set("icad_token", token); ss.set("icad_pw", pw);
+  if (remember) { ls.set("icad_token", token); ls.set("icad_pw", pw); }
+  $("#app").innerHTML = `<p style="padding:40px">טוען את בתי הספר…</p>`;
+  await loadDb(f);
+  render(); pollLoop(); backfill([...Object.keys(ST.db.schools), ""]);
+  for (const [sym, s] of Object.entries(ST.db.schools)) if (s.pending && !s.pending.error) waitSigned(sym);
+}
+
+function showLogin(err, first) {
+  $("#app").innerHTML = viewLogin(err);
+  const f = $("#fLogin");
+  if (first) { $("#pw2l").hidden = false; }
+  f.onsubmit = async e => { e.preventDefault(); $("#lerr").textContent = ""; const b = f.querySelector("button.pri"); b.disabled = true; b.textContent = "מתחבר…";
+    const pw = f.pw.value, tk = f.token.value.trim(), rem = f.rem.checked;
+    try { await unlock(tk, pw, f.pw2.value, rem); }
+    catch (err) { showLogin(err.message, err.first || !$("#pw2l")?.hidden); const n = $("#fLogin"); n.pw.value = pw; n.token.value = tk; n.rem.checked = rem; (err.first ? n.pw2 : n.pw).focus(); } };
+}
+
+addEventListener("hashchange", () => { render(); scrollTo(0, 0); });
+addEventListener("beforeunload", e => { if (ST.dirty && ST.token) { saveDb(); e.preventDefault(); } });
+["icad_seed", "icad_db_cache"].forEach(k => ls.set(k, null)); ss.set("icad_seed", null);     // גרסה קודמת (חתימה עם keys.json)
+const sTok = ls.get("icad_token") || ss.get("icad_token"), sPw = ls.get("icad_pw") || ss.get("icad_pw");
+if (sTok && sPw) unlock(sTok, sPw, "", false, true).catch(e => showLogin(e.message)); else showLogin();
+</script>
+</body>

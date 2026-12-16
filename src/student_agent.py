@@ -112,6 +112,10 @@ pill_hidden = _read(PILL_HIDE_FILE, "0") == "1"
 PILL_COLLAPSE_FILE = os.path.join(DATA_DIR, "pill_collapsed.txt")
 pill_collapsed = _read(PILL_COLLAPSE_FILE, "0") == "1"
 LIC = core.LicenseManager(os.path.join(DATA_DIR, "license_v2.json"), PUBKEY, lambda: SCHOOL_SYMBOL, TRIAL_EXPIRY, TRIAL_SEATS)
+# מפתח הענן של בית הספר: מגיע מהמורה רק ברשת המקומית, עם אישור חתום מהאדמין. איתו הענן מוצפן,
+# ופקודה מהחדר הפתוח מתקבלת רק אם היא חתומה בעצמה (רישיון) או לא מזיקה (בדיקת עדכון).
+CK = core.CloudKey(os.path.join(DATA_DIR, "cloud_keys.json"), PUBKEY, lambda: SCHOOL_SYMBOL)
+PUBLIC_OK_WITH_KEY = ("LICENSE_TOKEN", "OTA_UPDATE", "PING_STUDENT")
 MARK_FILE = os.path.join(DATA_DIR, "license_mark.json")
 try: lic_mark = json.loads(open(MARK_FILE, "r", encoding="utf-8").read())
 except Exception: lic_mark = None
@@ -252,6 +256,17 @@ def capture_screen_b64(w=128, h=72):
         return base64.b64encode(buf.getvalue()).decode("ascii")
     except Exception: return ""
 
+CLOUD_MAX = 2800   # (מוצפן גדל בשליש) הענן (ntfy) הופך הודעה מעל 4096 בתים לקובץ מצורף, ואז האדמין והמורה לא קוראים אותה
+
+def cloud_body(pkt):
+    """דיווח לענן: קטן ומהיר, בלי תמונת מסך (התמונות עוברות רק ברשת המקומית למורה)."""
+    d = dict(pkt)
+    d["thumb_b64"] = ""
+    body = wrap_cloud_msg(d)
+    if len(body) > CLOUD_MAX:
+        d["active_window"] = str(d.get("active_window", ""))[:60]; body = wrap_cloud_msg(d)
+    return body
+
 _thumb_lock = threading.Lock()
 _thumb_cache = {"t": 0.0, "v": ""}
 def cached_thumb():
@@ -299,7 +314,7 @@ def build_status_dict(include_thumb=True):
         "battery": get_battery_pct(), "classes": assigned_classes,
         "active_window": get_active_window_title(),
         "is_locked": overlay_lock is not None, "exam_mode": exam_guard.active,
-        "lic_mark": lic_mark, "lic_valid": is_license_valid(),
+        "lic_mark": lic_mark, "lic_valid": is_license_valid(), "kid": CK.kid(),
         "thumb_b64": cached_thumb() if include_thumb else "",
         "ts": time.time()
     }
@@ -367,30 +382,54 @@ def tx_worker_loop():
         if urgent_cloud or (now - last_cloud_ts >= 6.8):
             last_cloud_ts = now
             try:
-                cloud_pkt = dict(pkt)
-                cloud_pkt["thumb_b64"] = capture_screen_b64(84, 48)
-                req = urllib.request.Request(f"https://ntfy.sh/{cloud_room('telemetry')}", data=wrap_cloud_msg(cloud_pkt), method="POST", headers=PLAIN_HEADERS)
+                K = CK.key()
+                if K:
+                    room = core.secret_room(K, SCHOOL_SYMBOL, "telemetry", int(time.time() // 600))
+                    body = core.seal(K, cloud_body(pkt)[9:], room).encode("ascii")     # cloud_body = "ICAD_PKT:" + JSON, קטן מ-3,900
+                else:
+                    room, body = cloud_room("telemetry"), cloud_body(pkt)
+                req = urllib.request.Request(f"https://ntfy.sh/{room}", data=body, method="POST", headers=PLAIN_HEADERS)
                 urllib.request.urlopen(req, timeout=3.5, context=_ssl_ctx).read()
             except Exception: pass
 
+def _poll_cmd_room(room):
+    url = f"https://ntfy.sh/{room}/json?poll=1&since=20s"
+    return urllib.request.urlopen(urllib.request.Request(url, headers=PLAIN_HEADERS), timeout=4.5, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines()
+
 def cloud_command_poll_loop():
-    seen_ids = set()
+    seen_ids, seen_nonces = set(), set()
+    pool = ThreadPoolExecutor(max_workers=4)
     while True:
-        for room in cloud_rooms("commands"):
+        K = CK.key()
+        w = int(time.time() // 600)
+        sec = [core.secret_room(K, SCHOOL_SYMBOL, "commands", w - b) for b in (0, 1)] if K else []
+        futs = {pool.submit(_poll_cmd_room, r): r for r in sec + cloud_rooms("commands")}     # במקביל – בלי האטה
+        for f, room in futs.items():
             try:
-                url = f"https://ntfy.sh/{room}/json?poll=1&since=20s"
-                req = urllib.request.Request(url, headers=PLAIN_HEADERS)
-                lines = urllib.request.urlopen(req, timeout=4.5, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines()
-                for ln in lines:
+                for ln in f.result(timeout=6):
                     if not ln.strip(): continue
                     ev = json.loads(ln)
                     eid = ev.get("id")
-                    if eid and eid not in seen_ids:
-                        seen_ids.add(eid)
-                        m = unwrap_cloud_msg(ev.get("message", ""))
-                        if m: handle_incoming(m)
+                    if not eid or eid in seen_ids: continue
+                    seen_ids.add(eid)
+                    msg = ev.get("message", "") or ""
+                    if room in sec:
+                        if not msg.startswith("ICAD_ENC:"): continue
+                        pt, nonce = core.open_sealed(K, msg, room)
+                        if not pt or nonce in seen_nonces: continue          # הודעה מזויפת או שידור חוזר
+                        seen_nonces.add(nonce)
+                        handle_incoming(pt.decode("utf-8", errors="ignore"))
+                    else:
+                        m = unwrap_cloud_msg(msg)
+                        if not m: continue
+                        if K:
+                            try: c0 = json.loads(m).get("command")
+                            except Exception: continue
+                            if c0 not in PUBLIC_OK_WITH_KEY: continue           # יש מפתח: פקודה לא מוצפנת לא מתקבלת
+                        handle_incoming(m)
             except Exception: pass
         if len(seen_ids) > 4000: seen_ids.clear()
+        if len(seen_nonces) > 4000: seen_nonces.clear()
         time.sleep(5.5)
 
 def send_to_teacher(payload, urgent=True):
@@ -578,6 +617,12 @@ def handle_incoming(raw_str, sender_ip=None):
 
     c0 = payload.get("command")
     if c0 == "LICENSE_STATE":      # פרוטוקול ישן – מתעלמים (הרישוי עבר לטוקנים חתומים)
+        return
+
+    if c0 == "SCHOOL_KEY":         # מפתח הענן – רק מהרשת המקומית (לא מהענן), ורק עם אישור חתום מהאדמין
+        tgt = payload.get("targets")
+        if sender_ip and (not isinstance(tgt, list) or COMPUTER_NAME in tgt):
+            if CK.accept_key(payload.get("key", ""), payload.get("grant")): send_instant_status_ping()
         return
 
     if c0 == "LICENSE_TOKEN":      # רישיון חתום מהאדמין (דרך המורה/ענן) – מתלבש על הקיים אם serial גבוה יותר
