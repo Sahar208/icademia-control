@@ -333,7 +333,7 @@ def start_student_tcp_server():
             c_sock.settimeout(3.5)
             data = recv_all(c_sock).decode("utf-8", errors="ignore")
             if data: handle_incoming(data, c_ip)
-            c_sock.sendall(json.dumps(build_status_dict(include_thumb=True), ensure_ascii=False).encode("utf-8"))
+            c_sock.sendall(json.dumps(lan_status_for(data), ensure_ascii=False).encode("utf-8"))
         except Exception: pass
         finally:
             try: c_sock.close()
@@ -612,22 +612,38 @@ def _remember_teacher(ip):
         try: open(TEACHER_HOSTS_FILE, "w", encoding="utf-8").write(json.dumps(list(known_teachers)))
         except Exception: pass
 
+def lan_ok(payload):
+    K = CK.key()
+    return not K or core.lan_verify(K, payload)
+
+def lan_status_for(data):
+    """מצב מלא (עם תמונה) רק למורה מאושר. לבקשה לא חתומה: רק מה שצריך כדי לקבל מפתח, בלי תמונה ובלי חלון פעיל."""
+    try: p = json.loads(data) if data else {}
+    except Exception: p = {}
+    if isinstance(p, dict) and lan_ok(p): return build_status_dict(include_thumb=True)
+    return {"type": "telemetry", "role": "student", "version": AGENT_VERSION, "school_symbol": SCHOOL_SYMBOL, "computer": COMPUTER_NAME,
+            "lan_ip": MY_LAN_IP, "kid": CK.kid(), "key_required": True, "classes": assigned_classes, "ts": time.time()}
+
 def handle_incoming(raw_str, sender_ip=None):
     global SCHOOL_NAME, SCHOOL_SYMBOL, student_name, name_locked, pill_hidden, help_requested, help_ticket_id, help_seq, broadcast_active_flag, lic_mark, last_url_opened, last_url_time
     try: payload = json.loads(raw_str)
     except Exception: return
     if not isinstance(payload, dict): return
 
+    # ברשת המקומית: תלמיד שיש לו מפתח בית ספר מקבל רק הודעות חתומות ממורה מאושר
+    authed = not sender_ip or lan_ok(payload)
+    if not authed and payload.get("command") not in core.LAN_OPEN_WITH_KEY: return
+
     # מורים נלמדים רק מהודעות שנראות כמו הודעת מורה (לא מכל מי שנוקש על הפורט)
-    if payload.get("teacher_ip") or payload.get("command"):
+    if authed and (payload.get("teacher_ip") or payload.get("command")):
         _remember_teacher(sender_ip)
         if sender_ip: TEACHER_SEEN[0] = time.time()
-    for k_host in (payload.get("teacher_ip"), payload.get("teacher_host")):
+    for k_host in ((payload.get("teacher_ip"), payload.get("teacher_host")) if authed else ()):
         _remember_teacher(k_host)
 
     # סמל מוסד: אם לא הוגדר אצל התלמיד – מאמצים את הסמל שהמורה הזין (ונשמר). בלי ברירת מחדל קבועה.
     _psym = str(payload.get("school_symbol") or "")
-    if not SCHOOL_SYMBOL and _psym and payload.get("role") != "student" and (payload.get("teacher_ip") or payload.get("command")):
+    if authed and not SCHOOL_SYMBOL and _psym and payload.get("role") != "student" and (payload.get("teacher_ip") or payload.get("command")):
         SCHOOL_SYMBOL = _psym
         try: open(SCHOOL_SYMBOL_FILE, "w", encoding="utf-8").write(SCHOOL_SYMBOL)
         except Exception: pass

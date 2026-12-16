@@ -1111,3 +1111,24 @@ def admin_cmd_ok(p, seen, sym):
     if len(seen) > 2000: seen.clear()
     seen.add(i)
     return True
+
+
+# =====================================================================
+# 12. חתימה על פקודות ברשת המקומית (מורה → תלמיד) במפתח בית הספר
+#     תלמיד שיש לו מפתח מבצע רק פקודות חתומות. כך תוכנת מורה שלא אושרה באדמין לא שולטת בתלמידים.
+# =====================================================================
+LAN_OPEN_WITH_KEY = ("SCHOOL_KEY", "LICENSE_TOKEN", "UPDATE_AVAILABLE")    # חתומים בעצמם על ידי האדמין
+
+def _lan_canon(p):
+    return json.dumps({k: v for k, v in p.items() if k != "auth"}, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+def lan_sign(K, payload):
+    if not K: return payload
+    p = dict(payload); p.pop("auth", None)
+    p["auth"] = _hm(_hm(K, b"icad-lan"), _lan_canon(p)).hex()[:32]
+    return p
+
+def lan_verify(K, payload):
+    a = payload.get("auth") if isinstance(payload, dict) else None
+    if not K or not isinstance(a, str): return False
+    return _hmac.compare_digest(a, _hm(_hm(K, b"icad-lan"), _lan_canon(payload)).hex()[:32])
