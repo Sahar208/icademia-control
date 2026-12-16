@@ -157,13 +157,13 @@ jobs:
           REMOTE="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
           cd pkg/05_Update_Release
           for attempt in 1 2 3 4 5; do
-            rm -rf .git licenses.json license_codes.json seat_releases.json
+            rm -rf .git licenses.json license_codes.json seat_releases.json key_grants.json
             git init -q
             git checkout -q -b release
             LEASE=$(git ls-remote "$REMOTE" refs/heads/release | cut -f1)
             if [ -n "$LEASE" ]; then
               if ! git fetch -q --depth=1 "$REMOTE" release; then echo "fetch failed - retrying"; sleep 5; continue; fi
-              for f in licenses.json license_codes.json seat_releases.json; do
+              for f in licenses.json license_codes.json seat_releases.json key_grants.json; do
                 if git cat-file -e "FETCH_HEAD:$f" 2>/dev/null; then git show "FETCH_HEAD:$f" > "$f"; fi
               done
             fi

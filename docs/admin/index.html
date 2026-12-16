@@ -185,7 +185,7 @@ function norm(s, sym) {
   delete s.active; s.seats = +(s.seats ?? s.quota ?? DEFAULT_SEATS); delete s.quota;
   s.expiry = s.expiry || DEFAULT_EXPIRY; s.serial = +(s.serial || 0); s.token = s.token || ""; s.code = s.code || "";
   for (const k of ["reg_teachers","reg_students","history","notes"]) if (!Array.isArray(s[k])) s[k] = [];
-  s.seen = s.seen || {}; s.tnames = s.tnames || {}; s.released = s.released || {}; s.first = s.first || {}; s.usage = s.usage || {}; s.contact = s.contact || {}; s.updated = s.updated || 0; s.created = s.created || Date.now();
+  s.seen = s.seen || {}; s.tnames = s.tnames || {}; s.released = s.released || {}; s.first = s.first || {}; s.usage = s.usage || {}; s.tkeys = s.tkeys || {}; s.approved = s.approved || {}; s.contact = s.contact || {}; s.updated = s.updated || 0; s.created = s.created || Date.now();
   return s;
 }
 function mergeDb(remote, local) {
@@ -207,6 +207,9 @@ function mergeDb(remote, local) {
     win.first = Object.assign({}, a.first); for (const [c, t] of Object.entries(b.first || {})) win.first[c] = Math.min(win.first[c] || Infinity, t);
     win.usage = structuredClone(a.usage || {}); for (const [c, u] of Object.entries(b.usage || {})) { const w = (win.usage[c] ||= { days: {} });
       for (const [d, r] of Object.entries(u.days || {})) if (!w.days[d] || (r.m || 0) >= (w.days[d].m || 0)) w.days[d] = r; }
+    win.tkeys = Object.assign({}, a.tkeys); for (const [c, v] of Object.entries(b.tkeys || {})) if (!(win.tkeys[c]?.ts > v.ts)) win.tkeys[c] = v;
+    { const ka = a.ckeyTs || 0, kb = b.ckeyTs || 0, src = kb >= ka ? b : a; win.ckey = src.ckey; win.ckeyPrev = src.ckeyPrev; win.ckeyTs = src.ckeyTs; win.ckeyKid = src.ckeyKid; win.approved = Object.assign({}, src.approved); }
+    win.grantPending = (a.grantPending?.ts || 0) > (b.grantPending?.ts || 0) ? a.grantPending : b.grantPending;
     win.relPending = (a.relPending?.ts || 0) > (b.relPending?.ts || 0) ? a.relPending : b.relPending;
     // מחשב ששוחרר ע"י האדמין לא חוזר לרשימה, אלא אם נראה שוב אחרי השחרור
     win.reg_teachers = win.reg_teachers.filter(c => !(win.released["T:" + c] >= (win.seen[c] || 0)));
@@ -344,6 +347,59 @@ async function retryPending(sym) {
 
 // שחרור מושבים: רק האדמין. נחתם ב-GitHub Actions (ICAD_SEED) ונכתב ל-seat_releases.json, כך שאי אפשר לזייף שחרור.
 // key: "T:<מחשב>" למחשב מורה, שם המחשב לתלמיד (כמו ברשימת המושבים של תוכנת המורה).
+// אישור מורים: מפתח הענן של בית הספר נעטף בדפדפן למפתח של כל מורה, ונחתם ב-GitHub Actions (key_grants.json).
+// rotate = מפתח חדש (ביטול אישור של מורה): נשלח לכל המורים המאושרים חוץ ממנו.
+async function grantKeys(sym, comps, opt = {}) {
+  const s = ST.db.schools[sym]; if (!s) return;
+  if (s.grantPending && !s.grantPending.error) { toast("יש כבר אישור בתהליך לבית הספר הזה"); return; }
+  const targets = comps.filter(c => /^[0-9a-f]{64}$/.test(s.tkeys[c]?.pub || ""));
+  if (!targets.length && !opt.revoked) { toast("למחשב הזה עוד אין מפתח הצפנה. הוא יופיע אחרי שתוכנת המורה תתעדכן לגרסה החדשה."); return; }
+  const fresh = opt.rotate || !s.ckey, K = fresh ? I.randBytes(32) : I.hex2b(s.ckey);
+  const rid = "k" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  s.grantPending = { rid, comps: targets, ts: Date.now(), why: opt.why || "", newKey: fresh ? I.b2hex(K) : null, rotate: !!opt.rotate, revoked: opt.revoked || null, pubs: Object.fromEntries(targets.map(c => [c, s.tkeys[c].pub])) };
+  s.updated = Date.now(); markDirty(); await saveDb();           // המפתח החדש נשמר בתיק המוצפן לפני שהוא נשלח
+  if (opt.revoked && !targets.length) return finishGrant(s, s.grantPending);
+  const grants = [];
+  for (const c of targets) grants.push({ sym, ...(await I.wrapForTeacher(K, s.tkeys[c].pub)) });
+  try {
+    await gh(`actions/workflows/${SIGN_WF}/dispatches`, { method: "POST", body: { ref: "main", inputs: { request: JSON.stringify({ id: rid, ops: [], grants }) } } });
+  } catch (e) {
+    s.grantPending.error = e.status === 403 || e.status === 404 ? "לטוקן אין הרשאה להפעיל את החתימה (Actions: Read and write)." : "שליחת הבקשה ל-GitHub נכשלה (" + (e.detail || e.status || e.message) + ")";
+    markDirty(); render(); toast(s.grantPending.error); return;
+  }
+  const P = s.grantPending, deadline = P.ts + 8 * 60000, kid = await I.keyId(K);
+  while (Date.now() < deadline) {
+    await sleep(6000);
+    if (s.grantPending !== P) return;
+    try {
+      const f = await ghGetFile(REL_BRANCH, "key_grants.json");
+      const mine = (f ? (JSON.parse(f.text)[sym] || []) : []).filter(b => b.payload?.includes(`"req":"${P.rid}"`));
+      if (mine.length >= targets.length) {
+        for (const b of mine) { const p = await I.openBlob(b, SYSTEM_PUB); if (!p || p.kind !== "key_grant" || p.kid !== kid || String(p.sym) !== sym) { P.error = "האישור שחזר מ-GitHub לא עבר אימות"; break; } }
+        if (!P.error) return finishGrant(s, P);
+        break;
+      }
+      const runs = await gh(`actions/workflows/${SIGN_WF}/runs?per_page=15&event=workflow_dispatch&_=${Date.now()}`);
+      const run = (runs.workflow_runs || []).find(r => (r.display_title || r.name || "").includes(P.rid));
+      if (run && run.status === "completed" && run.conclusion !== "success") { P.error = "החתימה ב-GitHub נכשלה"; P.run = run.html_url; break; }
+    } catch (err) {}
+  }
+  if (!P.error) P.error = "לא התקבלה תשובה מ-GitHub בזמן";
+  markDirty(); render(true); toast(P.error);
+}
+async function finishGrant(s, P) {
+  if (P.newKey) { if (s.ckey) s.ckeyPrev = s.ckey; s.ckey = P.newKey; s.ckeyTs = Date.now(); }
+  s.ckeyKid = s.ckey ? await I.keyId(I.hex2b(s.ckey)) : "";
+  if (P.rotate) s.approved = {};
+  for (const c of P.comps) s.approved[c] = P.pubs[c];
+  if (P.revoked) delete s.approved[P.revoked];
+  const nm = c => s.tnames[c]?.n || c;
+  s.history.push({ ts: Date.now(), action: P.revoked ? "revoke" : "approve", text: (P.revoked ? "בוטל אישור: " + nm(P.revoked) + ". מפתח חדש נשלח ל: " : "") + (P.comps.map(nm).join(", ") || "—") + (P.why ? " · " + P.why : "") });
+  delete s.grantPending; s.updated = Date.now(); markDirty();
+  (document.activeElement?.matches("input,textarea,select") || document.querySelector("dialog[open]") ? 0 : render(true));
+  toast(P.revoked ? "האישור בוטל והמפתח הוחלף" : `אושרו ${P.comps.length} מורים. המפתח יגיע אליהם תוך כמה דקות.`);
+}
+
 async function releaseSeats(sym, keys, why) {
   const s = ST.db.schools[sym]; if (!s || !keys.length) return;
   if (s.relPending && !s.relPending.error) { toast("יש כבר שחרור בתהליך לבית הספר הזה"); return; }
@@ -430,6 +486,8 @@ function handlePkt(d, ts = Date.now(), hist = false) {
   }
   if (d.role === "teacher") {
     reg(comp, "teacher");
+    if (s && /^[0-9a-f]{64}$/.test(d.tpub || "")) { const o = s.tkeys[comp];         // מפתח ההצפנה של מחשב המורה (לאישור)
+      if (!o || ts > o.ts) { if (!o || o.pub !== d.tpub || o.kid !== String(d.kid || "")) ST.liveDirty = true; s.tkeys[comp] = { pub: d.tpub, kid: String(d.kid || ""), ts }; } }
     const tn = String(d.teacher_name || "").trim().slice(0, 60);
     if (s && tn && !(s.tnames[comp]?.ts >= ts)) { if (s.tnames[comp]?.n !== tn) ST.liveDirty = true; s.tnames[comp] = { n: tn, ts }; }
     for (const c of d.connected_students || []) { reg(c, "student"); if (!hist) (L.s[sym] ||= {})[c] = ts; }
@@ -452,7 +510,7 @@ function handlePkt(d, ts = Date.now(), hist = false) {
 const attBudget = { n: 150 };       // כמה קבצים מצורפים מותר לקרוא (מתמלא מחדש בכל סבב חי)
 // מצב החיבור לענן (ntfy.sh): רשתות עם סינון חוסמות אותו לפעמים, ואז לא רואים אף מחשב
 const NET = { ok: 0, fail: 0, err: "" };
-async function pollRoom(room, since, hist) {
+async function pollRoom(room, since, hist, K) {
   let r;
   try { r = await fetch(`https://ntfy.sh/${room}/json?poll=1&since=${since}`); if (!r.ok) throw new Error("HTTP " + r.status); NET.ok = Date.now(); }
   catch (e) { NET.fail = Date.now(); NET.err = String(e.message || e).slice(0, 60); throw e; }
@@ -465,17 +523,20 @@ async function pollRoom(room, since, hist) {
       attBudget.n--; try { const a = await fetch(ev.attachment.url); if (a.ok) m = (await a.text()).trim(); } catch (_) {}
     }
     if (m.startsWith("ICAD_PKT:")) m = m.slice(9).trim();
+    if (K) { if (!m.startsWith("ICAD_ENC:")) continue; m = (await I.openSealed(K, m, room)) || ""; }   // חדר סודי: רק הודעות מוצפנות ומאומתות
     if (m.startsWith("{")) try { handlePkt(JSON.parse(m), hist ? (ev.time || 0) * 1000 : Math.min(Date.now(), (ev.time || Infinity) * 1000), hist); } catch (_) {}
   }
 }
+// מפתחות הענן של בית ספר (הנוכחי והקודם, למקרה של החלפת מפתח)
+const schoolKeys = s => [s?.ckey, s?.ckeyPrev].filter(Boolean).map(h => I.hex2b(h));
 // היסטוריה: הענן שומר את הדיווחים כ-12 שעות. דוגמים את 20 השניות האחרונות של כל חלון של 10 דקות.
 const backfilled = new Set();
 async function backfill(syms) {
   syms = syms.filter(x => !backfilled.has(x)); syms.forEach(x => backfilled.add(x));
   const jobs = [], w0 = Math.floor(Date.now() / 600000);
-  for (const sym of syms) for (let back = 1; back <= 72; back++) jobs.push([sym, w0 - back]);
-  const run = async () => { for (let j; (j = jobs.shift());) { const [sym, w] = j;
-    try { await pollRoom(`ic274_${sym}_telemetry_${w}`, (w + 1) * 600 - 25, true); } catch (e) {} } };
+  for (const sym of syms) for (let back = 1; back <= 72; back++) { jobs.push([sym, w0 - back, null]); for (const K of schoolKeys(ST.db.schools[sym])) jobs.push([sym, w0 - back, K]); }
+  const run = async () => { for (let j; (j = jobs.shift());) { const [sym, w, K] = j;
+    try { await pollRoom(K ? await I.secretRoom(K, sym, "telemetry", w) : `ic274_${sym}_telemetry_${w}`, (w + 1) * 600 - 25, true, K); } catch (e) {} } };
   await Promise.all(Array.from({ length: 6 }, run));
   if (ST.liveDirty) { ST.liveDirty = false; markDirty(); }
   render(true);
@@ -492,9 +553,12 @@ async function pollLoop() {
   for (;;) {
     attBudget.n = Math.max(attBudget.n, 60);
     const syms = [...Object.keys(ST.db.schools).filter(k => ST.db.schools[k].status !== "cancelled"), ""];
+    const w = Math.floor(Date.now() / 600000), tasks = [];
     for (const sym of syms) for (const back of [0, 1]) {
-      try { await pollRoom(I.cloudRoom(sym, "telemetry", back), "25s", false); } catch (e) {}
+      tasks.push(() => pollRoom(I.cloudRoom(sym, "telemetry", back), "25s", false));
+      for (const K of schoolKeys(ST.db.schools[sym])) tasks.push(async () => pollRoom(await I.secretRoom(K, sym, "telemetry", w - back), "25s", false, K));
     }
+    await Promise.all(Array.from({ length: 8 }, async () => { for (let t; (t = tasks.shift());) try { await t(); } catch (e) {} }));
     if (seenIds.size > 4000) seenIds.clear();
     if (ST.liveDirty && Date.now() - (ST.lastLiveSave || 0) > 120000) { ST.liveDirty = false; ST.lastLiveSave = Date.now(); markDirty(); }
     if (!document.querySelector("dialog[open]") && !document.activeElement?.matches("input,textarea,select")) render(true);
@@ -603,9 +667,12 @@ function viewSchool(sym) {
   const s = ST.db.schools[sym]; if (!s) return shell("home", `<div class="empty">בית הספר לא נמצא. <a href="#home">חזרה</a></div>`);
   const P = s.pending;
   const [k, t] = statusOf(s), used = usedSeats(sym), ov = overflow(sym), onT = alive(ST.live.t[sym]), onS = alive(ST.live.s[sym]);
-  const A = { release: "שחרור מושבים", created: "בית הספר נוסף", issue: "הנפקת רישיון", update: "עדכון רישיון", pause: "השהיה", resume: "חידוש", cancel: "ביטול", restore: "שחזור", sync: "סנכרון", rebroadcast: "שידור חוזר" };
+  const A = { approve: "אישור מורה", revoke: "ביטול אישור מורה", release: "שחרור מושבים", created: "בית הספר נוסף", issue: "הנפקת רישיון", update: "עדכון רישיון", pause: "השהיה", resume: "חידוש", cancel: "ביטול", restore: "שחזור", sync: "סנכרון", rebroadcast: "שידור חוזר" };
   const comps = [...s.reg_teachers.map(c => ["מורה", c, "T:" + c]), ...s.reg_students.map(c => ["תלמיד", c, c])];
-  const RP = s.relPending, tn = c => s.tnames[c]?.n || "";
+  const RP = s.relPending, tn = c => s.tnames[c]?.n || "", GP = s.grantPending;
+  const tstat = c => { const k = s.tkeys[c]; if (!k) return `<span class="sub">גרסה ישנה, בלי הצפנה</span>`;
+    if (s.approved[c] && s.approved[c] === k.pub) return k.kid && s.ckeyKid && k.kid === s.ckeyKid ? `<span class="pill p-active">🔐 מאושר</span> <button type="button" class="dng" data-revoke="${esc(c)}" ${GP && !GP.error ? "disabled" : ""}>ביטול אישור</button>` : `<span class="pill p-none">🔐 מאושר, המפתח בדרך</span>`;
+    return `<button type="button" class="pri" data-approve="${esc(c)}" ${GP && !GP.error ? "disabled" : ""}>אישור מורה</button>`; };
   const head = `<section class="dhead"><div class="wrap"><a href="#home">← כל בתי הספר</a>
    <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><h2>${esc(s.name)}</h2><span class="pill p-${k}" style="font-size:15px">${t}</span></div>
    <div class="sub num">סמל מוסד ${esc(sym)}${s.contact.city ? " · " + esc(s.contact.city) : ""} · נוצר ${fmtD(new Date(s.created).toISOString().slice(0, 10))}</div>
@@ -638,10 +705,14 @@ function viewSchool(sym) {
       <div class="lic"><div><b class="num">${r.used}/${r.seats}</b><span>מושבים לפי תוכנת המורה</span></div><div><b class="num">${fmtD(r.expires)}</b><span>תוקף אצל המורה</span></div><div><b class="num">${r.students}</b><span>תלמידים מחוברים</span></div></div>
       <p class="hint">דיווח אחרון: ${fmtTs(r.ts)} ממחשב ${esc(r.comp)}${tn(r.comp) ? " (" + esc(tn(r.comp)) + ")" : ""}${r.ver ? ", גרסה " + esc(r.ver) : ""}${r.overflow ? `. <b style="color:var(--red)">${r.overflow} מחשבים מעבר למכסה</b>` : ""}</p>`; })()}</div>
    <div class="card"><h3>מחשבים שנראו (${s.reg_teachers.length} מורים · ${s.reg_students.length} תלמידים)</h3>
+    ${GP ? (GP.error ? `<div class="banner e">אישור המורים לא הושלם: ${esc(GP.error)}${GP.run ? ` <a href="${esc(GP.run)}" target="_blank" rel="noopener">פרטים ב-GitHub</a>` : ""} <div class="acts" style="margin-top:8px"><button data-a="grantretry" class="pri">לנסות שוב</button><button data-a="grantdismiss">ביטול</button></div></div>`
+      : `<div class="banner g">שולח את מפתח ההצפנה ל-${GP.comps.length} מורים (נחתם ב-GitHub, בערך דקה)…</div>`) : ""}
+    ${(() => { const pend = s.reg_teachers.filter(c => s.tkeys[c] && s.approved[c] !== s.tkeys[c].pub); return pend.length > 1 && !(GP && !GP.error) ? `<div class="acts" style="margin-bottom:8px"><button class="pri" data-a="approveall">אישור כל ${pend.length} המורים שממתינים</button></div>` : ""; })()}
     ${RP ? (RP.error ? `<div class="banner e">שחרור המושבים לא הושלם: ${esc(RP.error)}${RP.run ? ` <a href="${esc(RP.run)}" target="_blank" rel="noopener">פרטים ב-GitHub</a>` : ""} <div class="acts" style="margin-top:8px"><button data-a="relretry" class="pri">לנסות שוב</button><button data-a="reldismiss">ביטול</button></div></div>`
       : `<div class="banner g">משחרר ${RP.keys.length} מושבים (נחתם ב-GitHub, בערך דקה)…</div>`) : ""}
-    ${comps.length ? `<ul class="list">${comps.map(([r, c, key]) => `<li><label style="display:flex;gap:8px;align-items:center;margin:0;font-weight:400"><input type="checkbox" data-rel="${esc(key)}" ${RP && !RP.error ? "disabled" : ""} style="width:auto"><span class="dot ${(r === "מורה" ? onT : onS).includes(c) ? "on" : ""}"></span>${r === "מורה" && tn(c) ? `מורה: <b>${esc(tn(c))}</b> <span class="sub">(${esc(c)})</span>` : `${r}: ${esc(c)}`}</label><span class="sub">${s.first[c] ? "התחבר לראשונה " + fmtTs(s.first[c]) + " · " : ""}לאחרונה ${fmtTs(s.seen[c])}</span></li>`).join("")}</ul>
+    ${comps.length ? `<ul class="list">${comps.map(([r, c, key]) => `<li><label style="display:flex;gap:8px;align-items:center;margin:0;font-weight:400"><input type="checkbox" data-rel="${esc(key)}" ${RP && !RP.error ? "disabled" : ""} style="width:auto"><span class="dot ${(r === "מורה" ? onT : onS).includes(c) ? "on" : ""}"></span>${r === "מורה" && tn(c) ? `מורה: <b>${esc(tn(c))}</b> <span class="sub">(${esc(c)})</span>` : `${r}: ${esc(c)}`}</label>${r === "מורה" ? `<span style="margin-inline-start:auto;display:flex;gap:6px;align-items:center">${tstat(c)}</span>` : ""}<span class="sub">${s.first[c] ? "התחבר לראשונה " + fmtTs(s.first[c]) + " · " : ""}לאחרונה ${fmtTs(s.seen[c])}</span></li>`).join("")}</ul>
       <div class="acts" style="margin-top:8px"><button class="warn" data-a="release" ${RP && !RP.error ? "disabled" : ""}>שחרור המושבים שסומנו</button></div>` : `<p class="hint">עוד לא התקבל דיווח ממחשבים של בית הספר.</p>`}
+    <p class="hint">🔐 <b>הצפנת הענן:</b> מורה שאושר מקבל את מפתח בית הספר, ומעביר אותו לתלמידים ברשת של בית הספר. מאז הפקודות והדיווחים בענן מוצפנים, ופקודה לא מוצפנת לא מתקבלת אצל תלמיד שיש לו מפתח. מורה שלא אושר שולט בתלמידים רק ברשת המקומית.</p>
     <p class="hint">כל מחשב שהתחבר פעם אחת נגרע מהרישיון, גם כשהוא כבוי. רק מכאן אפשר לשחרר מושב (למשל מחשב שיצא מהשירות). מחשב ששוחרר ויתחבר שוב יתפוס מושב מחדש.</p></div>
    <div class="card"><h3>שימוש בתוכנה</h3>${usageHtml(s)}</div>
    <div class="card"><h3>יומן ותיעוד</h3>
@@ -767,6 +838,12 @@ function bindSchool(sym) {
     const v = b.dataset.copy === "code" ? I.prettyCompact(s.code) : s.token;
     try { await navigator.clipboard.writeText(v); toast("הועתק"); } catch (e) { toast("ההעתקה נחסמה. סמן את הקוד והעתק ידנית"); }
   });
+  document.querySelectorAll("[data-approve]").forEach(b => b.onclick = () => { const c = b.dataset.approve;
+    confirmDialog("אישור מורה", `לאשר את <b>${esc(s.tnames[c]?.n || c)}</b> (מחשב ${esc(c)}) ב${esc(s.name)}? המורה יקבל את מפתח ההצפנה של בית הספר ויוכל לשלוט בתלמידים גם דרך הענן.`, "אישור", "pri", async why => { grantKeys(sym, [c], { why }); }); });
+  document.querySelectorAll("[data-revoke]").forEach(b => b.onclick = () => { const c = b.dataset.revoke;
+    const keep = Object.keys(s.approved).filter(x => x !== c && s.tkeys[x]?.pub === s.approved[x]);
+    confirmDialog("ביטול אישור מורה", `לבטל את האישור של <b>${esc(s.tnames[c]?.n || c)}</b>? נוצר מפתח חדש לבית הספר ונשלח רק ל-${keep.length} המורים המאושרים האחרים. התלמידים יקבלו אותו מהם ברשת.`, "ביטול האישור", "dng",
+      async why => { grantKeys(sym, keep, { rotate: true, revoked: c, why }); }); });
   document.querySelectorAll("[data-send]").forEach(b => b.onclick = () => {
     const txt = `רישיון iCademiA Control – ${s.name} (סמל ${s.symbol})\n${s.seats} מושבים, בתוקף עד ${fmtD(s.expiry)}\n\nהרישיון מגיע לתוכנת המורה לבד תוך עד 10 דקות. רק אם הוא לא הגיע: בתוכנת המורה לוחצים 🔑 רישיון ומדביקים את הקוד.\n\n${s.code ? "קוד קצר:\n" + I.prettyCompact(s.code) + "\n\n" : ""}קוד מלא:\n${s.token}`;
     if (b.dataset.send === "wa") {
@@ -798,6 +875,9 @@ function bindSchool(sym) {
       confirmDialog("שחרור מושבים", `לשחרר ${keys.length} מושבים ב${esc(s.name)}? ${esc(names.join(", "))}. המחשבים יוסרו מהרישיון אצל המורה, ואם יתחברו שוב יתפסו מושב מחדש.`, "שחרור", "warn",
         async why => { releaseSeats(sym, keys, why); });
     }
+    if (a === "approveall") grantKeys(sym, s.reg_teachers.filter(c => s.tkeys[c] && s.approved[c] !== s.tkeys[c].pub));
+    if (a === "grantretry") { const G = s.grantPending; delete s.grantPending; G.revoked ? grantKeys(sym, G.comps, { rotate: true, revoked: G.revoked, why: G.why }) : grantKeys(sym, G.comps, { why: G.why }); }
+    if (a === "grantdismiss") { delete s.grantPending; s.updated = Date.now(); markDirty(); render(); }
     if (a === "relretry") { const R = s.relPending; delete s.relPending; releaseSeats(sym, R.keys, R.why); }
     if (a === "reldismiss") { delete s.relPending; s.updated = Date.now(); markDirty(); render(); }
     if (a === "file") download(`icademia_license_${sym}.icadlic`, `iCademiA Control - License / רישיון\r\n${s.name} | seats=${s.seats} | expires=${s.expiry}\r\n\r\n${s.token}\r\n\r\nShort code / קוד קצר:\r\n${I.prettyCompact(s.code)}\r\n`, "text/plain");

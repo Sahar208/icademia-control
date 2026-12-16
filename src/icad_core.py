@@ -798,3 +798,164 @@ def self_install(exe_name, install_dir, version):
         except Exception:
             pass
     return me            # לא הצלחנו להתקין – רצים במקום (עדכונים יחליפו את הקובץ הזה)
+
+# =====================================================================
+#  8.  הצפנת הענן: מפתח בית ספר, חדרים סודיים, אישור מורים
+#  - האדמין יוצר מפתח K לכל בית ספר, ושולח אותו למורה שאישר: מוצפן למפתח X25519 של המורה,
+#    וחתום ב-GitHub Actions (ICAD_SEED) כדי שאיש לא יוכל לשתול מפתח מזויף.
+#  - המורה מעביר את K לתלמידים רק ברשת המקומית, יחד עם האישור החתום (התלמיד בודק את החתימה).
+#  - עם K: שמות החדרים בענן סודיים, וכל הודעה מוצפנת ומאומתת (HMAC-SHA256). מהיר מאוד: hashlib בלבד.
+# =====================================================================
+import hmac as _hmac
+
+_X_P = 2 ** 255 - 19
+
+def x25519(k32, u32):
+    """RFC 7748."""
+    k = bytearray(k32); k[0] &= 248; k[31] &= 127; k[31] |= 64
+    k = int.from_bytes(k, "little")
+    x1 = int.from_bytes(u32, "little") & ((1 << 255) - 1)
+    x2, z2, x3, z3, swap = 1, 0, x1, 1, 0
+    for t in range(254, -1, -1):
+        kt = (k >> t) & 1
+        swap ^= kt
+        if swap: x2, x3, z2, z3 = x3, x2, z3, z2
+        swap = kt
+        A = (x2 + z2) % _X_P; AA = A * A % _X_P; B = (x2 - z2) % _X_P; BB = B * B % _X_P; E = (AA - BB) % _X_P
+        C = (x3 + z3) % _X_P; D = (x3 - z3) % _X_P; DA = D * A % _X_P; CB = C * B % _X_P
+        x3 = (DA + CB) ** 2 % _X_P; z3 = x1 * (DA - CB) ** 2 % _X_P
+        x2 = AA * BB % _X_P; z2 = E * (AA + 121665 * E) % _X_P
+    if swap: x2, x3, z2, z3 = x3, x2, z3, z2
+    return (x2 * pow(z2, _X_P - 2, _X_P) % _X_P).to_bytes(32, "little")
+
+_X_BASE = (9).to_bytes(32, "little")
+
+def _hm(k, m):
+    return _hmac.new(k, m, hashlib.sha256).digest()
+
+def key_id(K):
+    return _hm(K, b"icad-kid").hex()[:16]
+
+def secret_room(K, sym, suffix, window):
+    return "ic5_" + _hm(_hm(K, b"icad-room"), ("%s|%s|%d" % (sym, suffix, window)).encode()).hex()[:24]
+
+def _keystream(ke, nonce, n):
+    out = bytearray(); c = 0
+    while len(out) < n:
+        out += _hm(ke, nonce + c.to_bytes(4, "big")); c += 1
+    return bytes(out[:n])
+
+def seal(K, data, aad=""):
+    """data: bytes. aad = שם החדר, כך שאי אפשר להעביר הודעה לחדר/חלון אחר."""
+    ke, km = _hm(K, b"icad-enc"), _hm(K, b"icad-mac")
+    nonce = secrets.token_bytes(12)
+    n = len(data)
+    ct = (int.from_bytes(data, "big") ^ int.from_bytes(_keystream(ke, nonce, n), "big")).to_bytes(n, "big") if n else b""
+    tag = _hm(km, aad.encode() + b"|" + nonce + ct)[:16]
+    return "ICAD_ENC:" + b64u(nonce + ct + tag)
+
+def open_sealed(K, txt, aad=""):
+    """מחזיר (bytes, nonce) או (None, None)."""
+    try:
+        raw = b64u_d(txt.strip()[9:])
+        if len(raw) < 28: return None, None
+        nonce, ct, tag = raw[:12], raw[12:-16], raw[-16:]
+        km = _hm(K, b"icad-mac")
+        if not _hmac.compare_digest(tag, _hm(km, aad.encode() + b"|" + nonce + ct)[:16]): return None, None
+        n = len(ct)
+        pt = (int.from_bytes(ct, "big") ^ int.from_bytes(_keystream(_hm(K, b"icad-enc"), nonce, n), "big")).to_bytes(n, "big") if n else b""
+        return pt, nonce
+    except Exception:
+        return None, None
+
+def grant_kek(shared, tpub, epub):
+    return _hm(shared, b"icad-grant|" + tpub + epub)
+
+def unwrap_grant(p, tsk):
+    """המורה פותח את המפתח שנשלח אליו. מחזיר K או None."""
+    try:
+        tpub, epub = bytes.fromhex(p["tpub"]), bytes.fromhex(p["epub"])
+        kek = grant_kek(x25519(tsk, epub), tpub, epub)
+        wk = bytes.fromhex(p["wk"])
+        if not _hmac.compare_digest(bytes.fromhex(p["wmac"]), _hm(kek, b"mac|" + wk)[:16]): return None
+        K = bytes(a ^ b for a, b in zip(wk, _hm(kek, b"wrap")))
+        return K if key_id(K) == p.get("kid") else None
+    except Exception:
+        return None
+
+def load_or_create_xkey(path):
+    try:
+        d = json.load(open(path, encoding="utf-8"))
+        sk = bytes.fromhex(d["sk"])
+        if len(sk) == 32: return sk, x25519(sk, _X_BASE).hex()
+    except Exception:
+        pass
+    sk = secrets.token_bytes(32)
+    try:
+        with open(path, "w", encoding="utf-8") as f: json.dump({"sk": sk.hex()}, f)
+    except Exception:
+        pass
+    return sk, x25519(sk, _X_BASE).hex()
+
+class CloudKey:
+    """מפתח הענן לכל סמל מוסד, נשמר עם האישור החתום שממנו הגיע (כדי להעביר אותו לתלמידים)."""
+    def __init__(self, path, pub_hex, symbol_fn):
+        self.path, self.pub, self.sym = path, pub_hex, symbol_fn
+        self.lock = threading.Lock()
+        try:
+            d = json.load(open(path, encoding="utf-8"))
+            self.d = d if isinstance(d, dict) else {}
+        except Exception:
+            self.d = {}
+        self._cache = {}
+
+    def _rec(self):
+        return self.d.get(str(self.sym() or ""))
+
+    def key(self):
+        r = self._rec()
+        if not r: return None
+        k = self._cache.get(r["k"])
+        if k is None:
+            k = self._cache[r["k"]] = bytes.fromhex(r["k"])
+        return k
+
+    def kid(self):
+        r = self._rec(); return r["kid"] if r else ""
+
+    def grant(self):
+        r = self._rec(); return r.get("grant") if r else None
+
+    def _store(self, sym, K, p, blob):
+        with self.lock:
+            old = self.d.get(sym)
+            if old and float(old.get("ts", 0)) >= float(p.get("ts", 0)): return False
+            self.d[sym] = {"k": K.hex(), "kid": key_id(K), "ts": float(p.get("ts", 0)), "grant": blob}
+            try:
+                tmp = self.path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f: json.dump(self.d, f)
+                os.replace(tmp, self.path)
+            except Exception:
+                pass
+            return True
+
+    def _check(self, blob):
+        p = open_blob(blob, self.pub) if isinstance(blob, dict) else None
+        if not isinstance(p, dict) or p.get("kind") != "key_grant": return None
+        sym = str(self.sym() or "")
+        return p if sym and str(p.get("sym")) == sym else None
+
+    def accept_grant(self, blob, tsk, tpub_hex):
+        """מורה: אישור שנשלח אליו מהאדמין."""
+        p = self._check(blob)
+        if not p or p.get("tpub") != tpub_hex: return False
+        K = unwrap_grant(p, tsk)
+        return bool(K) and self._store(str(p["sym"]), K, p, blob)
+
+    def accept_key(self, k_hex, blob):
+        """תלמיד: מפתח שהמורה העביר ברשת המקומית, עם האישור החתום."""
+        p = self._check(blob)
+        try: K = bytes.fromhex(str(k_hex))
+        except Exception: return False
+        if not p or len(K) != 32 or key_id(K) != p.get("kid"): return False
+        return self._store(str(p["sym"]), K, p, blob)
