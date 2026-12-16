@@ -142,7 +142,48 @@ def _load_json(path, default):
     except Exception: return default
 
 TEACHER_VERSION = APP_VERSION
-classes_list = _load_json(T_CLS_FILE, ["כיתה ח1", "כיתה ח2", "כיתה ט1"])
+classes_list = _load_json(T_CLS_FILE, [])   # מורה חדש מתחיל בלי כיתות פרטיות – רואה את כיתות בית הספר מהתלמידים
+if not isinstance(classes_list, list): classes_list = []
+
+def norm_class(n):
+    """השוואת שמות כיתות בלי רווחים/גרשיים/המילה 'כיתה' – מונע כפילויות כמו 'ח2' מול 'כיתה ח2'."""
+    t = str(n or "").strip()
+    if t.startswith("כיתה"): t = t[4:]
+    return "".join(ch for ch in t if ch not in " \t'\"׳״-_").lower()
+
+def _school_cls_file():
+    return os.path.join(TDATA_DIR, f"school_classes_{SCHOOL_SYMBOL or 'none'}.json")
+
+school_classes_seen = {}   # שם כיתה -> {"n": מס' תלמידים שנראו, "seen": זמן} – נשמר כדי שהכיתות יופיעו גם לפני שהתלמידים מחוברים
+
+def load_school_classes():
+    global school_classes_seen
+    d = _load_json(_school_cls_file(), {})
+    school_classes_seen = d if isinstance(d, dict) else {}
+
+def update_school_classes():
+    """אוסף את כל הכיתות שהתלמידים מדווחים עליהם (מכל המורים בבית הספר)."""
+    cnt = {}
+    for inf in list(active_students.values()):
+        for c in (inf.get("classes") or []):
+            c = str(c).strip()
+            if c: cnt[c] = cnt.get(c, 0) + 1
+    changed = False
+    now = time.time()
+    for c, n in cnt.items():
+        rec = school_classes_seen.get(c)
+        if not rec or rec.get("n", 0) != n or now - rec.get("seen", 0) > 600:
+            school_classes_seen[c] = {"n": n, "seen": now}; changed = True
+    if changed:
+        try: open(_school_cls_file(), "w", encoding="utf-8").write(json.dumps(school_classes_seen, ensure_ascii=False))
+        except Exception: pass
+    return cnt
+
+def find_school_class(name):
+    k = norm_class(name)
+    for c in list(classes_list) + list(school_classes_seen.keys()):
+        if norm_class(c) == k: return c
+    return None
 url_favorites = _load_json(T_FAV_FILE, [
     {"title": "Google Classroom", "url": "https://classroom.google.com"},
     {"title": "אופק - מטח", "url": "https://ofek.cet.ac.il"},
@@ -636,7 +677,7 @@ def command_tx_worker():
             push_pool.submit(cloud_post, "commands", payload)
 
 def broadcast_cmd(payload, bypass_license=False):
-    if not bypass_license and payload.get("command") not in ("UNLOCK", "EXIT_EXAM", "STOP_TEACHER_BROADCAST", "OTA_UPDATE", "HIDE_PILL", "SHOW_PILL", "CLEAR_HELP", "PING_STUDENT"):
+    if not bypass_license and payload.get("command") not in ("UNLOCK", "EXIT_EXAM", "STOP_TEACHER_BROADCAST", "OTA_UPDATE", "HIDE_PILL", "SHOW_PILL", "CLEAR_HELP", "PING_STUDENT", "UNASSIGN_CLASS", "CLEAR_CLASSES"):
         if not is_school_licensed():
             cur = LIC.current()
             messagebox.showwarning("רישיון לא פעיל", f"הרישיון של בית הספר אינו פעיל ({cur['reason']}).\nלא ניתן לשלוט במחשבי התלמידים עד להטמעת רישיון חדש (כפתור 🔑 רישיון).")
@@ -1321,7 +1362,8 @@ ep = tk.Entry(login_f, show="*", font=("Segoe UI", 13), justify="center", width=
 
 def build_dashboard():
     app.configure(bg=C["bg"])
-    class_var = tk.StringVar(value=classes_list[0])
+    load_school_classes()
+    class_var = tk.StringVar(value=(classes_list[0] if classes_list else (sorted(school_classes_seen)[0] if school_classes_seen else "")))
     CURRENT_CLASS[0] = class_var.get()
     class_var.trace_add("write", lambda *a: CURRENT_CLASS.__setitem__(0, class_var.get()))
     show_unassigned_var = tk.BooleanVar(value=True)
@@ -1410,15 +1452,42 @@ def build_dashboard():
         t = t if t else list(v.keys())
         return [c for c in t if c in lic]       # רק מחשבים עם מושב ברישיון
 
+    def all_class_choices():
+        update_school_classes()
+        others = sorted(c for c in school_classes_seen if c not in classes_list)
+        return list(classes_list) + others
+
+    def refresh_class_choices():
+        cb.config(values=all_class_choices())
+
+    def join_school_class(name):
+        if name and name not in classes_list:
+            classes_list.append(name); save_classes_list()
+        refresh_class_choices(); class_var.set(name)
+
     def add_new_class_btn():
-        nc = simpledialog.askstring("יצירת כיתה חדשה", "הזן שם לכיתה החדשה (למשל: כיתה ח3 / מדעים ז1):")
+        nc = simpledialog.askstring("יצירת כיתה / הצטרפות לכיתה", "הזן שם כיתה (למשל: כיתה ח3 / מדעים ז1).\nאם הכיתה כבר קיימת בבית הספר – תצטרף אליה עם התלמידים שכבר משויכים אליה.")
         if nc and nc.strip():
-            clean = nc.strip()
-            if clean not in classes_list:
-                classes_list.append(clean)
-                save_classes_list()
-            cb.config(values=classes_list)
-            class_var.set(clean)
+            clean = " ".join(nc.split())
+            same = find_school_class(clean)
+            if same and same != clean:
+                n = school_classes_seen.get(same, {}).get("n", 0)
+                if not messagebox.askyesno("הכיתה כבר קיימת", f"בבית הספר כבר יש כיתה בשם '{same}' ({n} תלמידים משויכים).\nלהצטרף אליה במקום ליצור כיתה חדשה '{clean}'?\n(לא = ליצור כיתה חדשה בשם שהקלדת)"):
+                    same = None
+            join_school_class(same or clean)
+
+    def delete_class_btn():
+        cur = class_var.get()
+        if cur not in classes_list:
+            messagebox.showinfo("הסרת כיתה", f"'{cur}' אינה ברשימת הכיתות שלך (זו כיתה של בית הספר)." if cur else "לא נבחרה כיתה.")
+            return
+        n = sum(1 for i in active_students.values() if cur in (i.get("classes") or []))
+        if messagebox.askyesno("הסרת כיתה מהרשימה שלי", f"להסיר את '{cur}' מרשימת הכיתות שלך?\n\nהתלמידים ({n} מחוברים) יישארו משויכים אליה, כך שמורים אחרים ימשיכו לראות אותה.\nכדי לנקות שיוכים – קליק ימני על תלמיד > הסר שיוך."):
+            classes_list.remove(cur)
+            save_classes_list()
+            ch = all_class_choices()
+            cb.config(values=ch)
+            class_var.set(classes_list[0] if classes_list else (ch[0] if ch else ""))
 
     def delete_class_btn():
         cur = class_var.get()
@@ -1565,6 +1634,9 @@ def build_dashboard():
     def open_pairing_dialog():
         if not is_school_licensed(): return
         ch = class_var.get()
+        if not ch:
+            messagebox.showinfo("בחר כיתה", "בחר כיתה מהרשימה או צור כיתה חדשה (➕ כיתה) לפני שיוך תלמידים.")
+            return
         st_map = {}
         for idx, c in enumerate(sorted(active_students.keys()), start=1): st_map[c] = idx
         broadcast_cmd({"command": "SHOW_PAIRING", "station_numbers": st_map, "targets": "ALL"})
@@ -1649,8 +1721,10 @@ def build_dashboard():
         return list(active_students.get(comp, {}).get("classes", []) or [])
 
     def assign_student_class(comp, cl):
-        if not comp or not cl: return
-        broadcast_cmd({"command": "ASSIGN_CLASS", "targets": [comp], "class_name": cl})
+        if not comp: return
+        if not cl:
+            messagebox.showinfo("בחר כיתה", "בחר כיתה מהרשימה או צור כיתה חדשה (➕ כיתה) קודם."); return
+        if not broadcast_cmd({"command": "ASSIGN_CLASS", "targets": [comp], "class_name": cl}): return
         lst = active_students.get(comp, {}).setdefault("classes", []) if comp in active_students else None
         if lst is not None and cl not in lst: lst.append(cl)
 
@@ -1662,6 +1736,14 @@ def build_dashboard():
             broadcast_cmd({"command": "UNASSIGN_CLASS", "targets": [comp], "class_name": cl})
             lst = active_students.get(comp, {}).get("classes", [])
             if cl in lst: lst.remove(cl)
+
+    def clear_student_classes(comp):
+        # CLEAR_CLASSES מנקה גם שמות עם רווחים/תווים שונים; UNASSIGN לכל כיתה – לסוכנים בגרסה ישנה
+        if not comp: return
+        cur = _student_classes(comp)
+        broadcast_cmd({"command": "CLEAR_CLASSES", "targets": [comp]})
+        unassign_student_classes(comp, cur)
+        if comp in active_students: active_students[comp]["classes"] = []
 
     def show_student_info(comp):
         if not comp: return
@@ -1688,7 +1770,21 @@ def build_dashboard():
 
     # ----- סרגל כלים -----
     top = tk.Frame(app, bg="#ffffff", pady=5, padx=8, highlightbackground=C["line"], highlightthickness=1); top.pack(fill=tk.X)
-    cb = ttk.Combobox(top, textvariable=class_var, values=classes_list, state="readonly", width=12, font=("Segoe UI", 10, "bold")); cb.pack(side=tk.RIGHT, padx=2)
+    cb = ttk.Combobox(top, textvariable=class_var, values=list(classes_list), state="readonly", width=14, font=("Segoe UI", 10, "bold")); cb.pack(side=tk.RIGHT, padx=2)
+    cb.config(postcommand=refresh_class_choices)
+    cls_info_lbl = tk.Label(top, text="", bg="#ffffff", fg="#475569", font=("Segoe UI", 8, "bold"))
+    join_btn = mkbtn(top, "⭐ הוסף לכיתות שלי", "#fef3c7", "#92400e", lambda: join_school_class(class_var.get()), font=("Segoe UI", 8, "bold"), padx=7, pady=2)
+    def update_class_info():
+        ch = class_var.get()
+        n_on = sum(1 for i in active_students.values() if ch and ch in (i.get("classes") or []))
+        if not ch:
+            cls_info_lbl.config(text="⚠️ בחר או צור כיתה", fg=C["bad"]); join_btn.pack_forget()
+        elif ch in classes_list:
+            cls_info_lbl.config(text=f"⭐ הכיתה שלי · {n_on} תלמידים", fg="#065f46"); join_btn.pack_forget()
+        else:
+            cls_info_lbl.config(text=f"🏫 כיתה של בית הספר · {n_on} תלמידים", fg="#92400e")
+            if not join_btn.winfo_ismapped(): join_btn.pack(side=tk.RIGHT, padx=2, after=cls_info_lbl)
+    cls_info_lbl.pack(side=tk.RIGHT, padx=4)
     mkbtn(top, "➕ כיתה", "#d1fae5", "#065f46", add_new_class_btn, font=("Segoe UI", 8, "bold"), padx=7, pady=2).pack(side=tk.RIGHT, padx=2)
     mkbtn(top, "🗑️", "#ffe4e6", "#9f1239", delete_class_btn, font=("Segoe UI", 8, "bold"), padx=6, pady=2).pack(side=tk.RIGHT, padx=1)
     tk.Checkbutton(top, text="הצג הכל / לא משויכים", variable=show_unassigned_var, bg="#ffffff", fg="#475569", activebackground="#ffffff", font=("Segoe UI", 8, "bold")).pack(side=tk.RIGHT, padx=4)
@@ -1794,14 +1890,14 @@ def build_dashboard():
     ctx_menu.add_command(label="🔓 אפשר לתלמיד לשנות שם", command=lambda: broadcast_cmd({"command": "SET_NAME", "targets": [ctx_c[0]], "name_locked": False}))
     ctx_menu.add_command(label="🙈 הסתר תגית צפה אצל התלמיד", command=lambda: broadcast_cmd({"command": "HIDE_PILL", "targets": [ctx_c[0]]}, bypass_license=True))
     ctx_menu.add_command(label="👁️ הצג תגית צפה אצל התלמיד", command=lambda: broadcast_cmd({"command": "SHOW_PILL", "targets": [ctx_c[0]]}, bypass_license=True))
-    ctx_menu.add_command(label="📌 שייך / הוסף לכיתה זו", command=lambda: broadcast_cmd({"command": "ASSIGN_CLASS", "targets": [ctx_c[0]], "class_name": class_var.get()}))
+    ctx_menu.add_command(label="📌 שייך / הוסף לכיתה זו", command=lambda: assign_student_class(ctx_c[0], class_var.get()))
     ctx_menu.add_command(label="🚫 הסר שיוך מכיתה זו", command=lambda: unassign_student_classes(ctx_c[0], [class_var.get()]))
     ctx_assign_menu = tk.Menu(ctx_menu, tearoff=0, font=("Segoe UI", 9, "bold"))
     ctx_unassign_menu = tk.Menu(ctx_menu, tearoff=0, font=("Segoe UI", 9, "bold"))
-    ctx_menu.add_cascade(label="➕ שייך לכיתה אחרת שלי", menu=ctx_assign_menu)
+    ctx_menu.add_cascade(label="➕ שייך לכיתה אחרת", menu=ctx_assign_menu)
     ctx_menu.add_cascade(label="🧹 הסר שיוך מכיתה...", menu=ctx_unassign_menu)
     ctx_menu.add_command(label="🧹 הסר שיוכים לכיתות שאינן שלי", command=lambda: unassign_student_classes(ctx_c[0], [x for x in _student_classes(ctx_c[0]) if x not in classes_list]))
-    ctx_menu.add_command(label="🗑️ הסר את כל השיוכים של התלמיד", command=lambda: (unassign_student_classes(ctx_c[0], _student_classes(ctx_c[0])) if _student_classes(ctx_c[0]) and messagebox.askyesno("הסרת כל השיוכים", "להסיר את התלמיד מכל הכיתות (כולל כיתות של מורים אחרים)?") else None))
+    ctx_menu.add_command(label="🗑️ הסר את כל השיוכים של התלמיד", command=lambda: (clear_student_classes(ctx_c[0]) if _student_classes(ctx_c[0]) and messagebox.askyesno("הסרת כל השיוכים", "להסיר את התלמיד מכל הכיתות (כולל כיתות של מורים אחרים)?") else None))
     ctx_menu.add_command(label="ℹ️ פרטי תלמיד ושיוכים", command=lambda: show_student_info(ctx_c[0]))
     ctx_menu.add_command(label="📝 בקש מהתלמיד להזין שם וכיתה", command=lambda: broadcast_cmd({"command": "ASK_NAME", "targets": [ctx_c[0]]}))
 
@@ -1809,9 +1905,17 @@ def build_dashboard():
         comp = ctx_c[0]
         cur = _student_classes(comp)
         ctx_assign_menu.delete(0, tk.END)
+        if not classes_list: ctx_assign_menu.add_command(label="(אין לך כיתות עדיין)", state="disabled")
         for cl in classes_list:
             if cl in cur: ctx_assign_menu.add_command(label=f"✔ {cl}", state="disabled")
             else: ctx_assign_menu.add_command(label=cl, command=lambda x=cl: assign_student_class(comp, x))
+        others = sorted(c for c in school_classes_seen if c not in classes_list)
+        if others:
+            ctx_assign_menu.add_separator()
+            ctx_assign_menu.add_command(label="כיתות אחרות בבית הספר:", state="disabled")
+            for cl in others:
+                if cl in cur: ctx_assign_menu.add_command(label=f"✔ {cl}", state="disabled")
+                else: ctx_assign_menu.add_command(label=f"🏫 {cl}", command=lambda x=cl: assign_student_class(comp, x))
         ctx_unassign_menu.delete(0, tk.END)
         if not cur:
             ctx_unassign_menu.add_command(label="(התלמיד לא משויך לאף כיתה)", state="disabled")
@@ -1995,6 +2099,9 @@ def build_dashboard():
 
     def refresh():
         try: _refresh_body()
+        except Exception: pass
+        try:
+            update_school_classes(); update_class_info()
         except Exception: pass
         app.after(900, refresh)
     refresh()
