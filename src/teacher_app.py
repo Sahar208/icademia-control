@@ -367,7 +367,7 @@ def fetch_seat_releases(base):
 
 def _send_direct(comp, payload):
     payload["ts"] = time.time()
-    raw = json.dumps(core.lan_sign(CK.key(), payload), ensure_ascii=False).encode("utf-8")
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     ip = active_students.get(comp, {}).get("lan_ip", "")
     if ip and _is_ipv4(ip): push_pool.submit(_push_tcp, ip, raw)
     else: broadcast_cmd(payload, bypass_license=True)
@@ -675,7 +675,6 @@ def command_tx_worker():
     global last_cmd_json
     while True:
         payload = cmd_tx_queue.get()
-        payload = core.lan_sign(CK.key(), payload)          # חתום במפתח בית הספר (מורה מאושר)
         raw_str = json.dumps(payload, ensure_ascii=False)
         is_frame = payload.get("command") == "TEACHER_SCREEN_FRAME"
         if not is_frame:
@@ -730,7 +729,7 @@ def veyon_mesh_discovery_loop():
     cycle = 0
     while True:
         try:
-            ping = json.dumps(core.lan_sign(CK.key(), {"command": "PING_STUDENT", "teacher_ip": MY_TEACHER_IP, "teacher_host": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "ts": time.time()})).encode("utf-8")
+            ping = json.dumps({"command": "PING_STUDENT", "teacher_ip": MY_TEACHER_IP, "teacher_host": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "ts": time.time()}).encode("utf-8")
             arp_ips = set()
             try:
                 out = subprocess.check_output("arp -a", shell=True, stderr=subprocess.DEVNULL, creationflags=NO_WIN).decode("utf-8", errors="ignore")
@@ -995,8 +994,7 @@ def handle_incoming(raw_str, sender_ip=None):
             "battery": payload.get("battery", 100),
             "active_window": payload.get("active_window", "שולחן עבודה"),
             "is_locked": payload.get("is_locked", False), "exam_mode": payload.get("exam_mode", False),
-            "thumb_b64": new_thumb, "last_seen": time.time(), "kid": str(payload.get("kid", "") or ""),
-            "need_key": bool(payload.get("key_required")) and not CK.key()      # התלמיד מוגן במפתח, והמורה הזה עוד לא אושר באדמין
+            "thumb_b64": new_thumb, "last_seen": time.time(), "kid": str(payload.get("kid", "") or "")
         }
         try: note_seat(comp, payload)
         except Exception: pass
@@ -2318,7 +2316,6 @@ def build_dashboard():
             net_v = inf.get("net_type", "קווי")
             net_ic = "📶" if "Wi-Fi" in net_v else "🔌"
             if not is_on: state_s = "⚫ לא מחובר"
-            elif inf.get("need_key"): state_s = "🔐 המורה לא אושר באדמין"
             elif c not in lic_set: state_s = "⛔ אין רישיון"
             elif inf.get("is_locked"): state_s = "🔒 נעול"
             elif inf.get("exam_mode"): state_s = "🛡️ מבחן"
