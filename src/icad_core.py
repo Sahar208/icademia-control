@@ -969,7 +969,7 @@ class CloudKey:
 # =====================================================================
 import urllib.error
 NTFY = "https://ntfy.sh"
-CLOUD_RELAYS = []          # מתמלא אחרי הקמת הממסר (relay.yml כותב גם relay.json)
+CLOUD_RELAYS = ["https://icad-relay.milim-baderech.workers.dev"]     # הממסר שלנו (גם relay.json בענף release יכול לעדכן)
 _relay = {"list": [], "bad": {}, "lock": threading.Lock(), "cache": None}
 _RELAY_RE = re.compile(r"^https://[A-Za-z0-9.-]{3,200}(/[A-Za-z0-9._/-]*)?$")
 
