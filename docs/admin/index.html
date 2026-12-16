@@ -476,6 +476,9 @@ function handlePkt(d, ts = Date.now(), hist = false) {
   if (!d?.computer) return;
   const sym = String(d.school_symbol || ""), s = ST.db.schools[sym], L = ST.live, comp = d.computer;
   if (!sym) { const o = ST.nosym[comp]; if (!o || o.ts < ts) ST.nosym[comp] = { ts, role: d.role === "teacher" ? "מורה" : "תלמיד", school: d.school_name || "" }; return; }
+  if (ST.nosym[comp] && ST.nosym[comp].ts <= ts) delete ST.nosym[comp];   // המחשב כבר מדווח עם סמל מוסד
+  // גם דיווח מההשלמה ההיסטורית נחשב "מחובר עכשיו" אם הוא טרי; שומרים תמיד את הזמן המאוחר
+  const live = !hist || Date.now() - ts < 660000, mark = (o, c) => { if (!(o[c] >= ts)) o[c] = ts; };
   const reg = (c, role) => { if (!s) return; const k = role === "teacher" ? "reg_teachers" : "reg_students";
     if (s.released[(role === "teacher" ? "T:" : "") + c] >= ts) return;      // דיווח ישן ממחשב שהאדמין שחרר
     if (!s[k].includes(c)) { s[k].push(c); ST.liveDirty = true; } if (!(s.seen[c] >= ts)) s.seen[c] = ts; if (!(s.first[c] <= ts)) s.first[c] = ts; };
@@ -502,21 +505,21 @@ function handlePkt(d, ts = Date.now(), hist = false) {
       if (!o || ts > o.ts) { if (!o || o.pub !== d.tpub || o.kid !== String(d.kid || "")) ST.liveDirty = true; s.tkeys[comp] = { pub: d.tpub, kid: String(d.kid || ""), ts }; } }
     const tn = String(d.teacher_name || "").trim().slice(0, 60);
     if (s && tn && !(s.tnames[comp]?.ts >= ts)) { if (s.tnames[comp]?.n !== tn) ST.liveDirty = true; s.tnames[comp] = { n: tn, ts }; }
-    for (const c of d.connected_students || []) { reg(c, "student"); if (!hist) (L.s[sym] ||= {})[c] = ts; }
+    for (const c of d.connected_students || []) { reg(c, "student"); if (live) mark(L.s[sym] ||= {}, c); }
     for (const c of d.seat_list || []) if (c && !String(c).startsWith("T:") && c !== comp && !(s?.reg_teachers.includes(c))) reg(c, "student");
     if (s && "lic_serial" in d && !(s.lastReport?.ts >= ts)) {
       s.lastReport = { ts, comp, id: String(d.lic_id || ""), serial: +d.lic_serial || 0, seats: +d.lic_seats || 0, used: +d.lic_used || 0,
                        expires: String(d.lic_expires || ""), overflow: +d.lic_overflow || 0, students: (d.connected_students || []).length, ver: String(d.version || "") };
       ST.liveDirty = true;
     }
-    if (!hist) {
+    if (live && !(L.t[sym]?.[comp] > ts)) {
       (L.t[sym] ||= {})[comp] = ts;
       if ("lic_used" in d) (L.used[sym] ||= {})[comp] = [+d.lic_used || 0, ts];
       if ("lic_overflow" in d) (L.ovf[sym] ||= {})[comp] = [+d.lic_overflow || 0, ts];
     }
   } else if (d.role === "student" || d.type === "telemetry") {
     reg(comp, "student");
-    if (!hist) { (L.s[sym] ||= {})[comp] = ts; if (d.lic_mark && String(d.lic_mark.sym) === sym) (L.marked[sym] ||= {})[comp] = ts; }
+    if (live) { mark(L.s[sym] ||= {}, comp); if (d.lic_mark && String(d.lic_mark.sym) === sym) (L.marked[sym] ||= {})[comp] = ts; }
   }
 }
 const attBudget = { n: 150 };       // כמה קבצים מצורפים מותר לקרוא (מתמלא מחדש בכל סבב חי)
@@ -613,7 +616,9 @@ function viewHome() {
     .sort((a, b) => a.name.localeCompare(b.name, "he"));
   const head = `<section class="band"><div class="wrap">${kpis.map(([n, t]) => `<div class="kpi"><b class="num">${n}</b><span>${t}</span></div>`).join("")}</div></section>`;
   const pend = all.filter(s => s.pending && !s.pending.error).length, fail = all.filter(s => s.pending?.error).length;
-  const ns = Object.entries(ST.nosym);
+  // רק מחשבים שעדיין לא משויכים לאף בית ספר, ודיווח מחצי השעה האחרונה
+  const known = new Set(all.flatMap(s => [...s.reg_teachers, ...s.reg_students]));
+  const ns = Object.entries(ST.nosym).filter(([c, o]) => Date.now() - o.ts < 1800000 && !known.has(c));
   const warn = (ns.length ? `<div class="banner w">${ns.length} מחשבים מתחברים בלי סמל מוסד, ולכן לא משויכים לאף בית ספר ולא יקבלו רישיון: ${ns.slice(0, 8).map(([c, o]) => esc(c) + " (" + o.role + (o.school ? ", " + esc(o.school) : "") + ", " + fmtTs(o.ts).slice(-5) + ")").join(" · ")}. צריך לבחור בית ספר במסך הכניסה של תוכנת המורה.</div>` : "") + (pend ? `<div class="banner g">${pend} בקשות רישיון נחתמות עכשיו ב-GitHub (בערך דקה).</div>` : "") + (fail ? `<div class="banner e">${fail} בקשות רישיון לא הושלמו. פתח את התיק כדי לנסות שוב.</div>` : "");
   const notok = NET.fail && (!NET.ok || NET.fail - NET.ok > 45000)
     ? `<div class="banner e"><b>אין חיבור לערוץ הענן מהרשת הזו</b>, ולכן לא רואים כאן אף מחשב. כנראה שהרשת מסננת וחוסמת אותו. המחשבים בבתי הספר ממשיכים לעבוד כרגיל. כדי לראות אותם, התחבר מרשת אחרת או דרך נקודה חמה בטלפון. (${esc(NET.err)})</div>`
