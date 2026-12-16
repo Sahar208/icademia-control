@@ -449,12 +449,22 @@ function handlePkt(d, ts = Date.now(), hist = false) {
     if (!hist) { (L.s[sym] ||= {})[comp] = ts; if (d.lic_mark && String(d.lic_mark.sym) === sym) (L.marked[sym] ||= {})[comp] = ts; }
   }
 }
+const attBudget = { n: 150 };       // כמה קבצים מצורפים מותר לקרוא (מתמלא מחדש בכל סבב חי)
+// מצב החיבור לענן (ntfy.sh): רשתות עם סינון חוסמות אותו לפעמים, ואז לא רואים אף מחשב
+const NET = { ok: 0, fail: 0, err: "" };
 async function pollRoom(room, since, hist) {
-  const r = await fetch(`https://ntfy.sh/${room}/json?poll=1&since=${since}`);
+  let r;
+  try { r = await fetch(`https://ntfy.sh/${room}/json?poll=1&since=${since}`); if (!r.ok) throw new Error("HTTP " + r.status); NET.ok = Date.now(); }
+  catch (e) { NET.fail = Date.now(); NET.err = String(e.message || e).slice(0, 60); throw e; }
   for (const ln of (await r.text()).split("\n")) {
     if (!ln.trim()) continue; const ev = JSON.parse(ln);
     if (!hist) { if (ev.id && seenIds.has(ev.id)) continue; seenIds.add(ev.id); }
-    let m = (ev.message || "").trim(); if (m.startsWith("ICAD_PKT:")) m = m.slice(9).trim();
+    let m = (ev.message || "").trim();
+    // גרסאות קודמות שלחו דיווח גדול מ-4KB, והענן שמר אותו כקובץ מצורף: קוראים את הקובץ (במגבלה, כדי לא להעמיס)
+    if (ev.attachment?.url && !m.startsWith("ICAD_PKT:") && !m.startsWith("{") && attBudget.n > 0 && /^https:\/\/ntfy\.sh\//.test(ev.attachment.url) && (ev.attachment.size || 0) < 200000) {
+      attBudget.n--; try { const a = await fetch(ev.attachment.url); if (a.ok) m = (await a.text()).trim(); } catch (_) {}
+    }
+    if (m.startsWith("ICAD_PKT:")) m = m.slice(9).trim();
     if (m.startsWith("{")) try { handlePkt(JSON.parse(m), hist ? (ev.time || 0) * 1000 : Math.min(Date.now(), (ev.time || Infinity) * 1000), hist); } catch (_) {}
   }
 }
@@ -480,6 +490,7 @@ const overflow = sym => Math.max(0, ...Object.values(ST.live.ovf[sym] || {}).fil
 const seenIds = new Set();
 async function pollLoop() {
   for (;;) {
+    attBudget.n = Math.max(attBudget.n, 60);
     const syms = [...Object.keys(ST.db.schools).filter(k => ST.db.schools[k].status !== "cancelled"), ""];
     for (const sym of syms) for (const back of [0, 1]) {
       try { await pollRoom(I.cloudRoom(sym, "telemetry", back), "25s", false); } catch (e) {}
@@ -514,7 +525,9 @@ function viewHome() {
   const pend = all.filter(s => s.pending && !s.pending.error).length, fail = all.filter(s => s.pending?.error).length;
   const ns = Object.entries(ST.nosym);
   const warn = (ns.length ? `<div class="banner w">${ns.length} מחשבים מתחברים בלי סמל מוסד, ולכן לא משויכים לאף בית ספר ולא יקבלו רישיון: ${ns.slice(0, 8).map(([c, o]) => esc(c) + " (" + o.role + (o.school ? ", " + esc(o.school) : "") + ", " + fmtTs(o.ts).slice(-5) + ")").join(" · ")}. צריך לבחור בית ספר במסך הכניסה של תוכנת המורה.</div>` : "") + (pend ? `<div class="banner g">${pend} בקשות רישיון נחתמות עכשיו ב-GitHub (בערך דקה).</div>` : "") + (fail ? `<div class="banner e">${fail} בקשות רישיון לא הושלמו. פתח את התיק כדי לנסות שוב.</div>` : "");
-  const notok = "";
+  const notok = NET.fail && (!NET.ok || NET.fail - NET.ok > 30000)
+    ? `<div class="banner e"><b>אין חיבור לערוץ הענן (ntfy.sh) מהרשת הזו</b>, ולכן לא רואים כאן אף מחשב. כנראה שהרשת מסננת וחוסמת אותו. המחשבים בבתי הספר ממשיכים לעבוד כרגיל. כדי לראות אותם, התחבר מרשת אחרת או דרך נקודה חמה בטלפון. (${esc(NET.err)})</div>`
+    : (!NET.ok ? `<div class="banner g">מתחבר לערוץ הענן…</div>` : "");
   const body = `${warn}${notok}<div class="bar"><input type="search" id="q" placeholder="חיפוש: בית ספר, סמל מוסד, עיר, איש קשר או שם מורה" value="${esc(ST.q)}" aria-label="חיפוש">
     <div class="chips">${F.map(([k, t]) => `<button type="button" data-f="${k}" aria-pressed="${ST.filter === k}">${t}</button>`).join("")}</div>
     <button class="pri" type="button" onclick="location.hash='new'">+ בית ספר חדש</button></div>

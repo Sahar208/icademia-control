@@ -252,6 +252,17 @@ def capture_screen_b64(w=128, h=72):
         return base64.b64encode(buf.getvalue()).decode("ascii")
     except Exception: return ""
 
+CLOUD_MAX = 3900   # הענן (ntfy) הופך הודעה מעל 4096 בתים לקובץ מצורף, ואז האדמין והמורה לא קוראים אותה
+
+def cloud_body(pkt):
+    """דיווח לענן: קטן ומהיר, בלי תמונת מסך (התמונות עוברות רק ברשת המקומית למורה)."""
+    d = dict(pkt)
+    d["thumb_b64"] = ""
+    body = wrap_cloud_msg(d)
+    if len(body) > CLOUD_MAX:
+        d["active_window"] = str(d.get("active_window", ""))[:60]; body = wrap_cloud_msg(d)
+    return body
+
 _thumb_lock = threading.Lock()
 _thumb_cache = {"t": 0.0, "v": ""}
 def cached_thumb():
@@ -367,9 +378,7 @@ def tx_worker_loop():
         if urgent_cloud or (now - last_cloud_ts >= 6.8):
             last_cloud_ts = now
             try:
-                cloud_pkt = dict(pkt)
-                cloud_pkt["thumb_b64"] = capture_screen_b64(84, 48)
-                req = urllib.request.Request(f"https://ntfy.sh/{cloud_room('telemetry')}", data=wrap_cloud_msg(cloud_pkt), method="POST", headers=PLAIN_HEADERS)
+                req = urllib.request.Request(f"https://ntfy.sh/{cloud_room('telemetry')}", data=cloud_body(pkt), method="POST", headers=PLAIN_HEADERS)
                 urllib.request.urlopen(req, timeout=3.5, context=_ssl_ctx).read()
             except Exception: pass
 
