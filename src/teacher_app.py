@@ -390,13 +390,33 @@ try:
         _tgt = core.self_install("TeacherApp.exe", TDATA_DIR, APP_VERSION)
         if _tgt: T_TARGET_EXE = _tgt
         if not core.single_instance("iCademiaTeacherApp"): os._exit(0)
-        _lnk = os.path.join(TDATA_DIR, ".shortcut_done")
-        if not os.path.exists(_lnk):
-            subprocess.Popen(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
-                "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\iCademiA Teacher.lnk');"
-                "$s.TargetPath='" + os.path.join(TDATA_DIR, "TeacherApp.exe") + "';$s.WorkingDirectory='" + TDATA_DIR + "';$s.Save()"],
-                creationflags=NO_WIN, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            open(_lnk, "w").write("1")
+        # קיצור דרך בשולחן העבודה: נבדק בכל הפעלה (לא רק בראשונה), ונוצר מחדש אם חסר
+        def _ensure_shortcut():
+            try:
+                desk = ""
+                try:
+                    buf = ctypes.create_unicode_buffer(260)
+                    if ctypes.windll.shell32.SHGetFolderPathW(None, 0x0010, None, 0, buf) == 0: desk = buf.value   # CSIDL_DESKTOPDIRECTORY (גם OneDrive)
+                except Exception: pass
+                desk = desk or os.path.join(os.path.expanduser("~"), "Desktop")
+                pub = os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "Desktop")
+                names = ("iCademiA Teacher.lnk", "iCademiA Control - Teacher.lnk")
+                if any(os.path.exists(os.path.join(d, n)) for d in (desk, pub) for n in names): return
+                exe = os.path.join(TDATA_DIR, "TeacherApp.exe")
+                if not os.path.exists(exe): exe = sys.executable
+                q = lambda v: v.replace("'", "''")
+                cmd = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut('" + q(os.path.join(desk, names[0])) + "');"
+                       "$s.TargetPath='" + q(exe) + "';$s.WorkingDirectory='" + q(os.path.dirname(exe)) + "';$s.IconLocation='" + q(exe) + ",0';$s.Save()")
+                subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", cmd],
+                               creationflags=NO_WIN, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+                if not os.path.exists(os.path.join(desk, names[0])):      # גיבוי: VBScript, אם PowerShell חסום
+                    vbs = os.path.join(TDATA_DIR, "mk_shortcut.vbs")
+                    open(vbs, "w", encoding="utf-16").write(
+                        'Set s = CreateObject("WScript.Shell").CreateShortcut("' + os.path.join(desk, names[0]) + '")\r\n'
+                        's.TargetPath = "' + exe + '"\r\ns.WorkingDirectory = "' + os.path.dirname(exe) + '"\r\ns.Save\r\n')
+                    subprocess.run(["wscript", "//B", "//Nologo", vbs], creationflags=NO_WIN, timeout=20)
+            except Exception: pass
+        threading.Thread(target=_ensure_shortcut, daemon=True).start()
 except Exception: pass
 
 # מחילים עדכון ממתין של המורה מיד בהפעלה (לפני שנפתח חלון)
@@ -741,6 +761,12 @@ def teacher_heartbeat_loop():
             _u, _c = lic_usage()
             pkt.update({"lic_id": _c["id"], "lic_seats": _c["seats"], "lic_used": _u, "lic_serial": _c["serial"], "lic_expires": _c["expires"],
                         "seat_list": sorted(licensed_set()), "lic_overflow": lic_overflow()})
+            # הודעת ענן מעל 4KB הופכת לקובץ מצורף שלא נקרא: מקצרים (רשימת המושבים המלאה נשלחת גם בחבילות "seats")
+            if len(wrap_cloud_msg(pkt)) > 3900:
+                now_ = time.time()
+                pkt["connected_students"] = [c for c, i in list(active_students.items()) if now_ - i.get("last_seen", 0) < 60][:120]
+                if len(wrap_cloud_msg(pkt)) > 3900: pkt["seat_list"] = []
+                if len(wrap_cloud_msg(pkt)) > 3900: pkt["connected_students"] = pkt["connected_students"][:40]
             cloud_post("telemetry", pkt)
         except Exception: pass
         time.sleep(8.0)

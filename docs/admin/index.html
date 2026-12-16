@@ -449,6 +449,7 @@ function handlePkt(d, ts = Date.now(), hist = false) {
     if (!hist) { (L.s[sym] ||= {})[comp] = ts; if (d.lic_mark && String(d.lic_mark.sym) === sym) (L.marked[sym] ||= {})[comp] = ts; }
   }
 }
+const attBudget = { n: 150 };       // כמה קבצים מצורפים מותר לקרוא (מתמלא מחדש בכל סבב חי)
 // מצב החיבור לענן (ntfy.sh): רשתות עם סינון חוסמות אותו לפעמים, ואז לא רואים אף מחשב
 const NET = { ok: 0, fail: 0, err: "" };
 async function pollRoom(room, since, hist) {
@@ -458,7 +459,12 @@ async function pollRoom(room, since, hist) {
   for (const ln of (await r.text()).split("\n")) {
     if (!ln.trim()) continue; const ev = JSON.parse(ln);
     if (!hist) { if (ev.id && seenIds.has(ev.id)) continue; seenIds.add(ev.id); }
-    let m = (ev.message || "").trim(); if (m.startsWith("ICAD_PKT:")) m = m.slice(9).trim();
+    let m = (ev.message || "").trim();
+    // גרסאות קודמות שלחו דיווח גדול מ-4KB, והענן שמר אותו כקובץ מצורף: קוראים את הקובץ (במגבלה, כדי לא להעמיס)
+    if (ev.attachment?.url && !m.startsWith("ICAD_PKT:") && !m.startsWith("{") && attBudget.n > 0 && /^https:\/\/ntfy\.sh\//.test(ev.attachment.url) && (ev.attachment.size || 0) < 200000) {
+      attBudget.n--; try { const a = await fetch(ev.attachment.url); if (a.ok) m = (await a.text()).trim(); } catch (_) {}
+    }
+    if (m.startsWith("ICAD_PKT:")) m = m.slice(9).trim();
     if (m.startsWith("{")) try { handlePkt(JSON.parse(m), hist ? (ev.time || 0) * 1000 : Math.min(Date.now(), (ev.time || Infinity) * 1000), hist); } catch (_) {}
   }
 }
@@ -484,6 +490,7 @@ const overflow = sym => Math.max(0, ...Object.values(ST.live.ovf[sym] || {}).fil
 const seenIds = new Set();
 async function pollLoop() {
   for (;;) {
+    attBudget.n = Math.max(attBudget.n, 60);
     const syms = [...Object.keys(ST.db.schools).filter(k => ST.db.schools[k].status !== "cancelled"), ""];
     for (const sym of syms) for (const back of [0, 1]) {
       try { await pollRoom(I.cloudRoom(sym, "telemetry", back), "25s", false); } catch (e) {}

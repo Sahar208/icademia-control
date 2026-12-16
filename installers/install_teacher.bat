@@ -18,5 +18,7 @@ netsh advfirewall firewall delete rule name="iCademia_Teacher_TCP" >nul 2>&1
 netsh advfirewall firewall add rule name="iCademia_Teacher_TCP" dir=in action=allow protocol=TCP localport=44557 profile=any >nul 2>&1
 netsh advfirewall firewall add rule name="iCademia_Teacher_UDP" dir=in action=allow protocol=UDP localport=44555 profile=any >nul 2>&1
 copy /y "%~dp0TeacherApp.exe" "%APP_DIR%\" >nul
+rem Desktop shortcut for all users (also when setup runs elevated as another user)
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('CommonDesktopDirectory')+'\iCademiA Teacher.lnk');$s.TargetPath=$env:APP_DIR+'\TeacherApp.exe';$s.WorkingDirectory=$env:APP_DIR;$s.Save()" >nul 2>&1
 start "" "%APP_DIR%\TeacherApp.exe"
 exit
