@@ -140,12 +140,30 @@ async function gh(path, opt = {}) {
 const b64utf = s => I.b64(I.utf8(s));
 const unb64utf = s => I.unutf8(I.unb64(s.replace(/\s/g,"")));
 
+// קריאת קובץ מ-GitHub. "אין קובץ" (null) מוחזר רק כשבטוח שהוא לא קיים: רשתות עם סינון תוכן
+// חוסמות לפעמים את הקריאה ומחזירות 404, ואז אסור לחשוב שזו כניסה ראשונה. מנסים עוד שתי דרכים לקרוא.
+function netBlocked(st) {
+  const e = new Error("הרשת שאתה מחובר אליה חוסמת את קריאת הנתונים מ-GitHub (כנראה מסנן תוכן). התיקים שלך שמורים ולא נפגעו. התחבר מרשת אחרת או דרך נקודה חמה בטלפון.");
+  e.status = "blocked"; e.http = st; return e;
+}
 async function ghGetFile(branch, path) {
-  const r = await gh(`contents/${path}?ref=${branch}&_=${Date.now()}`, { raw: true });
-  if (r.status === 404) return null;
-  if (!r.ok) { const e = new Error("GitHub " + r.status); e.status = r.status; throw e; }
-  const j = await r.json();
-  return { sha: j.sha, text: unb64utf(j.content) };
+  const bust = `_=${Date.now()}`;
+  const r = await gh(`contents/${path}?ref=${branch}&${bust}`, { raw: true });
+  if (r.ok) { try { const j = await r.json(); if (j.encoding === "base64" && typeof j.content === "string") return { sha: j.sha, text: unb64utf(j.content) }; } catch (_) {} }
+  else if (r.status !== 404) { const e = new Error("GitHub " + r.status); e.status = r.status; throw e; }
+  // 404 או תשובה משובשת: בודקים ברשימת הקבצים של הענף אם הקובץ קיים
+  let t = null; try { t = await gh(`git/trees/${branch}?${bust}`, { raw: true }); } catch (_) {}
+  if (t && t.status === 404 && r.status === 404) {
+    let names = null; try { names = (await gh(`branches?per_page=100&${bust}`)).map(b => b.name); } catch (_) {}
+    if (names && !names.includes(branch)) return null;             // הענף באמת לא קיים
+    throw netBlocked(404);
+  }
+  if (!t || !t.ok) throw netBlocked(t ? t.status : r.status);
+  const ent = ((await t.json()).tree || []).find(x => x.path === path);
+  if (!ent) { if (r.status === 404) return null; throw netBlocked(r.status); }
+  try { const b = await gh(`git/blobs/${ent.sha}?${bust}`); if (typeof b.content === "string") return { sha: ent.sha, text: unb64utf(b.content) }; } catch (_) {}
+  try { const raw = await fetch(`https://raw.githubusercontent.com/${ST.repo}/${branch}/${path}?${bust}`); if (raw.ok) return { sha: ent.sha, text: await raw.text() }; } catch (_) {}
+  throw netBlocked(r.status);
 }
 async function ensureDataBranch() {
   const r = await gh(`git/ref/heads/${DATA_BRANCH}`, { raw: true });
