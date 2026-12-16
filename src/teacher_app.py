@@ -1379,21 +1379,34 @@ def open_update_dialog():
              bg=C["panel"], fg=C["mute"], font=("Segoe UI", 9), justify="right", wraplength=580).pack(padx=14, pady=10)
     _fill()
 
+# ---------- בחירת דפדפן אצל התלמיד ----------
+BROWSERS_OPEN = [("", "ללא בחירה (דפדפן ברירת המחדל)"), ("edge", "Microsoft Edge"), ("chrome", "Google Chrome"), ("firefox", "Firefox")]
+BROWSERS_EXAM = [("", "ללא בחירה (Edge)"), ("chrome", "Google Chrome")]
+def browser_picker(parent, choices, current, bg):
+    """תיבת בחירה של דפדפן; מחזירה פונקציה שמחזירה את הקוד שנבחר ('' = ללא בחירה)."""
+    labels = [l for _, l in choices]
+    var = tk.StringVar(value=next((l for k, l in choices if k == current), labels[0]))
+    f = tk.Frame(parent, bg=bg)
+    tk.Label(f, text="פתח אצל התלמיד ב:", bg=bg, fg="#475569", font=("Segoe UI", 10, "bold")).pack(side=tk.RIGHT)
+    ttk.Combobox(f, textvariable=var, values=labels, state="readonly", width=30, justify="right").pack(side=tk.RIGHT, padx=6)
+    return f, (lambda: next((k for k, l in choices if l == var.get()), ""))
+
 # ---------- דיאלוג מבחן ----------
 EXAM_PREF_FILE = os.path.join(TDATA_DIR, "exam_prefs.json")
 def ask_exam(targets):
     if not targets:
         messagebox.showinfo("מבחן", "אין תלמידים מורשים/נבחרים."); return
     pref = _load_json(EXAM_PREF_FILE, {})
-    w = tk.Toplevel(app); w.title("🛡️ נעילה למבחן הרמטי"); w.geometry("560x430"); w.configure(bg=C["panel"]); w.grab_set()
+    w = tk.Toplevel(app); w.title("🛡️ נעילה למבחן הרמטי"); w.geometry("560x490"); w.configure(bg=C["panel"]); w.grab_set()
     tk.Label(w, text=f"🛡️ מבחן הרמטי · {len(targets)} מחשבים", bg=C["panel"], fg=C["exam"], font=("Segoe UI", 14, "bold")).pack(pady=(14, 6))
     tk.Label(w, text="כתובת המבחן:", bg=C["panel"], fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20)
     ue = tk.Entry(w, font=("Segoe UI", 11), relief="solid", bd=1, justify="left"); ue.insert(0, pref.get("url", "https://forms.gle/")); ue.pack(fill=tk.X, padx=20, pady=3)
     tk.Label(w, text="משך המבחן בדקות (0 = ללא הגבלה; בתום הזמן הנעילה משתחררת אוטומטית):", bg=C["panel"], fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20, pady=(8, 0))
     me = tk.Spinbox(w, from_=0, to=600, width=8, font=("Segoe UI", 11)); me.delete(0, tk.END); me.insert(0, str(pref.get("minutes", 90))); me.pack(anchor="e", padx=20, pady=3)
-    tk.Label(w, text="דומיינים נוספים מותרים (אופציונלי, מופרדים בפסיק – למשל קישור לקובץ/מחשבון):", bg=C["panel"], fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20, pady=(8, 0))
+    tk.Label(w, text="אתרים נוספים מותרים (אופציונלי, בפסיק). ריק = נעילה מלאה על דף המבחן בלבד:", bg=C["panel"], fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20, pady=(8, 0))
     ae = tk.Entry(w, font=("Segoe UI", 11), relief="solid", bd=1, justify="left"); ae.insert(0, pref.get("allow", "")); ae.pack(fill=tk.X, padx=20, pady=3)
-    tk.Label(w, text="במהלך המבחן: אין מעבר בין חלונות (Win / Alt+Tab / Alt+F4 חסומים), מנהל המשימות כבוי,\nלשוניות מחוץ לאתר המבחן נסגרות מיד, והחלון תמיד בחזית. הנעילה שורדת הפעלה מחדש של המחשב.\nלשחרור: '❌ צא ממבחן'.",
+    bf_, get_browser = browser_picker(w, BROWSERS_EXAM, pref.get("browser", ""), C["panel"]); bf_.pack(anchor="e", padx=20, pady=(8, 0))
+    tk.Label(w, text="במהלך המבחן: אין מעבר בין חלונות (Win / Alt+Tab / Alt+F4 חסומים), מנהל המשימות כבוי,\nהתלמיד נעול על דף המבחן: קישורים לדפים אחרים (גם באותו אתר) לא נפתחים,\nלשוניות נוספות נסגרות מיד, והחלון תמיד בחזית. הנעילה שורדת הפעלה מחדש של המחשב.\nלשחרור: '❌ צא ממבחן'.",
              bg=C["panel"], fg=C["mute"], font=("Segoe UI", 9), justify="right", wraplength=510).pack(padx=20, pady=10)
     def _go():
         u = ue.get().strip()
@@ -1402,9 +1415,9 @@ def ask_exam(targets):
         try: mins = max(0, int(me.get()))
         except Exception: mins = 90
         al = ae.get().strip()
-        try: open(EXAM_PREF_FILE, "w", encoding="utf-8").write(json.dumps({"url": u, "minutes": mins, "allow": al}, ensure_ascii=False))
+        try: open(EXAM_PREF_FILE, "w", encoding="utf-8").write(json.dumps({"url": u, "minutes": mins, "allow": al, "browser": get_browser()}, ensure_ascii=False))
         except Exception: pass
-        broadcast_cmd({"command": "START_EXAM", "url": u, "minutes": mins, "allow": al, "targets": list(targets)})
+        broadcast_cmd({"command": "START_EXAM", "url": u, "minutes": mins, "allow": al, "browser": get_browser(), "targets": list(targets)})
         w.destroy()
     mkbtn(w, "🚀 התחל מבחן", C["exam"], "white", _go, font=("Segoe UI", 12, "bold"), padx=30, pady=7).pack(pady=6)
 
@@ -1646,8 +1659,15 @@ def build_dashboard():
 
     def open_url_favorites_dialog(target_override=None):
         if not is_school_licensed(): return
-        uw = tk.Toplevel(app); uw.title("🔗 רשימת אתרים מועדפים ושיגור מהיר"); uw.geometry("600x520"); uw.configure(bg="#ffffff")
+        uw = tk.Toplevel(app); uw.title("🔗 רשימת אתרים מועדפים ושיגור מהיר"); uw.geometry("600x550"); uw.configure(bg="#ffffff")
         tk.Label(uw, text="בחר אתר לשיגור מיידי לתלמידים, או ערוך/הוסף אתר לרשימה הקבועה:", bg="#ffffff", fg="#1e1b4b", font=("Segoe UI", 10, "bold")).pack(pady=8)
+        bpref_file = os.path.join(TDATA_DIR, "open_url_browser.json")
+        bp_f, get_browser = browser_picker(uw, BROWSERS_OPEN, _load_json(bpref_file, {}).get("browser", ""), "#ffffff"); bp_f.pack(anchor="e", padx=16, pady=(0, 4))
+        def _launch(u):
+            b = get_browser()
+            try: open(bpref_file, "w", encoding="utf-8").write(json.dumps({"browser": b}))
+            except Exception: pass
+            broadcast_cmd({"command": "OPEN_URL", "url": u, "browser": b, "targets": get_targets(target_override)}); uw.destroy()
         canvas_f = tk.Frame(uw, bg="#f8fafc"); canvas_f.pack(fill=tk.BOTH, expand=True, padx=14, pady=4)
         cvs = tk.Canvas(canvas_f, bg="#f8fafc", highlightthickness=0); sb = tk.Scrollbar(canvas_f, orient="vertical", command=cvs.yview)
         lf = tk.Frame(cvs, bg="#f8fafc", padx=8, pady=6)
@@ -1669,7 +1689,7 @@ def build_dashboard():
                 row.pack(fill=tk.X, pady=2)
                 tk.Label(row, text=f"{item.get('title')}  ({item.get('url')})", bg="#ffffff", fg="#1e293b", font=("Segoe UI", 9, "bold"), anchor="e", justify="right").pack(side=tk.RIGHT, fill=tk.X, expand=True)
                 mkbtn(row, "🚀 שגר", "#4f46e5", "white",
-                      (lambda u=item.get("url"): (broadcast_cmd({"command": "OPEN_URL", "url": u, "targets": get_targets(target_override)}), uw.destroy())), font=("Segoe UI", 8, "bold"), padx=8, pady=1).pack(side=tk.LEFT, padx=3)
+                      (lambda u=item.get("url"): _launch(u)), font=("Segoe UI", 8, "bold"), padx=8, pady=1).pack(side=tk.LEFT, padx=3)
                 mkbtn(row, "✏️ ערוך", "#e0e7ff", "#3730a3",
                       (lambda i=idx: _edit_fav(i)), font=("Segoe UI", 8, "bold"), padx=6, pady=1).pack(side=tk.LEFT, padx=2)
                 mkbtn(row, "🗑️", "#fee2e2", "#991b1b",

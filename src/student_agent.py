@@ -5,7 +5,7 @@ import socket, json, threading, time, os, sys, queue, webbrowser, ctypes, subpro
 import random
 from concurrent.futures import ThreadPoolExecutor
 import icad_core as core
-from icad_exam import ExamGuard, KeyHook, lock_key_blocked
+from icad_exam import ExamGuard, KeyHook, lock_key_blocked, open_url_in
 
 def _cfg(v, d):
     return d if str(v).startswith("__ICAD_") else v
@@ -440,9 +440,9 @@ def send_to_teacher(payload, urgent=True):
 def send_instant_status_ping():
     send_to_teacher(build_status_dict(include_thumb=False), urgent=True)
 
-def start_strict_exam(url, minutes=90, allow_extra=""):
+def start_strict_exam(url, minutes=90, allow_extra="", browser=""):
     if not is_license_valid(): return
-    exam_guard.start(url, minutes, allow_extra)
+    exam_guard.start(url, minutes, allow_extra, browser)
 
 def stop_strict_exam():
     if exam_guard.active:
@@ -779,11 +779,11 @@ def handle_incoming(raw_str, sender_ip=None):
                 return
             last_url_opened = u
             last_url_time = now_u
-        webbrowser.open(u)
+        open_url_in(u, str(payload.get("browser", "")))
     elif cmd == "START_EXAM" and payload.get("url"):
         try: mins = int(payload.get("minutes", 90))
         except Exception: mins = 90
-        cmd_queue.put(("START_EXAM", (payload.get("url"), mins, str(payload.get("allow", "")))))
+        cmd_queue.put(("START_EXAM", (payload.get("url"), mins, str(payload.get("allow", "")), str(payload.get("browser", "")))))
     elif cmd == "EXIT_EXAM": cmd_queue.put(("EXIT_EXAM", None))
     elif cmd == "TEACHER_MSG" and payload.get("text"): cmd_queue.put(("TEACHER_MSG", payload.get("text")))
     elif cmd == "REQUEST_SCREEN":
