@@ -379,7 +379,7 @@ def tx_worker_loop():
                 tcp_pool.submit(_push_to_teacher, thost, raw_bytes)
 
         now = time.time()
-        if now - last_cloud_ts >= (30 if urgent_cloud else 180):     # ענן: פעם ב-3 דקות (דחוף: לפחות 30 שניות). ברשת המקומית – מיד, כמו קודם
+        if now - last_cloud_ts >= (1800 if teacher_near() else (60 if urgent_cloud else 600)):     # ענן: כשהמורה ברשת הוא מדווח עלינו, אז רק פעם בחצי שעה; בלי מורה – כל 10 דקות. ברשת המקומית – מיד, כמו קודם
             last_cloud_ts = now
             try:
                 K = CK.key()
@@ -393,7 +393,7 @@ def tx_worker_loop():
             except Exception: pass
 
 def _poll_cmd_rooms(rooms):
-    url = core.cloud_poll_url(rooms, "160s")          # בקשה אחת לכל החדרים
+    url = core.cloud_poll_url(rooms, "960s")          # בקשה אחת לכל החדרים
     return core.cloud_urlopen(urllib.request.Request(url, headers=PLAIN_HEADERS), timeout=4.5, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines()
 
 def cloud_command_poll_loop():
@@ -428,7 +428,7 @@ def cloud_command_poll_loop():
         except Exception: pass
         if len(seen_ids) > 4000: seen_ids.clear()
         if len(seen_nonces) > 4000: seen_nonces.clear()
-        time.sleep(120)       # פקודות מהענן (רישיון, עדכון) – פעם ב-2 דקות. פקודות המורה בכיתה מגיעות ברשת המקומית מיד
+        time.sleep(900 if teacher_near() else 300)       # פקודות מהענן (רישיון, עדכון): כל 15 דקות כשיש מורה, כל 5 בלי. פקודות המורה בכיתה מגיעות ברשת המקומית מיד
 
 def send_to_teacher(payload, urgent=True):
     payload["lan_ip"] = MY_LAN_IP
@@ -582,6 +582,11 @@ def open_teacher_message_popup(text):
         active_msg_win = None; w.destroy()
     tk.Button(w, text="שלח תגובה למורה", bg="#10b981", fg="white", font=("Arial", 10, "bold"), command=send_rep).pack(pady=6)
 
+TEACHER_SEEN = [0.0]      # מתי המורה פנה אלינו לאחרונה ברשת המקומית
+def teacher_near():
+    """יש מורה ברשת המקומית: הוא מדווח עלינו לאדמין ומעביר פקודות, אז כמעט לא פונים לענן (חוסך את המכסה החינמית)."""
+    return time.time() - TEACHER_SEEN[0] < 180
+
 def _remember_teacher(ip):
     if ip and ip not in ("127.0.0.1", "0.0.0.0", "255.255.255.255") and ip not in known_teachers:
         known_teachers.add(ip)
@@ -597,6 +602,7 @@ def handle_incoming(raw_str, sender_ip=None):
     # מורים נלמדים רק מהודעות שנראות כמו הודעת מורה (לא מכל מי שנוקש על הפורט)
     if payload.get("teacher_ip") or payload.get("command"):
         _remember_teacher(sender_ip)
+        if sender_ip: TEACHER_SEEN[0] = time.time()
     for k_host in (payload.get("teacher_ip"), payload.get("teacher_host")):
         _remember_teacher(k_host)
 

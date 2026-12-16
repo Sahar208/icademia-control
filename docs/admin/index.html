@@ -598,7 +598,7 @@ function paintSync() { const e = $("#sync"); if (e) e.textContent = (ST.dirty &&
 function viewHome() {
   const all = Object.values(ST.db.schools), st = all.map(s => statusOf(s)[0]);
   const exp30 = all.filter(s => isValid(s) && s.expiry <= addDays(30)).length;
-  const onlineT = all.reduce((a, s) => a + alive(ST.live.t[s.symbol]).length, 0), onlineS = all.reduce((a, s) => a + alive(ST.live.s[s.symbol]).length, 0);
+  const onlineT = all.reduce((a, s) => a + alive(ST.live.t[s.symbol]).length, 0), onlineS = all.reduce((a, s) => a + alive(ST.live.s[s.symbol], 660000).length, 0);
   const kpis = [[all.length, "בתי ספר"], [st.filter(x => x === "active").length, "רישיונות פעילים"], [st.filter(x => x === "paused").length, "מושהים"],
     [exp30, "פגים בחודש הקרוב"], [all.filter(isValid).reduce((a, s) => a + s.seats, 0), "מושבים פעילים"], [onlineT + onlineS, `מחוברים עכשיו (${onlineT} מורים)`]];
   const F = [["all", "הכל"], ["active", "פעילים"], ["paused", "מושהים"], ["expired", "פגי תוקף"], ["cancelled", "מבוטלים"], ["none", "ניסיון"]];
@@ -619,7 +619,7 @@ function viewHome() {
     ${q || ST.filter !== "all" ? `<p class="hint" aria-live="polite">מוצגים ${rows.length} מתוך ${all.length} בתי ספר</p>` : ""}
     ${rows.length ? `<div class="scroll"><table class="stack"><thead><tr><th>בית ספר</th><th>יישוב</th><th>סטטוס</th><th>נגרעו / מושבים</th><th>תוקף</th><th>מחוברים עכשיו / שימוש</th></tr></thead><tbody>
     ${rows.map(s => { const [k, t] = statusOf(s), used = usedSeats(s.symbol), pct = s.seats ? Math.min(100, used / s.seats * 100) : 0, ov = overflow(s.symbol);
-      const ot = alive(ST.live.t[s.symbol]).length, os = alive(ST.live.s[s.symbol]).length;
+      const ot = alive(ST.live.t[s.symbol]).length, os = alive(ST.live.s[s.symbol], 660000).length;
       return `<tr data-s="${esc(s.symbol)}" tabindex="0"><td><div class="nm">${esc(s.name)}</div><div class="sub num">${esc(s.symbol)}</div>${(() => { const n = [...new Set(Object.values(s.tnames).map(x => x.n))]; return n.length ? `<div class="sub">מורים: ${esc(n.slice(0, 4).join(", "))}${n.length > 4 ? ` ועוד ${n.length - 4}` : ""}</div>` : ""; })()}</td>
       <td>${esc(s.contact.city || "") || `<span class="sub">—</span>`}</td>
       <td><span class="pill p-${k}">${t}</span>${s.pending ? `<div class="sub" style="color:var(--${s.pending.error ? "red" : "amber"})">${s.pending.error ? "הבקשה נכשלה" : "ממתין לחתימה…"}</div>` : ""}</td>
@@ -687,7 +687,7 @@ function usageHtml(s) {
 function viewSchool(sym) {
   const s = ST.db.schools[sym]; if (!s) return shell("home", `<div class="empty">בית הספר לא נמצא. <a href="#home">חזרה</a></div>`);
   const P = s.pending;
-  const [k, t] = statusOf(s), used = usedSeats(sym), ov = overflow(sym), onT = alive(ST.live.t[sym]), onS = alive(ST.live.s[sym]);
+  const [k, t] = statusOf(s), used = usedSeats(sym), ov = overflow(sym), onT = alive(ST.live.t[sym]), onS = alive(ST.live.s[sym], 660000);
   const A = { approve: "אישור מורה", revoke: "ביטול אישור מורה", release: "שחרור מושבים", created: "בית הספר נוסף", issue: "הנפקת רישיון", update: "עדכון רישיון", pause: "השהיה", resume: "חידוש", cancel: "ביטול", restore: "שחזור", sync: "סנכרון", rebroadcast: "שידור חוזר" };
   const comps = [...s.reg_teachers.map(c => ["מורה", c, "T:" + c]), ...s.reg_students.map(c => ["תלמיד", c, c])];
   const RP = s.relPending, tn = c => s.tnames[c]?.n || "", GP = s.grantPending;
