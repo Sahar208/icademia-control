@@ -36,11 +36,23 @@ header.top nav a{color:#cfe9db;text-decoration:none;padding:10px 12px;border-rad
 header.top nav a[aria-current]{background:#1b2a22;color:#fff}
 .sync{font-size:13px;color:#9bd8b8}
 .band{background:var(--green);color:#fff}
-.band .wrap{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:0;padding-block:26px}
-.kpi{padding:6px 18px;border-inline-start:1px solid #ffffff40}
-.kpi:first-child{border:0;padding-inline-start:0}
-.kpi b{display:block;font:700 44px/1.05 "Space Grotesk",Heebo}
-.kpi span{font-size:14px;opacity:.92}
+.band .wrap{display:grid;grid-template-columns:1fr 1fr;gap:14px 22px;padding-block:16px 18px}
+.kg h4{margin:0 0 6px;font-size:12px;font-weight:700;letter-spacing:.04em;opacity:.85;display:flex;gap:8px;align-items:center}
+.kg h4 .live{width:8px;height:8px;border-radius:50%;background:#b9ffd9;box-shadow:0 0 0 0 #b9ffd9;animation:pulse 2s infinite}
+@keyframes pulse{70%{box-shadow:0 0 0 7px #b9ffd900}100%{box-shadow:0 0 0 0 #b9ffd900}}
+@media(prefers-reduced-motion:reduce){.kg h4 .live{animation:none}}
+.kt{display:grid;grid-template-columns:repeat(5,1fr);gap:8px}
+.kpi{all:unset;box-sizing:border-box;display:flex;flex-direction:column;gap:2px;padding:9px 11px;border-radius:12px;background:#ffffff1f;border:1px solid #ffffff30;cursor:pointer;transition:background .15s,transform .15s;min-height:64px}
+.kpi:hover{background:#ffffff33;transform:translateY(-1px)}
+.kpi:focus-visible{outline:3px solid #fff;outline-offset:2px}
+.kpi[aria-pressed=true]{background:#fff;color:#00804a;border-color:#fff}
+.kpi b{font:700 26px/1.05 "Space Grotesk",Heebo;display:flex;align-items:baseline;gap:4px}
+.kpi b small{font-size:13px;font-weight:500;opacity:.8}
+.kpi span{font-size:12.5px;line-height:1.25;opacity:.95}
+.kpi.hot:not([aria-pressed=true]){border-color:#fde68a;box-shadow:inset 0 0 0 1px #fde68a}
+.kpi.hot b::after{content:"";width:7px;height:7px;border-radius:50%;background:#fde68a;align-self:flex-start}
+@media(max-width:1100px){.band .wrap{grid-template-columns:1fr}}
+@media(max-width:560px){.kt{grid-template-columns:repeat(6,1fr);gap:6px}.kt .kpi{grid-column:span 2}.kt .kpi:nth-child(n+4){grid-column:span 3}.kpi{padding:7px 8px;min-height:56px}.kpi b{font-size:21px}.kpi span{font-size:11.5px}}
 main{padding-block:26px 60px}
 .bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:16px}
 .bar input[type=search]{flex:1 1 260px;width:auto}
@@ -94,7 +106,7 @@ dialog h3{font-size:22px}
 .banner{padding:10px 14px;border-radius:10px;margin-bottom:14px;font-weight:500}
 .banner.w{background:var(--amberBg);color:var(--amber)}.banner.e{background:var(--redBg);color:var(--red)}.banner.g{background:var(--mist);color:var(--greenInk)}
 .scroll{overflow-x:auto}
-@media(max-width:800px){.login{grid-template-columns:1fr}.login .art{padding:28px;min-height:38vh}.login form{padding:28px}.kpi{border:0;padding-inline-start:0}.lic{grid-template-columns:1fr 1fr}}
+@media(max-width:800px){.login{grid-template-columns:1fr}.login .art{padding:28px;min-height:38vh}.login form{padding:28px}.lic{grid-template-columns:1fr 1fr}}
 @media(max-width:600px){table{font-size:14px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:7.5em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7em;margin-inline-start:-7.5em;color:var(--mute);font-size:13px}.stack td:empty{display:none}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
@@ -827,16 +839,21 @@ function viewHome() {
   const agg = sym => { const o = { lk: 0, ex: 0, hp: 0 }; for (const [c, v] of Object.entries(ST.live.st[sym] || {})) if (Date.now() - v.ts < 240000) { o.lk += v.lk; o.ex += v.ex; o.hp += v.hp; } return o; };
   const tot = all.reduce((a, s) => { const o = agg(s.symbol); a.lk += o.lk; a.ex += o.ex; a.hp += o.hp; return a; }, { lk: 0, ex: 0, hp: 0 });
   const d0 = new Date().setHours(0, 0, 0, 0), activeToday = all.filter(s => Math.max(0, ...Object.values(s.seen)) >= d0).length;
-  const kpis = [[all.length, "בתי ספר"], [st.filter(x => x === "active").length, "רישיונות פעילים"], [st.filter(x => x === "paused").length, "מושהים"],
-    [exp30, "פגים בחודש הקרוב"], [`${all.reduce((a, s) => a + usedSeats(s.symbol), 0)} / ${all.filter(isValid).reduce((a, s) => a + s.seats, 0)}`, "מושבים נגרעו / סה״כ"], [onlineT + onlineS, `מחוברים עכשיו (${onlineT} מורים)`],
-    [tot.lk, "🔒 מסכים נעולים עכשיו"], [tot.ex, "🛡️ במצב מבחן"], [tot.hp, "✋ מבקשים עזרה"], [`${activeToday}/${all.length}`, "בתי ספר פעילים היום"]];
+  // אריחים: כל אריח מסנן את רשימת בתי הספר. [מסנן, מספר, תוספת קטנה, תווית, "חם" (דורש תשומת לב)]
+  const onl = s => alive(ST.live.t[s.symbol]).length + alive(ST.live.s[s.symbol], 660000).length;
+  const TP = { online: s => onl(s) > 0, locked: s => agg(s.symbol).lk > 0, exam: s => agg(s.symbol).ex > 0, help: s => agg(s.symbol).hp > 0,
+    today: s => Math.max(0, ...Object.values(s.seen)) >= d0, exp30: s => isValid(s) && s.expiry <= addDays(30) };
+  const groups = [["עכשיו", true, [["online", onlineT + onlineS, `${onlineT} מורים`, "מחוברים"], ["locked", tot.lk, "", "🔒 נעולים"], ["exam", tot.ex, "", "🛡️ במבחן"],
+      ["help", tot.hp, "", "✋ מבקשים עזרה", tot.hp > 0], ["today", activeToday, `/${all.length}`, "בתי ספר פעילים היום"]]],
+    ["רישיונות", false, [["all", all.length, "", "בתי ספר"], ["active", st.filter(x => x === "active").length, "", "רישיונות פעילים"], ["paused", st.filter(x => x === "paused").length, "", "מושהים", st.includes("paused")],
+      ["exp30", exp30, "", "פגים בחודש הקרוב", exp30 > 0], [null, all.reduce((a, s) => a + usedSeats(s.symbol), 0), `/${all.filter(isValid).reduce((a, s) => a + s.seats, 0)}`, "מושבים בשימוש"]]]];
   const F = [["all", "הכל"], ["active", "פעילים"], ["paused", "מושהים"], ["expired", "פגי תוקף"], ["cancelled", "מבוטלים"], ["none", "ניסיון"]];
   const q = ST.q.trim().toLowerCase();
-  const rows = all.filter(s => (ST.filter === "all" || statusOf(s)[0] === ST.filter) &&
+  const rows = all.filter(s => (ST.filter === "all" || (TP[ST.filter] ? TP[ST.filter](s) : statusOf(s)[0] === ST.filter)) &&
       (!q || q.split(/\s+/).every(w => [s.name, s.symbol, s.contact.city, s.contact.name, s.contact.phone, s.contact.email, ...Object.values(s.tnames).map(x => x.n), ...s.reg_teachers].join(" ").toLowerCase().includes(w))))
     .sort((a, b) => a.name.localeCompare(b.name, "he"));
-  const head = `<section class="band"><div class="wrap">${kpis.map(([n, t]) => `<div class="kpi"><b class="num">${n}</b><span>${t}</span></div>`).join("")}</div></section>`
-    + `<div class="wrap"><p class="hint" style="margin:6px 0 0">${ST.lastPoll ? "עודכן " + fmtTs(ST.lastPoll).slice(-5) + " · " : ""}מתעדכן לבד כל דקה</p></div>`;
+  const head = `<section class="band"><div class="wrap">${groups.map(([g, live, tiles]) => `<div class="kg"><h4>${live ? `<span class="live" aria-hidden="true"></span>` : ""}${g}${live && ST.lastPoll ? ` · עודכן ${fmtTs(ST.lastPoll).slice(-5)}` : ""}</h4><div class="kt">${tiles.map(([f, n, sm, t, hot]) =>
+      `<button type="button" class="kpi${hot ? " hot" : ""}" ${f ? `data-k="${f}" aria-pressed="${f !== "all" && ST.filter === f}" title="הצגת בתי הספר: ${t}"` : `tabindex="-1" style="cursor:default"`}><b class="num">${n}${sm ? `<small>${sm}</small>` : ""}</b><span>${t}</span></button>`).join("")}</div></div>`).join("")}</div></section>`;
   const pend = all.filter(s => s.pending && !s.pending.error).length, fail = all.filter(s => s.pending?.error).length;
   // רק מחשבים שעדיין לא משויכים לאף בית ספר, ודיווח מחצי השעה האחרונה
   const known = new Set(all.flatMap(s => [...s.reg_teachers, ...s.reg_students]));
@@ -848,7 +865,7 @@ function viewHome() {
   const body = `${warn}${notok}<div class="bar"><input type="search" id="q" placeholder="חיפוש: בית ספר, סמל מוסד, עיר, איש קשר או שם מורה" value="${esc(ST.q)}" aria-label="חיפוש">
     <div class="chips">${F.map(([k, t]) => `<button type="button" data-f="${k}" aria-pressed="${ST.filter === k}">${t}</button>`).join("")}</div>
     <button class="pri" type="button" onclick="location.hash='new'">+ בית ספר חדש</button></div>
-    ${q || ST.filter !== "all" ? `<p class="hint" aria-live="polite">מוצגים ${rows.length} מתוך ${all.length} בתי ספר</p>` : ""}
+    ${q || ST.filter !== "all" ? `<p class="hint" aria-live="polite">מוצגים ${rows.length} מתוך ${all.length} בתי ספר${TP[ST.filter] ? ` · <a href="#" id="clrF">הצגת הכל</a>` : ""}</p>` : ""}
     ${rows.length ? `<div class="scroll"><table class="stack"><thead><tr><th>בית ספר</th><th>יישוב</th><th>סטטוס</th><th>נגרעו / מושבים</th><th>תוקף</th><th>מחוברים עכשיו / שימוש</th></tr></thead><tbody>
     ${rows.map(s => { const [k, t] = statusOf(s), used = usedSeats(s.symbol), pct = s.seats ? Math.min(100, used / s.seats * 100) : 0, ov = overflow(s.symbol);
       const ot = alive(ST.live.t[s.symbol]).length, os = alive(ST.live.s[s.symbol], 660000).length;
@@ -1071,6 +1088,8 @@ function render(soft) {
 function bind(h) {
   const q = $("#q"); if (q) q.oninput = () => { ST.q = q.value; const p = q.selectionStart; render(); const n = $("#q"); n.focus(); n.setSelectionRange(p, p); };
   document.querySelectorAll("[data-f]").forEach(b => b.onclick = () => { ST.filter = b.dataset.f; render(); });
+  document.querySelectorAll("[data-k]").forEach(b => b.onclick = () => { ST.filter = ST.filter === b.dataset.k ? "all" : b.dataset.k; render(); if (innerWidth < 800) $("#q")?.scrollIntoView({ behavior: "smooth", block: "start" }); });
+  const cf = $("#clrF"); if (cf) cf.onclick = e => { e.preventDefault(); ST.filter = "all"; render(); };
   document.querySelectorAll("tr[data-s]").forEach(r => { r.onclick = () => location.hash = "s-" + r.dataset.s; r.onkeydown = e => { if (e.key === "Enter") r.click(); }; });
   const fNew = $("#fNew");
   if (fNew) fNew.onsubmit = async e => {
