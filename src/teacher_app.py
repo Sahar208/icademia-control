@@ -111,7 +111,7 @@ def students_without_key():
     return any(now - i.get("last_seen", 0) < 900 and i.get("kid", "") != kid for i in list(active_students.values()))
 
 def _ntfy_post(room, data):
-    urllib.request.urlopen(urllib.request.Request(f"https://ntfy.sh/{room}", data=data, method="POST", headers=PLAIN_HEADERS), timeout=3.5, context=_ssl_ctx).read()
+    core.cloud_urlopen(urllib.request.Request(f"https://ntfy.sh/{room}", data=data, method="POST", headers=PLAIN_HEADERS), timeout=3.5, context=_ssl_ctx).read()
 
 def cloud_post(suffix, payload, public=None):
     """עם מפתח: הודעה מוצפנת לחדר הסודי. החדר הפתוח רק בלי מפתח, או כשיש תלמידים שעוד לא קיבלו מפתח."""
@@ -717,44 +717,39 @@ def veyon_mesh_discovery_loop():
         cycle += 1
         time.sleep(2.5)
 
-def _poll_room(room):
-    url = f"https://ntfy.sh/{room}/json?poll=1&since=25s"
-    return urllib.request.urlopen(urllib.request.Request(url, headers=PLAIN_HEADERS), timeout=4.5, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines()
+def _poll_rooms(rooms):
+    url = core.cloud_poll_url(rooms, "100s")          # בקשה אחת לכל החדרים
+    return core.cloud_urlopen(urllib.request.Request(url, headers=PLAIN_HEADERS), timeout=4.5, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines()
 
 def cloud_telemetry_poll_loop():
+    """תלמידים שמדווחים לענן (למשל כשאינם ברשת של המורה). פעם בדקה, בבקשה אחת – כדי לא לחרוג ממכסת הענן."""
     seen_ids = set()
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
     while True:
-        ok_any = False
         K = CK.key()
         sec = secret_rooms("telemetry")
-        rooms = sec + cloud_rooms("telemetry")          # במקביל, כדי שהחדרים הנוספים לא יאטו
-        futs = {pool.submit(_poll_room, r): r for r in rooms}
-        for f, room in futs.items():
-            try:
-                lines = f.result(timeout=6)
-                ok_any = True
-                for ln in lines:
-                    if not ln.strip(): continue
-                    ev = json.loads(ln)
-                    eid = ev.get("id")
-                    if eid and eid not in seen_ids:
-                        seen_ids.add(eid)
-                        msg = ev.get("message", "") or ""
-                        if room in sec:
-                            if not msg.startswith("ICAD_ENC:"): continue
-                            pt, _n = core.open_sealed(K, msg, room)
-                            m = pt.decode("utf-8", errors="ignore") if pt else None
-                        else:
-                            m = unwrap_cloud_msg(msg)
-                        if m:
-                            cloud_state["rx"] += 1
-                            handle_incoming(m)
-            except Exception as e:
-                cloud_state["err"] = str(e)[:90]
-        if ok_any: cloud_state["poll_ok"] = time.time()
+        try:
+            lines = _poll_rooms(sec + cloud_rooms("telemetry"))
+            cloud_state["poll_ok"] = time.time()
+            for ln in lines:
+                if not ln.strip(): continue
+                ev = json.loads(ln)
+                eid = ev.get("id")
+                if not eid or eid in seen_ids: continue
+                seen_ids.add(eid)
+                msg, room = ev.get("message", "") or "", ev.get("topic", "")
+                if room in sec:
+                    if not msg.startswith("ICAD_ENC:"): continue
+                    pt, _n = core.open_sealed(K, msg, room)
+                    m = pt.decode("utf-8", errors="ignore") if pt else None
+                else:
+                    m = unwrap_cloud_msg(msg)
+                if m:
+                    cloud_state["rx"] += 1
+                    handle_incoming(m)
+        except Exception as e:
+            cloud_state["err"] = str(e)[:90]
         if len(seen_ids) > 4000: seen_ids.clear()
-        time.sleep(5.5)
+        time.sleep(60)
 
 # ---------- מדידת שימוש (נשלח לאדמין) ----------
 # לכל יום: m = שניות שהתוכנה פתוחה, s = שניות עם תלמידים מחוברים, c = {כיתה: [שניות עם תלמידים, מקסימום תלמידים]}
@@ -810,7 +805,7 @@ def teacher_heartbeat_loop():
     last_tick = time.time(); last_report = 0.0
     while True:
         try:
-            now = time.time(); usage_tick(min(60.0, max(0.0, now - last_tick))); last_tick = now
+            now = time.time(); usage_tick(min(90.0, max(0.0, now - last_tick))); last_tick = now
             if now - last_report > 600 and SCHOOL_SYMBOL:
                 last_report = now; usage_save()
                 cloud_post("telemetry", usage_packet())
@@ -837,7 +832,7 @@ def teacher_heartbeat_loop():
                 if cloud_too_big(pkt): pkt["connected_students"] = pkt["connected_students"][:40]
             cloud_post("telemetry", pkt)
         except Exception: pass
-        time.sleep(8.0)
+        time.sleep(60.0)       # דיווח לאדמין פעם בדקה – העבודה בכיתה ברשת המקומית לא תלויה בזה
 
 def capture_teacher_screen_b64():
     if not HAS_PIL: return ""
@@ -1053,9 +1048,9 @@ def open_diag_window():
         lst = _port_state("127.0.0.1", 0.5)
         add("האזנה מקומית על הפורט: " + ("תקין" if lst == "OPEN" else "לא פעיל! (תוכנה אחרת תופסת את הפורט?)"), "ok" if lst == "OPEN" else "bad")
         add("")
-        add("== ענן HTTPS 443 (ntfy.sh) ==", "h")
+        add("== ענן HTTPS 443 (ממסר iCademiA / ntfy.sh) ==", "h")
         try:
-            urllib.request.urlopen(urllib.request.Request("https://ntfy.sh/v1/health", headers=PLAIN_HEADERS), timeout=4, context=_ssl_ctx).read()
+            core.cloud_urlopen(urllib.request.Request("https://ntfy.sh/v1/health", headers=PLAIN_HEADERS), timeout=4, context=_ssl_ctx).read()
             add("נגיש ✔", "ok")
         except Exception as e:
             add(f"חסום או לא זמין ✖  ({str(e)[:70]})  – ייתכן שסינון האינטרנט חוסם. הפתרון האמיתי: לפתוח TCP {CTRL_PORT} בין הרשתות.", "warn")
@@ -1118,7 +1113,7 @@ def lic_poll_loop():
                 for blob in fetch_seat_releases(base): apply_seat_release(blob)
                 accept_key_grants(fetch_key_grants(base))
             req = urllib.request.Request(f"https://ntfy.sh/ic280_lic_{SCHOOL_SYMBOL}/json?poll=1&since=12h", headers=PLAIN_HEADERS)
-            for ln in urllib.request.urlopen(req, timeout=6, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines():
+            for ln in core.cloud_urlopen(req, timeout=6, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines():
                 if not ln.strip(): continue
                 m = (json.loads(ln).get("message") or "").strip()
                 if m.startswith("ICAD1."): LIC.offer(m)
@@ -1313,6 +1308,29 @@ def _add_school():
         messagebox.showinfo("נוסף", f"נשמר: {nm} ({sy})", parent=app)
     else:
         messagebox.showinfo("הוספת בית ספר", "בית הספר כבר קיים ברשימה.", parent=app)
+# בתי ספר שנפתחו באדמין (מתוך הרישיונות החתומים) נוספים לרשימה לבד, ברקע – בלי לעכב את מסך הפתיחה
+_lic_schools = []
+def _fetch_lic_schools():
+    try:
+        b = update_source()
+        if b and PUBKEY: _lic_schools.extend(core.schools_from_licenses(b, PUBKEY))
+    except Exception: pass
+    _lic_schools.append(None)
+def _merge_lic_schools(tries=0):
+    if None not in _lic_schools:
+        if tries < 120: app.after(250, _merge_lic_schools, tries + 1)
+        return
+    changed = False
+    for sy, nm in [x for x in _lic_schools if x]:
+        if sy not in dict(NESHER_SCHOOLS) or (sy not in dict(core.KNOWN_SCHOOLS) and dict(NESHER_SCHOOLS).get(sy) != nm):
+            changed = core.school_add(CUSTOM_SCHOOLS_FILE, sy, nm) or changed
+    if changed:
+        NESHER_SCHOOLS[:] = core.schools_all(CUSTOM_SCHOOLS_FILE)
+        try: sn_e["values"] = _school_choices(); _on_sym_type()
+        except Exception: pass
+threading.Thread(target=_fetch_lic_schools, daemon=True).start()
+app.after(300, _merge_lic_schools)
+core.start_relay_updater(update_source, os.path.join(TDATA_DIR, "relay.json"))
 tk.Button(login_f, text="➕ הוסף בית ספר לרשימה", bg="#e2e8f0", fg="#334155", relief="flat", cursor="hand2", font=("Segoe UI", 9), command=_add_school).pack(pady=(0, 6))
 tk.Label(login_f, text="שם מלא של המורה:", bg="#ffffff", fg="#475569", font=("Segoe UI", 10, "bold")).pack()
 tn_e = tk.Entry(login_f, font=("Segoe UI", 12), justify="center", width=26, relief="solid", bd=1); tn_e.insert(0, _saved_school.get("teacher", "")); tn_e.pack(pady=3)

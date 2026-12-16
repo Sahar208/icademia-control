@@ -379,7 +379,7 @@ def tx_worker_loop():
                 tcp_pool.submit(_push_to_teacher, thost, raw_bytes)
 
         now = time.time()
-        if urgent_cloud or (now - last_cloud_ts >= 6.8):
+        if now - last_cloud_ts >= (30 if urgent_cloud else 180):     # ענן: פעם ב-3 דקות (דחוף: לפחות 30 שניות). ברשת המקומית – מיד, כמו קודם
             last_cloud_ts = now
             try:
                 K = CK.key()
@@ -389,48 +389,46 @@ def tx_worker_loop():
                 else:
                     room, body = cloud_room("telemetry"), cloud_body(pkt)
                 req = urllib.request.Request(f"https://ntfy.sh/{room}", data=body, method="POST", headers=PLAIN_HEADERS)
-                urllib.request.urlopen(req, timeout=3.5, context=_ssl_ctx).read()
+                core.cloud_urlopen(req, timeout=3.5, context=_ssl_ctx).read()
             except Exception: pass
 
-def _poll_cmd_room(room):
-    url = f"https://ntfy.sh/{room}/json?poll=1&since=20s"
-    return urllib.request.urlopen(urllib.request.Request(url, headers=PLAIN_HEADERS), timeout=4.5, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines()
+def _poll_cmd_rooms(rooms):
+    url = core.cloud_poll_url(rooms, "160s")          # בקשה אחת לכל החדרים
+    return core.cloud_urlopen(urllib.request.Request(url, headers=PLAIN_HEADERS), timeout=4.5, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines()
 
 def cloud_command_poll_loop():
     seen_ids, seen_nonces = set(), set()
-    pool = ThreadPoolExecutor(max_workers=4)
+    time.sleep(random.random() * 30)       # פיזור: לא כל הכיתה פונה לענן באותה שנייה
     while True:
         K = CK.key()
         w = int(time.time() // 600)
         sec = [core.secret_room(K, SCHOOL_SYMBOL, "commands", w - b) for b in (0, 1)] if K else []
-        futs = {pool.submit(_poll_cmd_room, r): r for r in sec + cloud_rooms("commands")}     # במקביל – בלי האטה
-        for f, room in futs.items():
-            try:
-                for ln in f.result(timeout=6):
-                    if not ln.strip(): continue
-                    ev = json.loads(ln)
-                    eid = ev.get("id")
-                    if not eid or eid in seen_ids: continue
-                    seen_ids.add(eid)
-                    msg = ev.get("message", "") or ""
-                    if room in sec:
-                        if not msg.startswith("ICAD_ENC:"): continue
-                        pt, nonce = core.open_sealed(K, msg, room)
-                        if not pt or nonce in seen_nonces: continue          # הודעה מזויפת או שידור חוזר
-                        seen_nonces.add(nonce)
-                        handle_incoming(pt.decode("utf-8", errors="ignore"))
-                    else:
-                        m = unwrap_cloud_msg(msg)
-                        if not m: continue
-                        if K:
-                            try: c0 = json.loads(m).get("command")
-                            except Exception: continue
-                            if c0 not in PUBLIC_OK_WITH_KEY: continue           # יש מפתח: פקודה לא מוצפנת לא מתקבלת
-                        handle_incoming(m)
-            except Exception: pass
+        try:
+            for ln in _poll_cmd_rooms(sec + cloud_rooms("commands")):
+                if not ln.strip(): continue
+                ev = json.loads(ln)
+                eid = ev.get("id")
+                if not eid or eid in seen_ids: continue
+                seen_ids.add(eid)
+                msg, room = ev.get("message", "") or "", ev.get("topic", "")
+                if room in sec:
+                    if not msg.startswith("ICAD_ENC:"): continue
+                    pt, nonce = core.open_sealed(K, msg, room)
+                    if not pt or nonce in seen_nonces: continue          # הודעה מזויפת או שידור חוזר
+                    seen_nonces.add(nonce)
+                    handle_incoming(pt.decode("utf-8", errors="ignore"))
+                else:
+                    m = unwrap_cloud_msg(msg)
+                    if not m: continue
+                    if K:
+                        try: c0 = json.loads(m).get("command")
+                        except Exception: continue
+                        if c0 not in PUBLIC_OK_WITH_KEY: continue           # יש מפתח: פקודה לא מוצפנת לא מתקבלת
+                    handle_incoming(m)
+        except Exception: pass
         if len(seen_ids) > 4000: seen_ids.clear()
         if len(seen_nonces) > 4000: seen_nonces.clear()
-        time.sleep(5.5)
+        time.sleep(120)       # פקודות מהענן (רישיון, עדכון) – פעם ב-2 דקות. פקודות המורה בכיתה מגיעות ברשת המקומית מיד
 
 def send_to_teacher(payload, urgent=True):
     payload["lan_ip"] = MY_LAN_IP
@@ -1053,6 +1051,7 @@ update_pill()
 start_student_tcp_server()
 threading.Thread(target=udp_listener, daemon=True).start()
 threading.Thread(target=tx_worker_loop, daemon=True).start()
+core.start_relay_updater(_update_base, os.path.join(DATA_DIR, "relay.json"))
 threading.Thread(target=cloud_command_poll_loop, daemon=True).start()
 threading.Thread(target=hotkey_watcher, daemon=True).start()
 threading.Thread(target=update_poll_loop, daemon=True).start()
