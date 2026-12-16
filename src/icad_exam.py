@@ -475,6 +475,37 @@ def _find_edge():
                 return p
     return shutil.which("msedge")
 
+BROWSER_PATHS = {
+    "edge": (r"Microsoft\Edge\Application\msedge.exe",),
+    "chrome": (r"Google\Chrome\Application\chrome.exe",),
+    "firefox": (r"Mozilla Firefox\firefox.exe",),
+}
+BROWSER_CMD = {"edge": "msedge", "chrome": "chrome", "firefox": "firefox"}
+
+def find_browser(name):
+    """נתיב לדפדפן שנבחר (edge / chrome / firefox), או None אם לא מותקן."""
+    name = (name or "").lower()
+    if name == "edge":
+        return _find_edge()
+    for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"), os.environ.get("LOCALAPPDATA")):
+        for rel in BROWSER_PATHS.get(name, ()):
+            if base and os.path.exists(os.path.join(base, rel)):
+                return os.path.join(base, rel)
+    return shutil.which(BROWSER_CMD.get(name, "")) if name in BROWSER_CMD else None
+
+def open_url_in(url, browser=""):
+    """פותח קישור בדפדפן שהמורה בחר; בלי בחירה / דפדפן לא מותקן – בדפדפן ברירת המחדל."""
+    exe = find_browser(browser) if browser else None
+    if exe:
+        try:
+            subprocess.Popen([exe, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        except Exception:
+            pass
+    import webbrowser
+    webbrowser.open(url)
+    return False
+
 def _free_port():
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -526,16 +557,17 @@ class ExamGuard:
             self._restore_policies()
             self._clear_state()
             return False
-        self.start(st.get("url", ""), 0, st.get("allow_extra", ""), _resume_end=end)
+        self.start(st.get("url", ""), 0, st.get("allow_extra", ""), st.get("browser", ""), _resume_end=end)
         return True
 
-    def start(self, url, minutes=0, allow_extra="", _resume_end=None):
+    def start(self, url, minutes=0, allow_extra="", browser="", _resume_end=None):
         if not url:
             return
         if self.active:
             self._teardown(quiet=True)
         self.url = url
         self.allow_extra = allow_extra
+        self.browser = "chrome" if (browser or "").lower() == "chrome" else "edge"   # הנעילה עובדת ב-Edge וב-Chrome
         self.allow = build_allow(url, allow_extra)
         self.page_lock = PageLock(url, allow_extra)
         self._close_tab_locks()
@@ -572,7 +604,7 @@ class ExamGuard:
             self.hook.stop()
             self._restore_policies()
             self._taskbar(True)
-            for exe in ("msedge.exe",):
+            for exe in (("msedge.exe", "chrome.exe") if getattr(self, "browser", "edge") == "chrome" else ("msedge.exe",)):
                 subprocess.run(["taskkill", "/f", "/im", exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WIN)
             for h in self.minimized:
                 try:
@@ -593,7 +625,7 @@ class ExamGuard:
         try:
             os.makedirs(self.data_dir, exist_ok=True)
             open(self.state_file, "w", encoding="utf-8").write(json.dumps(
-                {"url": self.url, "end": self.end, "allow_extra": getattr(self, "allow_extra", ""), "prev": self.prev}, ensure_ascii=False))
+                {"url": self.url, "end": self.end, "allow_extra": getattr(self, "allow_extra", ""), "browser": getattr(self, "browser", "edge"), "prev": self.prev}, ensure_ascii=False))
         except Exception:
             pass
 
@@ -712,12 +744,16 @@ class ExamGuard:
         self._close_tab_locks()
         self.main_tab = None
         self.port = _free_port()
-        edge = _find_edge()
-        os.makedirs(self.profile_dir, exist_ok=True)
-        if edge:
-            subprocess.Popen([edge, "--kiosk", self.url, "--edge-kiosk-type=fullscreen", "--no-first-run",
-                              "--no-default-browser-check", "--disable-session-crashed-bubble",
-                              "--user-data-dir=" + self.profile_dir, "--remote-debugging-port=%d" % self.port],
+        chrome = find_browser("chrome") if getattr(self, "browser", "edge") == "chrome" else None
+        edge = None if chrome else _find_edge()                       # Chrome לא מותקן → Edge
+        prof = self.profile_dir + ("_chrome" if chrome else "")
+        os.makedirs(prof, exist_ok=True)
+        if chrome or edge:
+            args = [chrome or edge, "--kiosk", self.url]
+            if not chrome:
+                args.append("--edge-kiosk-type=fullscreen")
+            subprocess.Popen(args + ["--no-first-run", "--no-default-browser-check", "--disable-session-crashed-bubble",
+                                     "--user-data-dir=" + prof, "--remote-debugging-port=%d" % self.port],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
             self.port = 0
