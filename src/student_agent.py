@@ -105,7 +105,7 @@ AGENT_VERSION = APP_VERSION          # הגרסה האמיתית של ה-exe (ב
 SCHOOL_NAME = _read(SCHOOL_NAME_FILE, "")
 SCHOOL_SYMBOL = _read(SCHOOL_SYMBOL_FILE, "")
 try: assigned_classes = json.loads(open(CLASSES_FILE, "r", encoding="utf-8").read())
-except Exception: assigned_classes = ["כיתה ח1"]
+except Exception: assigned_classes = []   # תלמיד חדש לא משויך לאף כיתה עד שהמורה משייך אותו
 student_name = _read(NAME_FILE, "")
 name_locked = _read(NAME_LOCK_FILE, "0") == "1"
 pill_hidden = _read(PILL_HIDE_FILE, "0") == "1"
@@ -526,6 +526,24 @@ def hide_pairing_badge():
         except Exception: pass
         pairing_badge_win = None
 
+def _norm_cls(n):
+    t = str(n or "").strip()
+    if t.startswith("כיתה"): t = t[4:]
+    return "".join(ch for ch in t if ch not in " \t'\"׳״-_").lower()
+
+def _remove_classes(name=None):
+    """name=None מסיר את כל השיוכים. השוואה סלחנית (רווחים, 'כיתה', גרשיים)."""
+    if name is None: keep = []
+    else:
+        k = _norm_cls(name)
+        keep = [c for c in assigned_classes if _norm_cls(c) != k]
+    if keep != assigned_classes:
+        assigned_classes[:] = keep
+        try: open(CLASSES_FILE, "w", encoding="utf-8").write(json.dumps(assigned_classes, ensure_ascii=False))
+        except Exception: pass
+    cmd_queue.put(("UPDATE_PILL", None))
+    send_instant_status_ping()
+
 def open_name_input_dialog(force=False):
     global active_name_win
     if name_locked and not force:
@@ -541,16 +559,16 @@ def open_name_input_dialog(force=False):
     tk.Label(w, text="שם מלא של התלמיד:", fg="#475569", bg="#ffffff", font=("Arial", 10, "bold")).pack(pady=4)
     e = tk.Entry(w, font=("Arial", 12), justify="center", width=24); e.insert(0, student_name); e.pack(pady=2)
     cf = tk.Frame(w, bg="#ffffff"); cf.pack(pady=6)
-    g_var, n_var = tk.StringVar(value="ח"), tk.StringVar(value="1")
-    ttk.Combobox(cf, textvariable=n_var, values=[str(i) for i in range(1,15)], width=5, state="readonly").pack(side=tk.LEFT, padx=4)
-    ttk.Combobox(cf, textvariable=g_var, values=["ה","ו","ז","ח","ט","י","יא","יב"], width=5, state="readonly").pack(side=tk.LEFT, padx=4)
+    g_var, n_var = tk.StringVar(value=""), tk.StringVar(value="")   # בלי כיתה ברירת-מחדל
+    ttk.Combobox(cf, textvariable=n_var, values=[""] + [str(i) for i in range(1,15)], width=5, state="readonly").pack(side=tk.LEFT, padx=4)
+    ttk.Combobox(cf, textvariable=g_var, values=["", "ה","ו","ז","ח","ט","י","יא","יב"], width=5, state="readonly").pack(side=tk.LEFT, padx=4)
     def sv():
         global student_name, active_name_win
         val = e.get().strip()
         if val:
             student_name = val
-            c_ch = f"כיתה {g_var.get()}{n_var.get()}"
-            if c_ch not in assigned_classes:
+            c_ch = f"כיתה {g_var.get()}{n_var.get()}" if g_var.get() and n_var.get() else ""
+            if c_ch and c_ch not in assigned_classes:
                 assigned_classes.append(c_ch)
                 open(CLASSES_FILE, "w", encoding="utf-8").write(json.dumps(assigned_classes, ensure_ascii=False))
             open(NAME_FILE, "w", encoding="utf-8").write(student_name)
@@ -686,6 +704,11 @@ def handle_incoming(raw_str, sender_ip=None):
     targets = payload.get("targets")
     if isinstance(targets, list) and COMPUTER_NAME not in targets and "ALL" not in targets: return
 
+    # הסרת שיוך לכיתה לא דורשת רישיון/מושב – כדי שתמיד אפשר יהיה לנקות כיתות ישנות או של מורים אחרים
+    if cmd in ("UNASSIGN_CLASS", "CLEAR_CLASSES"):
+        _remove_classes(None if cmd == "CLEAR_CLASSES" else payload.get("class_name"))
+        return
+
     if not is_license_valid():
         if cmd in ("UNLOCK", "EXIT_EXAM", "STOP_TEACHER_BROADCAST", "CLEAR_HELP"): cmd_queue.put(("UNLOCK", None))
         return
@@ -724,13 +747,6 @@ def handle_incoming(raw_str, sender_ip=None):
             assigned_classes.append(nc)
             open(CLASSES_FILE, "w", encoding="utf-8").write(json.dumps(assigned_classes, ensure_ascii=False))
         cmd_queue.put(("DISMISS_PAIRING", None)); cmd_queue.put(("UPDATE_PILL", None))
-        send_instant_status_ping()
-    elif cmd == "UNASSIGN_CLASS":
-        rc = payload.get("class_name")
-        if rc in assigned_classes:
-            assigned_classes.remove(rc)
-            open(CLASSES_FILE, "w", encoding="utf-8").write(json.dumps(assigned_classes, ensure_ascii=False))
-        cmd_queue.put(("UPDATE_PILL", None))
         send_instant_status_ping()
     elif cmd == "ASK_NAME": cmd_queue.put(("ASK_NAME", False))
     elif cmd == "SET_NAME":
