@@ -256,6 +256,17 @@ def capture_screen_b64(w=128, h=72):
         return base64.b64encode(buf.getvalue()).decode("ascii")
     except Exception: return ""
 
+CLOUD_MAX = 2800   # (מוצפן גדל בשליש) הענן (ntfy) הופך הודעה מעל 4096 בתים לקובץ מצורף, ואז האדמין והמורה לא קוראים אותה
+
+def cloud_body(pkt):
+    """דיווח לענן: קטן ומהיר, בלי תמונת מסך (התמונות עוברות רק ברשת המקומית למורה)."""
+    d = dict(pkt)
+    d["thumb_b64"] = ""
+    body = wrap_cloud_msg(d)
+    if len(body) > CLOUD_MAX:
+        d["active_window"] = str(d.get("active_window", ""))[:60]; body = wrap_cloud_msg(d)
+    return body
+
 _thumb_lock = threading.Lock()
 _thumb_cache = {"t": 0.0, "v": ""}
 def cached_thumb():
@@ -371,14 +382,12 @@ def tx_worker_loop():
         if urgent_cloud or (now - last_cloud_ts >= 6.8):
             last_cloud_ts = now
             try:
-                cloud_pkt = dict(pkt)
-                cloud_pkt["thumb_b64"] = capture_screen_b64(84, 48)
                 K = CK.key()
                 if K:
                     room = core.secret_room(K, SCHOOL_SYMBOL, "telemetry", int(time.time() // 600))
-                    body = core.seal(K, json.dumps(cloud_pkt, ensure_ascii=False).encode("utf-8"), room).encode("ascii")
+                    body = core.seal(K, cloud_body(pkt)[9:], room).encode("ascii")     # cloud_body = "ICAD_PKT:" + JSON, קטן מ-3,900
                 else:
-                    room, body = cloud_room("telemetry"), wrap_cloud_msg(cloud_pkt)
+                    room, body = cloud_room("telemetry"), cloud_body(pkt)
                 req = urllib.request.Request(f"https://ntfy.sh/{room}", data=body, method="POST", headers=PLAIN_HEADERS)
                 urllib.request.urlopen(req, timeout=3.5, context=_ssl_ctx).read()
             except Exception: pass

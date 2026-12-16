@@ -88,6 +88,10 @@ def cloud_rooms(suffix):
 def wrap_cloud_msg(payload_dict):
     return ("ICAD_PKT:" + json.dumps(payload_dict, ensure_ascii=False)).encode("utf-8")
 
+def cloud_too_big(payload_dict):
+    """ntfy הופך הודעה מעל 4096 בתים לקובץ מצורף. הצפנה מגדילה בשליש, לכן הסף נמוך יותר כשיש מפתח."""
+    return len(wrap_cloud_msg(payload_dict)) > (2800 if CK.key() else 3900)
+
 def unwrap_cloud_msg(txt):
     if not txt: return None
     s = txt.strip()
@@ -438,13 +442,33 @@ try:
         _tgt = core.self_install("TeacherApp.exe", TDATA_DIR, APP_VERSION)
         if _tgt: T_TARGET_EXE = _tgt
         if not core.single_instance("iCademiaTeacherApp"): os._exit(0)
-        _lnk = os.path.join(TDATA_DIR, ".shortcut_done")
-        if not os.path.exists(_lnk):
-            subprocess.Popen(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
-                "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\iCademiA Teacher.lnk');"
-                "$s.TargetPath='" + os.path.join(TDATA_DIR, "TeacherApp.exe") + "';$s.WorkingDirectory='" + TDATA_DIR + "';$s.Save()"],
-                creationflags=NO_WIN, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            open(_lnk, "w").write("1")
+        # קיצור דרך בשולחן העבודה: נבדק בכל הפעלה (לא רק בראשונה), ונוצר מחדש אם חסר
+        def _ensure_shortcut():
+            try:
+                desk = ""
+                try:
+                    buf = ctypes.create_unicode_buffer(260)
+                    if ctypes.windll.shell32.SHGetFolderPathW(None, 0x0010, None, 0, buf) == 0: desk = buf.value   # CSIDL_DESKTOPDIRECTORY (גם OneDrive)
+                except Exception: pass
+                desk = desk or os.path.join(os.path.expanduser("~"), "Desktop")
+                pub = os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "Desktop")
+                names = ("iCademiA Teacher.lnk", "iCademiA Control - Teacher.lnk")
+                if any(os.path.exists(os.path.join(d, n)) for d in (desk, pub) for n in names): return
+                exe = os.path.join(TDATA_DIR, "TeacherApp.exe")
+                if not os.path.exists(exe): exe = sys.executable
+                q = lambda v: v.replace("'", "''")
+                cmd = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut('" + q(os.path.join(desk, names[0])) + "');"
+                       "$s.TargetPath='" + q(exe) + "';$s.WorkingDirectory='" + q(os.path.dirname(exe)) + "';$s.IconLocation='" + q(exe) + ",0';$s.Save()")
+                subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", cmd],
+                               creationflags=NO_WIN, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+                if not os.path.exists(os.path.join(desk, names[0])):      # גיבוי: VBScript, אם PowerShell חסום
+                    vbs = os.path.join(TDATA_DIR, "mk_shortcut.vbs")
+                    open(vbs, "w", encoding="utf-16").write(
+                        'Set s = CreateObject("WScript.Shell").CreateShortcut("' + os.path.join(desk, names[0]) + '")\r\n'
+                        's.TargetPath = "' + exe + '"\r\ns.WorkingDirectory = "' + os.path.dirname(exe) + '"\r\ns.Save\r\n')
+                    subprocess.run(["wscript", "//B", "//Nologo", vbs], creationflags=NO_WIN, timeout=20)
+            except Exception: pass
+        threading.Thread(target=_ensure_shortcut, daemon=True).start()
 except Exception: pass
 
 # מחילים עדכון ממתין של המורה מיד בהפעלה (לפני שנפתח חלון)
@@ -771,14 +795,16 @@ def usage_packet():
         for k in sorted(_usage["days"])[-14:]:
             r = _usage["days"][k]
             days[k] = {"m": round(r["m"] / 60), "s": round(r["s"] / 60), "c": {c: [round(v[0] / 60), v[1]] for c, v in list(r["c"].items())[:6]}}
-    return {"type": "usage", "role": "teacher", "computer": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "teacher_name": TEACHER_NAME, "days": days, "ts": time.time()}
+    pkt = {"type": "usage", "role": "teacher", "computer": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "teacher_name": TEACHER_NAME, "days": days, "ts": time.time()}
+    while len(days) > 1 and cloud_too_big(pkt): days.pop(min(days))
+    return pkt
 
 def seats_packets():
     """זמן התחברות ראשון ואחרון של כל מושב, במנות קטנות."""
     with seat_lock: items = sorted((c, int(v["ts"]), int(v["seen"])) for c, v in seats.items())
-    for i in range(0, len(items), 50):
+    for i in range(0, len(items), 40):
         yield {"type": "seats", "role": "teacher", "computer": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL,
-               "seats": {c: [a, b] for c, a, b in items[i:i + 50]}, "ts": time.time()}
+               "seats": {c: [a, b] for c, a, b in items[i:i + 40]}, "ts": time.time()}
 
 def teacher_heartbeat_loop():
     last_tick = time.time(); last_report = 0.0
@@ -803,6 +829,12 @@ def teacher_heartbeat_loop():
             _u, _c = lic_usage()
             pkt.update({"lic_id": _c["id"], "lic_seats": _c["seats"], "lic_used": _u, "lic_serial": _c["serial"], "lic_expires": _c["expires"],
                         "seat_list": sorted(licensed_set()), "lic_overflow": lic_overflow()})
+            # הודעת ענן מעל 4KB הופכת לקובץ מצורף שלא נקרא: מקצרים (רשימת המושבים המלאה נשלחת גם בחבילות "seats")
+            if cloud_too_big(pkt):
+                now_ = time.time()
+                pkt["connected_students"] = [c for c, i in list(active_students.items()) if now_ - i.get("last_seen", 0) < 60][:120]
+                if cloud_too_big(pkt): pkt["seat_list"] = []
+                if cloud_too_big(pkt): pkt["connected_students"] = pkt["connected_students"][:40]
             cloud_post("telemetry", pkt)
         except Exception: pass
         time.sleep(8.0)
