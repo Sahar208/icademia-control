@@ -174,10 +174,22 @@ def update_school_classes():
         rec = school_classes_seen.get(c)
         if not rec or rec.get("n", 0) != n or now - rec.get("seen", 0) > 600:
             school_classes_seen[c] = {"n": n, "seen": now}; changed = True
-    if changed:
-        try: open(_school_cls_file(), "w", encoding="utf-8").write(json.dumps(school_classes_seen, ensure_ascii=False))
-        except Exception: pass
+    for c in list(school_classes_seen):
+        if c not in cnt and now - school_classes_seen[c].get("seen", 0) > 14 * 86400:
+            school_classes_seen.pop(c, None); changed = True
+    if changed: save_school_classes()
     return cnt
+
+def save_school_classes():
+    try: open(_school_cls_file(), "w", encoding="utf-8").write(json.dumps(school_classes_seen, ensure_ascii=False))
+    except Exception: pass
+
+def forget_class(name):
+    """מוחק כיתה מהרשימות אצל המורה (שלי + בית הספר)."""
+    k = norm_class(name)
+    for c in [x for x in classes_list if norm_class(x) == k]: classes_list.remove(c)
+    for c in [x for x in school_classes_seen if norm_class(x) == k]: school_classes_seen.pop(c, None)
+    save_classes_list(); save_school_classes()
 
 def find_school_class(name):
     k = norm_class(name)
@@ -488,6 +500,7 @@ try:
             try:
                 desk = ""
                 try:
+                    import ctypes
                     buf = ctypes.create_unicode_buffer(260)
                     if ctypes.windll.shell32.SHGetFolderPathW(None, 0x0010, None, 0, buf) == 0: desk = buf.value   # CSIDL_DESKTOPDIRECTORY (גם OneDrive)
                 except Exception: pass
@@ -1494,27 +1507,27 @@ def build_dashboard():
                     same = None
             join_school_class(same or clean)
 
-    def delete_class_btn():
-        cur = class_var.get()
-        if cur not in classes_list:
-            messagebox.showinfo("הסרת כיתה", f"'{cur}' אינה ברשימת הכיתות שלך (זו כיתה של בית הספר)." if cur else "לא נבחרה כיתה.")
-            return
-        n = sum(1 for i in active_students.values() if cur in (i.get("classes") or []))
-        if messagebox.askyesno("הסרת כיתה מהרשימה שלי", f"להסיר את '{cur}' מרשימת הכיתות שלך?\n\nהתלמידים ({n} מחוברים) יישארו משויכים אליה, כך שמורים אחרים ימשיכו לראות אותה.\nכדי לנקות שיוכים – קליק ימני על תלמיד > הסר שיוך."):
-            classes_list.remove(cur)
-            save_classes_list()
-            ch = all_class_choices()
-            cb.config(values=ch)
-            class_var.set(classes_list[0] if classes_list else (ch[0] if ch else ""))
+    def delete_class_everywhere(cur, parent=None):
+        """מחיקת כיתה לגמרי: מסיר את השיוך מכל המחשבים המחוברים ומוחק אותה מהרשימות. מחזיר True אם נמחקה."""
+        if not cur: return False
+        k = norm_class(cur)
+        members = [c for c, i in active_students.items() if any(norm_class(x) == k for x in (i.get("classes") or []))]
+        msg = f"למחוק את '{cur}'?\n\n"
+        msg += (f"השיוך יוסר מ-{len(members)} המחשבים המחוברים שמשויכים אליה, והכיתה תימחק מהרשימה." if members else "אף מחשב מחובר לא משויך אליה – היא תימחק מהרשימה.")
+        msg += "\n(מחשב כבוי שעדיין משויך אליה יחזיר אותה לרשימה כשיתחבר – אפשר למחוק שוב.)"
+        if not messagebox.askyesno("מחיקת כיתה", msg, parent=parent or app): return False
+        if members: bulk_unassign(members, [x for x in {y for c in members for y in _student_classes(c)} if norm_class(x) == k])
+        forget_class(cur)
+        return True
 
     def delete_class_btn():
         cur = class_var.get()
-        if len(classes_list) <= 1: return
-        if messagebox.askyesno("מחיקת כיתה", f"האם להסיר את '{cur}' מרשימת הכיתות?"):
-            classes_list.remove(cur)
-            save_classes_list()
-            cb.config(values=classes_list)
-            class_var.set(classes_list[0])
+        if not cur:
+            messagebox.showinfo("מחיקת כיתה", "לא נבחרה כיתה."); return
+        if delete_class_everywhere(cur):
+            ch = all_class_choices()
+            cb.config(values=ch)
+            class_var.set(classes_list[0] if classes_list else (ch[0] if ch else ""))
 
     def toggle_students_pill_btn():
         global students_pill_hidden
@@ -1980,6 +1993,16 @@ def build_dashboard():
         cf2 = tk.Frame(right, bg="#ffffff"); cf2.pack(fill=tk.X, pady=(6, 0))
         mkbtn(cf2, "🎯 בחר את תלמידי הכיתה", "#e0f2fe", "#0369a1", act_select_class_members, font=("Segoe UI", 8, "bold"), padx=6, pady=2).pack(side=tk.RIGHT, padx=2)
         mkbtn(cf2, "⭐ הוסף לכיתות שלי", "#fef3c7", "#92400e", act_join, font=("Segoe UI", 8, "bold"), padx=6, pady=2).pack(side=tk.LEFT, padx=2)
+        def act_delete_class():
+            cls = _need_cls()
+            if not cls: return
+            done = [c for c in cls if delete_class_everywhere(c, parent=w)]
+            if done:
+                refresh_class_choices()
+                if class_var.get() in done: class_var.set(classes_list[0] if classes_list else "")
+                typed_var.set(""); cls_lb.selection_clear(0, tk.END)
+                _refresh_all(f"🗑️ נמחקו: {', '.join(done)}")
+        mkbtn(right, "🗑️ מחק את הכיתה לגמרי (מכל המחשבים והרשימות)", "#ffe4e6", "#9f1239", act_delete_class, font=("Segoe UI", 8, "bold"), padx=6, pady=2).pack(fill=tk.X, pady=(4, 0))
 
         def _refresh_all(msg=None):
             _fill_classes()
