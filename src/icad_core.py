@@ -1069,3 +1069,45 @@ def schools_from_licenses(base, pub_hex):
         except Exception:
             pass
     return out
+
+
+# =====================================================================
+# 11. פקודות מהאדמין (ADMIN_CMD): שחרור נעילה והודעות, לפי בית ספר / שכבה / כיתה / מחשב
+# =====================================================================
+def norm_cls(n):
+    t = str(n or "").strip()
+    if t.startswith("כיתה"): t = t[4:]
+    return "".join(ch for ch in t if ch not in " \t'\"׳״-_").lower()
+
+def grade_of(n):
+    """שכבה = האותיות שלפני המספר: ח1 → ח, י״א2 → יא."""
+    t = norm_cls(n); i = 0
+    while i < len(t) and not t[i].isdigit(): i += 1
+    return t[:i]
+
+def admin_match(scope, comp, classes):
+    lvl = (scope or {}).get("level")
+    vals = [str(v) for v in ((scope or {}).get("values") or [])]
+    if lvl == "school": return True
+    if lvl == "computer": return str(comp) in vals
+    if lvl == "class":
+        nv = {norm_cls(v) for v in vals}
+        return any(norm_cls(c) in nv for c in (classes or []))
+    if lvl == "grade":
+        gv = {norm_cls(v) for v in vals}
+        return any(grade_of(c) in gv for c in (classes or []))
+    return False
+
+def admin_cmd_ok(p, seen, sym):
+    """פקודה טרייה (עד ttl, לכל היותר 30 דקות), של בית הספר הזה, ולא שהתקבלה כבר."""
+    i = str(p.get("id") or "")
+    if not i or i in seen: return False
+    try: age = time.time() - float(p.get("ts") or 0)
+    except Exception: return False
+    try: ttl = min(float(p.get("ttl") or 900), 1800)
+    except Exception: ttl = 900
+    if age > ttl or age < -300: return False
+    if sym and str(p.get("school_symbol") or "") not in ("", str(sym)): return False
+    if len(seen) > 2000: seen.clear()
+    seen.add(i)
+    return True
