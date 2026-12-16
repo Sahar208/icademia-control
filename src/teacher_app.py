@@ -1507,7 +1507,7 @@ def build_dashboard():
                     same = None
             join_school_class(same or clean)
 
-    def delete_class_everywhere(cur, parent=None):
+    def delete_class_everywhere(cur, parent=None, confirm=True):
         """מחיקת כיתה לגמרי: מסיר את השיוך מכל המחשבים המחוברים ומוחק אותה מהרשימות. מחזיר True אם נמחקה."""
         if not cur: return False
         k = norm_class(cur)
@@ -1515,7 +1515,7 @@ def build_dashboard():
         msg = f"למחוק את '{cur}'?\n\n"
         msg += (f"השיוך יוסר מ-{len(members)} המחשבים המחוברים שמשויכים אליה, והכיתה תימחק מהרשימה." if members else "אף מחשב מחובר לא משויך אליה – היא תימחק מהרשימה.")
         msg += "\n(מחשב כבוי שעדיין משויך אליה יחזיר אותה לרשימה כשיתחבר – אפשר למחוק שוב.)"
-        if not messagebox.askyesno("מחיקת כיתה", msg, parent=parent or app): return False
+        if confirm and not messagebox.askyesno("מחיקת כיתה", msg, parent=parent or app): return False
         if members: bulk_unassign(members, [x for x in {y for c in members for y in _student_classes(c)} if norm_class(x) == k])
         forget_class(cur)
         return True
@@ -1698,7 +1698,7 @@ def build_dashboard():
                 is_lic = c in lic_now
                 row_bg = "#f8fafc" if is_lic else "#fef2f2"
                 row = tk.Frame(lf, bg=row_bg); row.pack(fill=tk.X, pady=3)
-                tk.Checkbutton(row, variable=vars_map[c], bg=row_bg, state=("normal" if is_lic else "disabled")).pack(side=tk.RIGHT)
+                tk.Checkbutton(row, variable=vars_map[c], text=("שייך" if is_lic else "⛔"), bg="#e0f2fe" if is_lic else row_bg, selectcolor="#ffffff", font=("Segoe UI", 10, "bold"), padx=6, cursor="hand2", state=("normal" if is_lic else "disabled")).pack(side=tk.RIGHT, padx=(0, 4))
                 cur_c = ",".join(inf.get("classes", [])) or "לא משויך"
                 ovf_note_txt = "" if is_lic else "  ⛔ אין מושב ברישיון"
                 lbl_text = f"עמדה {num} | {inf.get('student_name') or c} ({c} - {inf.get('net_type','')} {inf.get('lan_ip','')})  [{cur_c}]{ovf_note_txt}"
@@ -1822,16 +1822,16 @@ def build_dashboard():
         if assign_mgr_win[0] is not None and assign_mgr_win[0].winfo_exists():
             assign_mgr_win[0].lift(); return
         w = tk.Toplevel(app); assign_mgr_win[0] = w
-        w.title("🏷️ ניהול שיוכים לכיתות – כל המחשבים"); w.geometry("1060x640"); w.configure(bg="#ffffff")
-        tk.Label(w, text="בחר מחשבים משמאל (Ctrl/Shift לבחירה מרובה), בחר או הקלד כיתה מימין, ולחץ על פעולה. עובד גם על כיתות שלא קיימות ברשימה.",
+        w.title("🏷️ ניהול שיוכים לכיתות – כל המחשבים"); w.geometry("1180x720"); w.minsize(1000, 600); w.configure(bg="#ffffff")
+        tk.Label(w, text="קליק על מחשב מסמן ☑ / מבטל. סמן כיתות מימין (או הקלד שם), ולחץ על פעולה. עובד גם על כיתות שלא קיימות ברשימה.",
                  bg="#f0f9ff", fg="#0369a1", font=("Segoe UI", 10, "bold"), anchor="e", justify="right").pack(fill=tk.X, ipady=5)
         body = tk.Frame(w, bg="#ffffff"); body.pack(fill=tk.BOTH, expand=True, padx=10, pady=8)
 
         # ----- צד ימין: כיתות -----
         right = tk.Frame(body, bg="#ffffff", width=300); right.pack(side=tk.RIGHT, fill=tk.Y, padx=(8, 0)); right.pack_propagate(False)
-        tk.Label(right, text="כיתות (אפשר לבחור כמה):", bg="#ffffff", fg="#334155", font=("Segoe UI", 10, "bold"), anchor="e").pack(fill=tk.X)
+        tk.Label(right, text="כיתות – קליק לסימון ☑ (אפשר כמה):", bg="#ffffff", fg="#334155", font=("Segoe UI", 10, "bold"), anchor="e").pack(fill=tk.X)
         lb_f = tk.Frame(right, bg="#ffffff"); lb_f.pack(fill=tk.BOTH, expand=True, pady=4)
-        cls_lb = tk.Listbox(lb_f, selectmode=tk.EXTENDED, font=("Segoe UI", 10), justify="right", exportselection=False, activestyle="none")
+        cls_lb = tk.Listbox(lb_f, selectmode=tk.MULTIPLE, font=("Segoe UI", 10), justify="right", exportselection=False, activestyle="none")
         lsb = tk.Scrollbar(lb_f, orient="vertical", command=cls_lb.yview); cls_lb.configure(yscrollcommand=lsb.set)
         cls_lb.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True); lsb.pack(side=tk.LEFT, fill=tk.Y)
         tk.Label(right, text="או הקלד שם כיתה (גם חדשה / שלא קיימת):", bg="#ffffff", fg="#475569", font=("Segoe UI", 9, "bold"), anchor="e").pack(fill=tk.X, pady=(6, 0))
@@ -1839,8 +1839,18 @@ def build_dashboard():
         tk.Entry(right, textvariable=typed_var, font=("Segoe UI", 11), justify="right").pack(fill=tk.X, pady=3)
         cls_names = []
 
+        cls_sel = set()
+        def _cls_label(c):
+            n = sum(1 for inf in active_students.values() if c in (inf.get("classes") or []))
+            return f"{'☑' if c in cls_sel else '☐'}  {'⭐' if c in classes_list else '🏫'} {c}  ({n})"
+        def _on_cls_select(e=None):
+            cls_sel.clear(); cls_sel.update(cls_names[i] for i in cls_lb.curselection() if i < len(cls_names))
+            for i, c in enumerate(cls_names):
+                cls_lb.delete(i); cls_lb.insert(i, _cls_label(c))
+                if c in cls_sel: cls_lb.selection_set(i)
+        cls_lb.bind("<<ListboxSelect>>", _on_cls_select)
+
         def _fill_classes():
-            sel = set(cls_lb.get(i) for i in cls_lb.curselection())
             update_school_classes()
             names = list(classes_list) + sorted(c for c in school_classes_seen if c not in classes_list)
             for inf in list(active_students.values()):
@@ -1848,17 +1858,15 @@ def build_dashboard():
                     if x and x not in names: names.append(x)
             cls_names[:] = names
             y0 = cls_lb.yview()[0]
+            cls_sel.intersection_update(names)
             cls_lb.delete(0, tk.END)
             for i, c in enumerate(names):
-                n = sum(1 for inf in active_students.values() if c in (inf.get("classes") or []))
-                tag = "⭐" if c in classes_list else "🏫"
-                lbl = f"{tag} {c}  ({n})"
-                cls_lb.insert(tk.END, lbl)
-                if lbl in sel or any(x.startswith(f"{tag} {c}  (") for x in sel): cls_lb.selection_set(i)
+                cls_lb.insert(tk.END, _cls_label(c))
+                if c in cls_sel: cls_lb.selection_set(i)
             cls_lb.yview_moveto(y0)
 
         def chosen_classes():
-            out = [cls_names[i] for i in cls_lb.curselection() if i < len(cls_names)]
+            out = [c for c in cls_names if c in cls_sel]
             t = " ".join(typed_var.get().split())
             if t:
                 out.append(find_school_class(t) or t)
@@ -1876,11 +1884,12 @@ def build_dashboard():
         flt_cb = ttk.Combobox(ff, textvariable=flt_var, state="readonly", width=26)
         flt_cb.pack(side=tk.RIGHT, padx=8)
         tk.Label(ff, text="הצג:", bg="#ffffff", fg="#475569", font=("Segoe UI", 9, "bold")).pack(side=tk.RIGHT)
-        cols = ("classes", "seat", "ip", "comp", "name")
+        cols = ("classes", "seat", "ip", "comp", "name", "chk")
         tv_f = tk.Frame(left, bg="#ffffff"); tv_f.pack(fill=tk.BOTH, expand=True, pady=6)
         tv = ttk.Treeview(tv_f, columns=cols, show="headings", selectmode="extended")
-        for c, t, wd in (("name", "שם תלמיד", 170), ("comp", "מחשב", 140), ("ip", "כתובת", 110), ("seat", "מושב", 60), ("classes", "כיתות משויכות", 300)):
-            tv.heading(c, text=t); tv.column(c, width=wd, anchor="e")
+        for c, t, wd in (("chk", "☑", 36), ("name", "שם תלמיד", 150), ("comp", "מחשב", 115), ("ip", "כתובת", 100), ("seat", "מושב", 48), ("classes", "כיתות משויכות", 220)):
+            tv.heading(c, text=t); tv.column(c, width=wd, minwidth=(36 if c == "chk" else 40), anchor=("center" if c == "chk" else "e"), stretch=(c != "chk"))
+        tv.heading("chk", text="☑", command=lambda: (tv.selection_remove(tv.selection()) if len(tv.selection()) == len(tv.get_children()) else tv.selection_set(tv.get_children())))
         tv.tag_configure("foreign", foreground="#92400e"); tv.tag_configure("none", foreground="#64748b"); tv.tag_configure("noseat", foreground="#991b1b")
         tsb = tk.Scrollbar(tv_f, orient="vertical", command=tv.yview); tv.configure(yscrollcommand=tsb.set)
         tv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True); tsb.pack(side=tk.RIGHT, fill=tk.Y)
@@ -1909,16 +1918,26 @@ def build_dashboard():
                 cl = inf.get("classes") or []
                 txt = " , ".join(x if x in classes_list else f"{x} (לא שלי)" for x in cl) or "— לא משויך —"
                 tag = "noseat" if c not in lic else ("foreign" if any(x not in classes_list for x in cl) else ("none" if not cl else ""))
-                tv.insert("", tk.END, iid=c, values=(txt, "✔" if c in lic else "⛔", inf.get("lan_ip", ""), c, inf.get("student_name") or c), tags=(tag,))
+                tv.insert("", tk.END, iid=c, values=(txt, "✔" if c in lic else "⛔", inf.get("lan_ip", ""), c, inf.get("student_name") or c, "☐"), tags=(tag,))
             keep = [i for i in sel if tv.exists(i)]
             if keep: tv.selection_set(keep)
             tv.yview_moveto(y0)
-            _upd_status()
+            _sync_checks()
 
         def _upd_status(msg=None):
             n_sel = len(tv.selection()); n_all = len(tv.get_children())
             status_lbl.config(text=(msg + "   |   " if msg else "") + f"נבחרו {n_sel} מתוך {n_all} מחשבים בתצוגה")
-        tv.bind("<<TreeviewSelect>>", lambda e: _upd_status())
+        def _sync_checks(e=None):
+            sel = set(tv.selection())
+            for iid in tv.get_children(): tv.set(iid, "chk", "☑" if iid in sel else "☐")
+            _upd_status()
+        tv.bind("<<TreeviewSelect>>", _sync_checks)
+        def _tv_click(e):
+            if tv.identify_region(e.x, e.y) != "cell": return None
+            r = tv.identify_row(e.y)
+            if r: tv.selection_toggle(r)
+            return "break"      # קליק = סימון/ביטול סימון (בלי צורך ב-Ctrl)
+        tv.bind("<Button-1>", _tv_click)
 
         def _sel_all(): tv.selection_set(tv.get_children())
         def _sel_none(): tv.selection_remove(tv.selection())
@@ -1990,19 +2009,31 @@ def build_dashboard():
                                 ("🧹 הסר כיתות שאינן שלי", "#fef3c7", "#92400e", act_foreign),
                                 ("🗑️ נקה את כל השיוכים", "#ffe4e6", "#9f1239", act_clear)):
             mkbtn(af, txt, bg, fg, fn, font=("Segoe UI", 9, "bold"), padx=8, pady=3).pack(fill=tk.X, pady=2)
+        cf0 = tk.Frame(right, bg="#ffffff"); cf0.pack(fill=tk.X, before=lb_f)
+        def _cls_all(v):
+            cls_sel.clear()
+            if v: cls_sel.update(cls_names)
+            _fill_classes()
+        mkbtn(cf0, "☑ סמן הכל", "#e0f2fe", "#0369a1", lambda: _cls_all(True), font=("Segoe UI", 8, "bold"), padx=6, pady=1).pack(side=tk.RIGHT, padx=2)
+        mkbtn(cf0, "☐ נקה", "#f1f5f9", "#475569", lambda: _cls_all(False), font=("Segoe UI", 8, "bold"), padx=6, pady=1).pack(side=tk.RIGHT, padx=2)
+        mkbtn(cf0, "🏫 סמן כיתות שאינן שלי", "#fef3c7", "#92400e", lambda: (cls_sel.clear(), cls_sel.update(c for c in cls_names if c not in classes_list), _fill_classes()), font=("Segoe UI", 8, "bold"), padx=6, pady=1).pack(side=tk.RIGHT, padx=2)
         cf2 = tk.Frame(right, bg="#ffffff"); cf2.pack(fill=tk.X, pady=(6, 0))
         mkbtn(cf2, "🎯 בחר את תלמידי הכיתה", "#e0f2fe", "#0369a1", act_select_class_members, font=("Segoe UI", 8, "bold"), padx=6, pady=2).pack(side=tk.RIGHT, padx=2)
         mkbtn(cf2, "⭐ הוסף לכיתות שלי", "#fef3c7", "#92400e", act_join, font=("Segoe UI", 8, "bold"), padx=6, pady=2).pack(side=tk.LEFT, padx=2)
         def act_delete_class():
             cls = _need_cls()
             if not cls: return
-            done = [c for c in cls if delete_class_everywhere(c, parent=w)]
+            if len(cls) > 1:
+                if not messagebox.askyesno("מחיקת כיתות", f"למחוק {len(cls)} כיתות לגמרי?\n\n" + "\n".join(cls) + "\n\nהשיוך יוסר מכל המחשבים המחוברים, והכיתות יימחקו מהרשימות.", parent=w): return
+                done = [c for c in cls if delete_class_everywhere(c, parent=w, confirm=False)]
+            else:
+                done = [c for c in cls if delete_class_everywhere(c, parent=w)]
             if done:
                 refresh_class_choices()
                 if class_var.get() in done: class_var.set(classes_list[0] if classes_list else "")
-                typed_var.set(""); cls_lb.selection_clear(0, tk.END)
+                typed_var.set(""); cls_lb.selection_clear(0, tk.END); cls_sel.clear()
                 _refresh_all(f"🗑️ נמחקו: {', '.join(done)}")
-        mkbtn(right, "🗑️ מחק את הכיתה לגמרי (מכל המחשבים והרשימות)", "#ffe4e6", "#9f1239", act_delete_class, font=("Segoe UI", 8, "bold"), padx=6, pady=2).pack(fill=tk.X, pady=(4, 0))
+        mkbtn(right, "🗑️ מחק את הכיתות המסומנות לגמרי", "#ffe4e6", "#9f1239", act_delete_class, font=("Segoe UI", 8, "bold"), padx=6, pady=2).pack(fill=tk.X, pady=(4, 0))
 
         def _refresh_all(msg=None):
             _fill_classes()
