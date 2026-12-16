@@ -14,6 +14,7 @@ mode, rel = sys.argv[1], sys.argv[2]
 LIC, CODES = os.path.join(rel, "licenses.json"), os.path.join(rel, "license_codes.json")
 REL = os.path.join(rel, "seat_releases.json")
 GRANTS = os.path.join(rel, "key_grants.json")
+TSTATES = os.path.join(rel, "teacher_states.json")     # השהיה / הגבלה של מחשב מורה, חתום
 req = json.loads(os.environ["REQ"])
 rid = str(req.get("id", ""))[:40]
 if not re.fullmatch(r"[A-Za-z0-9_-]{6,40}", rid):
@@ -21,7 +22,8 @@ if not re.fullmatch(r"[A-Za-z0-9_-]{6,40}", rid):
 ops = req.get("ops") or []
 releases = req.get("releases") or []
 grants = req.get("grants") or []
-if not isinstance(ops, list) or not isinstance(releases, list) or not isinstance(grants, list) or not 1 <= len(ops) + len(releases) + len(grants) <= 60:
+tstates = req.get("tstates") or []
+if not all(isinstance(x, list) for x in (ops, releases, grants, tstates)) or not 1 <= len(ops) + len(releases) + len(grants) + len(tstates) <= 60:
     sys.exit("bad ops")
 COMP_RE = re.compile(r"(T:)?[^\x00-\x1f]{1,80}")
 
@@ -96,6 +98,18 @@ if mode == "sign":
         gr[sym] = (lst + [blob])[-60:]
         print("granted cloud key %s to teacher %s... at %s" % (g["kid"], g["tpub"][:12], sym))
     json.dump(gr, open(GRANTS, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    ts_all = load(TSTATES)
+    for t in tstates:
+        sym, comp, state = str(t.get("sym", "")).strip(), str(t.get("comp", "")), str(t.get("state", ""))
+        if not re.fullmatch(r"\d{1,9}", sym) or not COMP_RE.fullmatch(comp) or comp.startswith("T:") or state not in ("active", "limited", "suspended"):
+            sys.exit("bad teacher state for %r" % sym)
+        blob = core.sign_blob(seed, {"v": 1, "kind": "teacher_state", "sym": sym, "comp": comp, "state": state, "ts": time.time(), "req": rid})
+        if (core.open_blob(blob, pub) or {}).get("state") != state:
+            sys.exit("self-check failed for teacher state %s" % sym)
+        lst = [b for b in (ts_all.get(sym) if isinstance(ts_all.get(sym), list) else []) if '"comp":%s' % json.dumps(comp, ensure_ascii=False) not in b.get("payload", "")]
+        ts_all[sym] = (lst + [blob])[-200:]          # רק המצב האחרון לכל מחשב מורה
+        print("teacher %s at %s -> %s" % (comp, sym, state))
+    json.dump(ts_all, open(TSTATES, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
 elif mode == "broadcast":
     lic = load(LIC).get("licenses") or {}
@@ -123,6 +137,18 @@ elif mode == "broadcast":
         except Exception as e:
             print("broadcast warning", sym, e)
         print("broadcast release", sym)
+    ts_all = load(TSTATES)
+    for sym in sorted({str(t["sym"]) for t in tstates}):
+        blobs = [b for b in (ts_all.get(sym) or []) if '"req":"%s"' % rid in b.get("payload", "")]
+        w = int(time.time() // 600)
+        for blob in blobs:          # לחדר של המורים (נקרא כל דקה) ולחדר הפקודות
+            pkt = "ICAD_PKT:" + json.dumps({"command": "TEACHER_STATE", "school_symbol": sym, "blob": blob, "ts": time.time()}, ensure_ascii=False)
+            for room in ("ic274_%s_telemetry_%d" % (sym, w), "ic274_%s_commands_%d" % (sym, w)):
+                try:
+                    post(room, pkt)
+                except Exception as e:
+                    print("broadcast warning", sym, e)
+        print("broadcast teacher states", sym, len(blobs))
     gr = load(GRANTS)
     for sym in sorted({str(g["sym"]) for g in grants}):
         blobs = [b for b in (gr.get(sym) or []) if '"req":"%s"' % rid in b.get("payload", "")]

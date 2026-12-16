@@ -185,7 +185,7 @@ function norm(s, sym) {
   delete s.active; s.seats = +(s.seats ?? s.quota ?? DEFAULT_SEATS); delete s.quota;
   s.expiry = s.expiry || DEFAULT_EXPIRY; s.serial = +(s.serial || 0); s.token = s.token || ""; s.code = s.code || "";
   for (const k of ["reg_teachers","reg_students","history","notes"]) if (!Array.isArray(s[k])) s[k] = [];
-  s.seen = s.seen || {}; s.tnames = s.tnames || {}; s.released = s.released || {}; s.first = s.first || {}; s.usage = s.usage || {}; s.tkeys = s.tkeys || {}; s.approved = s.approved || {}; s.contact = s.contact || {}; s.classes = s.classes || {}; s.updated = s.updated || 0; s.created = s.created || Date.now();
+  s.seen = s.seen || {}; s.tnames = s.tnames || {}; s.released = s.released || {}; s.first = s.first || {}; s.usage = s.usage || {}; s.tkeys = s.tkeys || {}; s.approved = s.approved || {}; s.contact = s.contact || {}; s.classes = s.classes || {}; s.tstate = s.tstate || {}; s.updated = s.updated || 0; s.created = s.created || Date.now();
   return s;
 }
 function mergeDb(remote, local) {
@@ -203,6 +203,7 @@ function mergeDb(remote, local) {
     win.reg_teachers = [...new Set([...(a.reg_teachers||[]), ...(b.reg_teachers||[])])];
     win.reg_students = [...new Set([...(a.reg_students||[]), ...(b.reg_students||[])])];
     win.classes = { ...(lose.classes || {}), ...(win.classes || {}) };
+    win.tstate = {}; for (const src of [a.tstate || {}, b.tstate || {}]) for (const [c, v] of Object.entries(src)) if (!(win.tstate[c]?.ts >= v.ts)) win.tstate[c] = v;
     win.seen = Object.assign({}, a.seen, b.seen);
     win.tnames = Object.assign({}, a.tnames); for (const [c, v] of Object.entries(b.tnames || {})) if (!(win.tnames[c]?.ts > v.ts)) win.tnames[c] = v;
     win.released = Object.assign({}, a.released); for (const [c, t] of Object.entries(b.released || {})) win.released[c] = Math.max(win.released[c] || 0, t);
@@ -501,6 +502,58 @@ async function finishGrant(s, P) {
   delete s.grantPending; s.updated = Date.now(); markDirty();
   (document.activeElement?.matches("input,textarea,select") || document.querySelector("dialog[open]") ? 0 : render(true));
   toast(P.revoked ? "האישור בוטל והמפתח הוחלף" : `אושרו ${P.comps.length} מורים. המפתח יגיע אליהם תוך כמה דקות.`);
+}
+
+// השהיה / הגבלה / מחיקה של מחשב מורה: נחתם ב-GitHub Actions (teacher_states.json), כך שאי אפשר לזייף. מחיקה = השהיה + שחרור המושב
+const TST = { active: "פעיל", limited: "מוגבל", suspended: "מושהה" };
+async function teacherState(sym, comp, state, why, del) {
+  const s = ST.db.schools[sym]; if (!s) return;
+  if (s.tsPending && !s.tsPending.error) { toast("יש כבר שינוי מורה בתהליך לבית הספר הזה"); return; }
+  const rid = "s" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  s.tsPending = { rid, comp, state, del: !!del, why: why || "", ts: Date.now() }; s.updated = Date.now(); markDirty(); render();
+  try {
+    await gh(`actions/workflows/${SIGN_WF}/dispatches`, { method: "POST", body: { ref: "main", inputs: { request: JSON.stringify({ id: rid, ops: [], tstates: [{ sym, comp, state }], releases: del ? [{ sym, comps: ["T:" + comp] }] : [] }) } } });
+  } catch (e) {
+    s.tsPending.error = e.status === 403 || e.status === 404 ? "לטוקן אין הרשאה להפעיל את החתימה (Actions: Read and write)." : "שליחת הבקשה ל-GitHub נכשלה (" + (e.detail || e.status || e.message) + ")";
+    markDirty(); render(); toast(s.tsPending.error); return;
+  }
+  const P = s.tsPending, deadline = P.ts + 8 * 60000;
+  while (Date.now() < deadline) {
+    await sleep(6000);
+    if (s.tsPending !== P) return;
+    try {
+      const f = await ghGetFile(REL_BRANCH, "teacher_states.json");
+      const b = (f ? (JSON.parse(f.text)[sym] || []) : []).find(x => x.payload?.includes(`"req":"${P.rid}"`));
+      if (b) {
+        const p = await I.openBlob(b, SYSTEM_PUB);
+        if (!p || p.kind !== "teacher_state" || String(p.sym) !== sym || p.comp !== comp || p.state !== state) { P.error = "השינוי שחזר מ-GitHub לא עבר אימות"; break; }
+        s.tstate[comp] = { state, ts: p.ts * 1000 };
+        if (P.del) { s.released["T:" + comp] = Math.max(s.released["T:" + comp] || 0, p.ts * 1000); s.reg_teachers = s.reg_teachers.filter(x => x !== comp); }
+        s.history.push({ ts: Date.now(), action: "tstate", text: (s.tnames[comp]?.n || comp) + ": " + (P.del ? "נמחק (מושהה והמושב שוחרר)" : TST[state]) + (P.why ? " · " + P.why : "") });
+        delete s.tsPending; s.updated = Date.now(); markDirty();
+        (document.activeElement?.matches("input,textarea,select") || document.querySelector("dialog[open]") ? 0 : render(true));
+        toast(`${s.tnames[comp]?.n || comp}: ${P.del ? "נמחק" : TST[state]}. יגיע למחשב המורה תוך דקה עד 10 דקות.`); return;
+      }
+      const runs = await gh(`actions/workflows/${SIGN_WF}/runs?per_page=15&event=workflow_dispatch&_=${Date.now()}`);
+      const run = (runs.workflow_runs || []).find(r => (r.display_title || r.name || "").includes(P.rid));
+      if (run && run.status === "completed" && run.conclusion !== "success") { P.error = "החתימה ב-GitHub נכשלה"; P.run = run.html_url; break; }
+    } catch (err) {}
+  }
+  if (!P.error) P.error = "לא התקבלה תשובה מ-GitHub בזמן";
+  markDirty(); render(true); toast(P.error);
+}
+function teacherDialog(sym, comp) {
+  const s = ST.db.schools[sym], cur = s.tstate[comp]?.state || "active", nm = s.tnames[comp]?.n || comp;
+  const opt = (v, t, d) => `<label style="display:flex;gap:10px;align-items:flex-start;font-weight:400;margin:6px 0"><input type="radio" name="st" value="${v}" ${cur === v && v !== "delete" ? "checked" : ""} style="width:auto;margin-top:4px"><span><b>${t}</b><br><span class="hint">${d}</span></span></label>`;
+  dialog(`<h3>ניהול מורה: ${esc(nm)}</h3><p class="hint">מחשב ${esc(comp)} · מצב נוכחי: ${TST[cur]}</p>
+    ${opt("active", "פעיל", "עובד כרגיל.")}
+    ${opt("limited", "מוגבל", "נועל, משחרר ושולח הודעות, אבל בלי כיבוי והפעלה מחדש, פתיחת אתרים, מבחן ושידור מסך.")}
+    ${opt("suspended", "מושהה", "רואה את התלמידים ויכול רק לשחרר נעילה. אפשר להחזיר בכל רגע.")}
+    ${opt("delete", "מחיקה", "מושהה, והמושב שלו משתחרר מהרישיון. מתאים למורה שעזב.")}
+    <label>סיבה (נשמרת ביומן)<input name="why"></label>
+    <div class="acts"><button class="pri" value="ok">שמירה</button><button value="cancel" formnovalidate>חזרה</button></div>`,
+    async f => { const v = f.st.value; if (!v) return false; if (v === cur) return;
+      teacherState(sym, comp, v === "delete" ? "suspended" : v, f.why.value.trim(), v === "delete"); });
 }
 
 async function releaseSeats(sym, keys, why) {
@@ -868,9 +921,9 @@ function viewSchool(sym) {
   const s = ST.db.schools[sym]; if (!s) return shell("home", `<div class="empty">בית הספר לא נמצא. <a href="#home">חזרה</a></div>`);
   const P = s.pending;
   const [k, t] = statusOf(s), used = usedSeats(sym), ov = overflow(sym), onT = alive(ST.live.t[sym]), onS = alive(ST.live.s[sym], 660000);
-  const A = { remote: "פעולה מרחוק", approve: "אישור מורה", revoke: "ביטול אישור מורה", release: "שחרור מושבים", created: "בית הספר נוסף", issue: "הנפקת רישיון", update: "עדכון רישיון", pause: "השהיה", resume: "חידוש", cancel: "ביטול", restore: "שחזור", sync: "סנכרון", rebroadcast: "שידור חוזר" };
+  const A = { tstate: "ניהול מורה", remote: "פעולה מרחוק", approve: "אישור מורה", revoke: "ביטול אישור מורה", release: "שחרור מושבים", created: "בית הספר נוסף", issue: "הנפקת רישיון", update: "עדכון רישיון", pause: "השהיה", resume: "חידוש", cancel: "ביטול", restore: "שחזור", sync: "סנכרון", rebroadcast: "שידור חוזר" };
   const comps = [...s.reg_teachers.map(c => ["מורה", c, "T:" + c]), ...s.reg_students.map(c => ["תלמיד", c, c])];
-  const RP = s.relPending, tn = c => s.tnames[c]?.n || "", GP = s.grantPending;
+  const RP = s.relPending, tn = c => s.tnames[c]?.n || "", GP = s.grantPending, TP = s.tsPending;
   const tstat = c => { const k = s.tkeys[c]; if (!k) return `<span class="sub">גרסה ישנה, בלי הצפנה</span>`;
     if (s.approved[c] && s.approved[c] === k.pub) return k.kid && s.ckeyKid && k.kid === s.ckeyKid ? `<span class="pill p-active">🔐 מאושר</span> <button type="button" class="dng" data-revoke="${esc(c)}" ${GP && !GP.error ? "disabled" : ""}>ביטול אישור</button>` : `<span class="pill p-none">🔐 מאושר, המפתח בדרך</span>`;
     return `<button type="button" class="pri" data-approve="${esc(c)}" ${GP && !GP.error ? "disabled" : ""}>אישור מורה</button>`; };
@@ -913,11 +966,14 @@ function viewSchool(sym) {
     ${GP ? (GP.error ? `<div class="banner e">אישור המורים לא הושלם: ${esc(GP.error)}${GP.run ? ` <a href="${esc(GP.run)}" target="_blank" rel="noopener">פרטים ב-GitHub</a>` : ""} <div class="acts" style="margin-top:8px"><button data-a="grantretry" class="pri">לנסות שוב</button><button data-a="grantdismiss">ביטול</button></div></div>`
       : `<div class="banner g">שולח את מפתח ההצפנה ל-${GP.comps.length} מורים (נחתם ב-GitHub, בערך דקה)…</div>`) : ""}
     ${(() => { const pend = s.reg_teachers.filter(c => s.tkeys[c] && s.approved[c] !== s.tkeys[c].pub); return pend.length > 1 && !(GP && !GP.error) ? `<div class="acts" style="margin-bottom:8px"><button class="pri" data-a="approveall">אישור כל ${pend.length} המורים שממתינים</button></div>` : ""; })()}
+    ${TP ? (TP.error ? `<div class="banner e">ניהול המורה לא הושלם: ${esc(TP.error)}${TP.run ? ` <a href="${esc(TP.run)}" target="_blank" rel="noopener">פרטים ב-GitHub</a>` : ""} <div class="acts" style="margin-top:8px"><button data-a="tsretry" class="pri">לנסות שוב</button><button data-a="tsdismiss">ביטול</button></div></div>`
+      : `<div class="banner g">${esc(tn(TP.comp) || TP.comp)}: ${TP.del ? "מחיקה" : TST[TP.state]} נחתם ב-GitHub (בערך דקה)…</div>`) : ""}
     ${RP ? (RP.error ? `<div class="banner e">שחרור המושבים לא הושלם: ${esc(RP.error)}${RP.run ? ` <a href="${esc(RP.run)}" target="_blank" rel="noopener">פרטים ב-GitHub</a>` : ""} <div class="acts" style="margin-top:8px"><button data-a="relretry" class="pri">לנסות שוב</button><button data-a="reldismiss">ביטול</button></div></div>`
       : `<div class="banner g">משחרר ${RP.keys.length} מושבים (נחתם ב-GitHub, בערך דקה)…</div>`) : ""}
-    ${comps.length ? `<ul class="list">${comps.map(([r, c, key]) => `<li><label style="display:flex;gap:8px;align-items:center;margin:0;font-weight:400"><input type="checkbox" data-rel="${esc(key)}" ${RP && !RP.error ? "disabled" : ""} style="width:auto"><span class="dot ${(r === "מורה" ? onT : onS).includes(c) ? "on" : ""}"></span>${r === "מורה" && tn(c) ? `מורה: <b>${esc(tn(c))}</b> <span class="sub">(${esc(c)})</span>` : `${r}: ${esc(c)}`}</label>${r === "מורה" ? `<span style="margin-inline-start:auto;display:flex;gap:6px;align-items:center">${tstat(c)}</span>` : ""}<span class="sub">${s.first[c] ? "התחבר לראשונה " + fmtTs(s.first[c]) + " · " : ""}לאחרונה ${fmtTs(s.seen[c])}</span></li>`).join("")}</ul>
+    ${comps.length ? `<ul class="list">${comps.map(([r, c, key]) => `<li><label style="display:flex;gap:8px;align-items:center;margin:0;font-weight:400"><input type="checkbox" data-rel="${esc(key)}" ${RP && !RP.error ? "disabled" : ""} style="width:auto"><span class="dot ${(r === "מורה" ? onT : onS).includes(c) ? "on" : ""}"></span>${r === "מורה" && tn(c) ? `מורה: <b>${esc(tn(c))}</b> <span class="sub">(${esc(c)})</span>` : `${r}: ${esc(c)}`}</label>${r === "מורה" ? `<span style="margin-inline-start:auto;display:flex;gap:6px;align-items:center">${(st => st === "active" ? "" : `<span class="pill ${st === "suspended" ? "p-expired" : "p-paused"}">${TST[st]}</span>`)(s.tstate[c]?.state || "active")}<button type="button" data-tman="${esc(c)}" ${TP && !TP.error ? "disabled" : ""}>ניהול</button>${tstat(c)}</span>` : ""}<span class="sub">${s.first[c] ? "התחבר לראשונה " + fmtTs(s.first[c]) + " · " : ""}לאחרונה ${fmtTs(s.seen[c])}</span></li>`).join("")}</ul>
       <div class="acts" style="margin-top:8px"><button class="warn" data-a="release" ${RP && !RP.error ? "disabled" : ""}>שחרור המושבים שסומנו</button></div>` : `<p class="hint">עוד לא התקבל דיווח ממחשבים של בית הספר.</p>`}
-    <p class="hint">🔐 <b>הצפנת הענן:</b> מורה שאושר מקבל את מפתח בית הספר, ומעביר אותו לתלמידים ברשת של בית הספר. מאז הפקודות והדיווחים בענן מוצפנים, ופקודה לא מוצפנת לא מתקבלת אצל תלמיד שיש לו מפתח. מורה שלא אושר שולט בתלמידים רק ברשת המקומית.</p>
+    <p class="hint">👩‍🏫 <b>ניהול מורה:</b> כל מורה עובד כברירת מחדל. בכפתור "ניהול" אפשר להגביל, להשהות או למחוק מחשב מורה. השינוי חתום, כך שאי אפשר לזייף אותו, ומגיע למורה תוך דקה עד 10 דקות.</p>
+    <p class="hint">🔐 <b>הצפנת הענן (רשות):</b> מורה שאושר מקבל את מפתח בית הספר, ומעביר אותו לתלמידים ברשת של בית הספר. מאז הפקודות והדיווחים בענן מוצפנים, ופקודה לא מוצפנת לא מתקבלת אצל תלמיד שיש לו מפתח. מורה שלא אושר שולט בתלמידים רק ברשת המקומית.</p>
     <p class="hint">כל מחשב שהתחבר פעם אחת נגרע מהרישיון, גם כשהוא כבוי. רק מכאן אפשר לשחרר מושב (למשל מחשב שיצא מהשירות). מחשב ששוחרר ויתחבר שוב יתפוס מושב מחדש.</p></div>
    <div class="card"><h3>שימוש בתוכנה</h3>${usageHtml(s)}</div>
    <div class="card"><h3>יומן ותיעוד</h3>
@@ -1044,6 +1100,7 @@ function bindSchool(sym) {
     const v = b.dataset.copy === "code" ? I.prettyCompact(s.code) : s.token;
     try { await navigator.clipboard.writeText(v); toast("הועתק"); } catch (e) { toast("ההעתקה נחסמה. סמן את הקוד והעתק ידנית"); }
   });
+  document.querySelectorAll("[data-tman]").forEach(b => b.onclick = () => teacherDialog(sym, b.dataset.tman));
   document.querySelectorAll("[data-approve]").forEach(b => b.onclick = () => { const c = b.dataset.approve;
     confirmDialog("אישור מורה", `לאשר את <b>${esc(s.tnames[c]?.n || c)}</b> (מחשב ${esc(c)}) ב${esc(s.name)}? המורה יקבל את מפתח ההצפנה של בית הספר ויוכל לשלוט בתלמידים גם דרך הענן.`, "אישור", "pri", async why => { grantKeys(sym, [c], { why }); }); });
   document.querySelectorAll("[data-revoke]").forEach(b => b.onclick = () => { const c = b.dataset.revoke;
@@ -1084,6 +1141,8 @@ function bindSchool(sym) {
     if (a === "approveall") grantKeys(sym, s.reg_teachers.filter(c => s.tkeys[c] && s.approved[c] !== s.tkeys[c].pub));
     if (a === "grantretry") { const G = s.grantPending; delete s.grantPending; G.revoked ? grantKeys(sym, G.comps, { rotate: true, revoked: G.revoked, why: G.why }) : grantKeys(sym, G.comps, { why: G.why }); }
     if (a === "grantdismiss") { delete s.grantPending; s.updated = Date.now(); markDirty(); render(); }
+    if (a === "tsretry") { const T = s.tsPending; delete s.tsPending; teacherState(sym, T.comp, T.state, T.why, T.del); }
+    if (a === "tsdismiss") { delete s.tsPending; s.updated = Date.now(); markDirty(); render(); }
     if (a === "relretry") { const R = s.relPending; delete s.relPending; releaseSeats(sym, R.keys, R.why); }
     if (a === "reldismiss") { delete s.relPending; s.updated = Date.now(); markDirty(); render(); }
     if (a === "file") download(`icademia_license_${sym}.icadlic`, `iCademiA Control - License / רישיון\r\n${s.name} | seats=${s.seats} | expires=${s.expiry}\r\n\r\n${s.token}\r\n\r\nShort code / קוד קצר:\r\n${I.prettyCompact(s.code)}\r\n`, "text/plain");
