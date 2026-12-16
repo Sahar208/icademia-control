@@ -446,14 +446,16 @@ async function releaseSeats(sym, keys, why) {
 const PLAIN = { "Content-Type": "text/plain; charset=utf-8" };
 const wrapPkt = o => "ICAD_PKT:" + JSON.stringify(o);
 // ערוצי הענן: הממסר שלנו (relay.json בענף release) ו-ntfy.sh כגיבוי. פקודות נשלחות לכולם, וקוראים מכולם
-const NTFY = "https://ntfy.sh", CLOUD = { relays: [] };
+const NTFY = "https://ntfy.sh", CLOUD = { relays: ["https://icad-relay.milim-baderech.workers.dev"] };      // ברירת מחדל; relay.json בענף release מעדכן
+// fetch עם הגבלת זמן: רשת שחוסמת "בשקט" לא תתקע את הלוח
+function fetchT(url, opts = {}, ms = 12000) { const c = new AbortController(), t = setTimeout(() => c.abort(), ms); return fetch(url, { ...opts, signal: c.signal }).finally(() => clearTimeout(t)); }
 async function loadRelays() {
   try { const f = await ghGetFile(REL_BRANCH, "relay.json"); const j = f ? JSON.parse(f.text) : {};
-    CLOUD.relays = (j.relays || []).map(u => String(u).replace(/\/+$/, "")).filter(u => /^https:\/\/[A-Za-z0-9.-]+(\/[A-Za-z0-9._\/-]*)?$/.test(u) && u !== NTFY).slice(0, 3); } catch (_) {}
+    const got = (j.relays || []).map(u => String(u).replace(/\/+$/, "")).filter(u => /^https:\/\/[A-Za-z0-9.-]+(\/[A-Za-z0-9._\/-]*)?$/.test(u) && u !== NTFY).slice(0, 3); if (got.length) CLOUD.relays = got; } catch (_) {}
 }
 const cloudBases = () => [...CLOUD.relays, NTFY];
 async function ntfyPost(topic, body) {
-  const r = await Promise.all(cloudBases().map(b => fetch(b + "/" + topic, { method: "POST", body, headers: PLAIN }).then(x => x.ok, () => false)));
+  const r = await Promise.all(cloudBases().map(b => fetchT(b + "/" + topic, { method: "POST", body, headers: PLAIN }).then(x => x.ok, () => false)));
   return r.some(Boolean);
 }
 async function broadcast(sym) {
@@ -523,18 +525,21 @@ const NET = { ok: 0, fail: 0, err: "" };
 // keys: מפה חדר -> מפתח הענן (לחדרים הסודיים). בקשה אחת לכמה חדרים, מכל ערוץ ענן
 async function pollRooms(rooms, since, hist, keys = {}) {
   let okAny = false, lastErr = "";
-  for (const base of cloudBases()) {
-    let r;
-    try { r = await fetch(`${base}/${rooms.join(",")}/json?poll=1&since=${since}`); if (!r.ok) throw new Error("HTTP " + r.status); okAny = true; NET.ok = Date.now(); if (base !== NTFY) NET.relay = Date.now(); }
-    catch (e) { lastErr = String(e.message || e).slice(0, 60); continue; }
-    for (const ln of (await r.text()).split("\n")) {
+  // כל ערוצי הענן במקביל, כל אחד עם הגבלת זמן – ערוץ חסום לא מעכב את האחרים
+  const res = await Promise.all(cloudBases().map(base => fetchT(`${base}/${rooms.join(",")}/json?poll=1&since=${since}`)
+    .then(async r => { if (!r.ok) throw new Error("HTTP " + r.status); return [base, await r.text()]; })
+    .catch(e => { lastErr = String(e.name === "AbortError" ? "timeout" : (e.message || e)).slice(0, 60); return null; })));
+  for (const got of res) {
+    if (!got) continue;
+    const [base, text] = got; okAny = true; NET.ok = Date.now(); if (base !== NTFY) NET.relay = Date.now();
+    for (const ln of text.split("\n")) {
       if (!ln.trim()) continue; let ev; try { ev = JSON.parse(ln); } catch (_) { continue; }
       const key = base + ":" + ev.id;
       if (!hist) { if (ev.id && seenIds.has(key)) continue; seenIds.add(key); }
       let m = (ev.message || "").trim(); const room = ev.topic || rooms[0], K = keys[room];
       // גרסאות קודמות שלחו דיווח גדול מ-4KB, והענן שמר אותו כקובץ מצורף: קוראים את הקובץ (במגבלה, כדי לא להעמיס)
       if (ev.attachment?.url && !m.startsWith("ICAD_PKT:") && !m.startsWith("{") && attBudget.n > 0 && /^https:\/\/ntfy\.sh\//.test(ev.attachment.url) && (ev.attachment.size || 0) < 200000) {
-        attBudget.n--; try { const a = await fetch(ev.attachment.url); if (a.ok) m = (await a.text()).trim(); } catch (_) {}
+        attBudget.n--; try { const a = await fetchT(ev.attachment.url); if (a.ok) m = (await a.text()).trim(); } catch (_) {}
       }
       if (m.startsWith("ICAD_PKT:")) m = m.slice(9).trim();
       if (K) { if (!m.startsWith("ICAD_ENC:")) continue; m = (await I.openSealed(K, m, room)) || ""; }   // חדר סודי: רק הודעות מוצפנות ומאומתות
@@ -600,7 +605,7 @@ function viewHome() {
   const exp30 = all.filter(s => isValid(s) && s.expiry <= addDays(30)).length;
   const onlineT = all.reduce((a, s) => a + alive(ST.live.t[s.symbol]).length, 0), onlineS = all.reduce((a, s) => a + alive(ST.live.s[s.symbol], 660000).length, 0);
   const kpis = [[all.length, "בתי ספר"], [st.filter(x => x === "active").length, "רישיונות פעילים"], [st.filter(x => x === "paused").length, "מושהים"],
-    [exp30, "פגים בחודש הקרוב"], [all.filter(isValid).reduce((a, s) => a + s.seats, 0), "מושבים פעילים"], [onlineT + onlineS, `מחוברים עכשיו (${onlineT} מורים)`]];
+    [exp30, "פגים בחודש הקרוב"], [`${all.reduce((a, s) => a + usedSeats(s.symbol), 0)} / ${all.filter(isValid).reduce((a, s) => a + s.seats, 0)}`, "מושבים נגרעו / סה״כ"], [onlineT + onlineS, `מחוברים עכשיו (${onlineT} מורים)`]];
   const F = [["all", "הכל"], ["active", "פעילים"], ["paused", "מושהים"], ["expired", "פגי תוקף"], ["cancelled", "מבוטלים"], ["none", "ניסיון"]];
   const q = ST.q.trim().toLowerCase();
   const rows = all.filter(s => (ST.filter === "all" || statusOf(s)[0] === ST.filter) &&
