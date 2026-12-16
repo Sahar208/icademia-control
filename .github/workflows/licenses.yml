@@ -37,10 +37,10 @@ jobs:
             rm -rf rel
             git clone -q --depth 1 --filter=blob:none --no-checkout --branch release \
               "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" rel
-            git -C rel sparse-checkout set --no-cone /licenses.json /license_codes.json /seat_releases.json /key_grants.json /relay.json
+            git -C rel sparse-checkout set --no-cone /licenses.json /license_codes.json /seat_releases.json /key_grants.json /teacher_states.json /relay.json
             git -C rel checkout -q release
             python .github/scripts/sign_licenses.py sign rel
-            git -C rel add licenses.json license_codes.json seat_releases.json key_grants.json
+            git -C rel add licenses.json license_codes.json seat_releases.json key_grants.json teacher_states.json
             git -C rel -c user.name="iCademiA licenses" -c user.email="build@users.noreply.github.com" commit -q -m "licenses (web admin)"
             if git -C rel push -q origin HEAD:release; then echo "pushed"; exit 0; fi
             echo "release branch moved - retrying ($attempt)"; sleep $((attempt * 5))

@@ -357,6 +357,40 @@ def apply_seat_release(blob):
     except Exception:
         return 0
 
+# ---------- מצב המורה שהאדמין קבע (חתום): פעיל / מוגבל / מושהה ----------
+_TSTATE_FILE = os.path.join(TDATA_DIR, "teacher_state.json")
+TSTATE = _load_json(_TSTATE_FILE, {}) or {}            # {"sym":..., "state":..., "ts":...}
+LIMITED_BLOCK = ("SHUTDOWN", "RESTART", "OPEN_URL", "START_EXAM", "START_TEACHER_BROADCAST")
+SUSPEND_ALLOW = ("UNLOCK", "EXIT_EXAM", "STOP_TEACHER_BROADCAST", "CLEAR_HELP")    # גם מורה מושהה יכול לשחרר
+
+def teacher_state():
+    return TSTATE.get("state", "active") if str(TSTATE.get("sym", "")) == str(SCHOOL_SYMBOL) else "active"
+
+def apply_teacher_state(blob):
+    try:
+        p = core.open_blob(blob, PUBKEY)
+        if not isinstance(p, dict) or p.get("kind") != "teacher_state" or not SCHOOL_SYMBOL or str(p.get("sym")) != str(SCHOOL_SYMBOL): return
+        if str(p.get("comp")) != TEACHER_COMP or p.get("state") not in ("active", "limited", "suspended"): return
+        if str(TSTATE.get("sym", "")) == str(SCHOOL_SYMBOL) and float(TSTATE.get("ts", 0)) >= float(p.get("ts", 0)): return
+        old = teacher_state()
+        TSTATE.clear(); TSTATE.update({"sym": str(SCHOOL_SYMBOL), "state": p["state"], "ts": float(p.get("ts", 0))})
+        try: open(_TSTATE_FILE, "w", encoding="utf-8").write(json.dumps(TSTATE))
+        except Exception: pass
+        if p["state"] != old:
+            msg = {"suspended": "מנהל המערכת השהה את תוכנת המורה במחשב הזה. אפשר לראות את התלמידים ולשחרר נעילה, אבל לא לשלוט בהם.",
+                   "limited": "מנהל המערכת הגביל את תוכנת המורה במחשב הזה: אין כיבוי והפעלה מחדש, פתיחת אתרים, מבחן ושידור מסך.",
+                   "active": "מנהל המערכת החזיר את תוכנת המורה לפעולה מלאה."}[p["state"]]
+            app.after(0, lambda: show_admin_msg(msg))
+    except Exception: pass
+
+def fetch_teacher_states(base):
+    try:
+        d = json.loads(core.read_source(base, "teacher_states.json").decode("utf-8"))
+        lst = d.get(str(SCHOOL_SYMBOL)) if isinstance(d, dict) else None
+        return [b for b in lst if isinstance(b, dict)] if isinstance(lst, list) else []
+    except Exception:
+        return []
+
 def fetch_seat_releases(base):
     try:
         d = json.loads(core.read_source(base, "seat_releases.json").decode("utf-8"))
@@ -690,6 +724,10 @@ def command_tx_worker():
             push_pool.submit(cloud_post, "commands", payload)
 
 def broadcast_cmd(payload, bypass_license=False):
+    st, c0 = teacher_state(), payload.get("command")
+    if not bypass_license and ((st == "suspended" and c0 not in SUSPEND_ALLOW) or (st == "limited" and c0 in LIMITED_BLOCK)):
+        messagebox.showwarning("הפעולה חסומה", "מנהל המערכת " + ("השהה את תוכנת המורה במחשב הזה." if st == "suspended" else "הגביל את הפעולה הזו במחשב הזה.") + "\nלפרטים פנו למנהל המערכת.")
+        return False
     if not bypass_license and payload.get("command") not in ("UNLOCK", "EXIT_EXAM", "STOP_TEACHER_BROADCAST", "OTA_UPDATE", "HIDE_PILL", "SHOW_PILL", "CLEAR_HELP", "PING_STUDENT", "UNASSIGN_CLASS", "CLEAR_CLASSES"):
         if not is_school_licensed():
             cur = LIC.current()
@@ -915,6 +953,7 @@ def teacher_heartbeat_loop():
                         "seat_list": sorted(licensed_set()), "lic_overflow": lic_overflow()})
             # מצב הכיתה לדשבורד באדמין (מספרים בלבד, בלי תמונות)
             _now = time.time(); _on = [i for i in list(active_students.values()) if _now - i.get("last_seen", 0) < 60]
+            pkt["tstate"] = teacher_state()
             pkt.update({"st_locked": sum(1 for i in _on if i.get("is_locked")), "st_exam": sum(1 for i in _on if i.get("exam_mode")),
                         "st_help": sum(1 for i in _on if i.get("help_requested")), "cur_class": str(CURRENT_CLASS[0] or "")[:30],
                         "classes": sorted({str(c)[:24] for c in list(school_classes_seen) + list(classes_list or []) if str(c).strip()})[:60]})
@@ -951,6 +990,9 @@ def handle_incoming(raw_str, sender_ip=None):
         if isinstance(payload.get("blob"), dict): accept_key_grants([payload["blob"]])
         return
     if payload.get("command") == "SCHOOL_KEY": return
+    if payload.get("command") == "TEACHER_STATE":
+        if isinstance(payload.get("blob"), dict): apply_teacher_state(payload["blob"])
+        return
     if payload.get("command") == "SEAT_RELEASE":
         if isinstance(payload.get("blob"), dict): apply_seat_release(payload["blob"])
         return
@@ -1206,6 +1248,7 @@ def lic_poll_loop():
             if base:
                 for tok in core.fetch_license_bundle(base): LIC.offer(tok)
                 for blob in fetch_seat_releases(base): apply_seat_release(blob)
+                for blob in fetch_teacher_states(base): apply_teacher_state(blob)
                 accept_key_grants(fetch_key_grants(base))
             req = urllib.request.Request(f"https://ntfy.sh/ic280_lic_{SCHOOL_SYMBOL}/json?poll=1&since=12h", headers=PLAIN_HEADERS)
             for ln in core.cloud_urlopen(req, timeout=6, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines():
@@ -2270,7 +2313,7 @@ def build_dashboard():
         online = {c for c, i in active_students.items() if now - i.get("last_seen", 0) < 20}
         n_wifi = sum(1 for c in online if "Wi-Fi" in active_students[c].get("net_type", ""))
         n_wired = len(online) - n_wifi
-        app.title(f"iCademiA Control v{TEACHER_VERSION} - עמדת מורה (מחוברים: {len(online)} | חבילות ענן 443: {cloud_state['rx']})")
+        app.title(f"iCademiA Control v{TEACHER_VERSION} - עמדת מורה (מחוברים: {len(online)} | חבילות ענן 443: {cloud_state['rx']})" + {"suspended": " · ⛔ הושהה על ידי מנהל המערכת", "limited": " · ⚠️ מוגבל על ידי מנהל המערכת"}.get(teacher_state(), ""))
         chip_total.config(text=f"💻 {len(online)} מחוברים / {len(active_students)}")
         chip_wired.config(text=f"🔌 קווי {n_wired}")
         chip_wifi.config(text=f"📶 Wi-Fi {n_wifi}")
