@@ -1770,6 +1770,236 @@ def build_dashboard():
         cls_txt = "\n".join(f"  • {x}" + ("" if x in classes_list else "  (לא שלי)") for x in cur) or "  לא משויך לאף כיתה"
         messagebox.showinfo("פרטי תלמיד", f"שם: {inf.get('student_name') or comp}\nמחשב: {comp}\nכתובת: {inf.get('lan_ip', '')} ({inf.get('net_type', '')})\nגרסת סוכן: {inf.get('version', '')}\nרישיון: {'יש מושב' if comp in licensed_set() else 'אין מושב'}\n\nכיתות:\n{cls_txt}")
 
+    def bulk_assign(comps, cls):
+        """שיוך מספר מחשבים לכיתות – פקודה אחת לכל כיתה (רק מחשבים עם מושב)."""
+        comps = [c for c in comps if c]
+        if not comps or not cls: return 0
+        lic = licensed_set()
+        ok = [c for c in comps if c in lic]
+        if not ok:
+            messagebox.showwarning("אין מושב", "לאף אחד מהמחשבים שנבחרו אין מושב ברישיון – לא ניתן לשייך אותם."); return 0
+        for cl in cls:
+            broadcast_cmd({"command": "ASSIGN_CLASS", "targets": list(ok), "class_name": cl})
+            for c in ok:
+                lst = active_students.get(c, {}).setdefault("classes", []) if c in active_students else None
+                if lst is not None and cl not in lst: lst.append(cl)
+        return len(ok)
+
+    def bulk_unassign(comps, cls=None):
+        """הסרת שיוך ממספר מחשבים. cls=None = כל השיוכים. לא דורש מושב."""
+        comps = [c for c in comps if c]
+        if not comps: return 0
+        if cls is None:
+            broadcast_cmd({"command": "CLEAR_CLASSES", "targets": list(comps)})
+            allc = sorted({x for c in comps for x in _student_classes(c)})
+            for cl in allc: broadcast_cmd({"command": "UNASSIGN_CLASS", "targets": list(comps), "class_name": cl})
+            for c in comps:
+                if c in active_students: active_students[c]["classes"] = []
+            return len(comps)
+        for cl in cls:
+            broadcast_cmd({"command": "UNASSIGN_CLASS", "targets": list(comps), "class_name": cl})
+            k = norm_class(cl)
+            for c in comps:
+                if c in active_students:
+                    active_students[c]["classes"] = [x for x in _student_classes(c) if norm_class(x) != k]
+        return len(comps)
+
+    assign_mgr_win = [None]
+    def open_assign_manager():
+        if assign_mgr_win[0] is not None and assign_mgr_win[0].winfo_exists():
+            assign_mgr_win[0].lift(); return
+        w = tk.Toplevel(app); assign_mgr_win[0] = w
+        w.title("🏷️ ניהול שיוכים לכיתות – כל המחשבים"); w.geometry("1060x640"); w.configure(bg="#ffffff")
+        tk.Label(w, text="בחר מחשבים משמאל (Ctrl/Shift לבחירה מרובה), בחר או הקלד כיתה מימין, ולחץ על פעולה. עובד גם על כיתות שלא קיימות ברשימה.",
+                 bg="#f0f9ff", fg="#0369a1", font=("Segoe UI", 10, "bold"), anchor="e", justify="right").pack(fill=tk.X, ipady=5)
+        body = tk.Frame(w, bg="#ffffff"); body.pack(fill=tk.BOTH, expand=True, padx=10, pady=8)
+
+        # ----- צד ימין: כיתות -----
+        right = tk.Frame(body, bg="#ffffff", width=300); right.pack(side=tk.RIGHT, fill=tk.Y, padx=(8, 0)); right.pack_propagate(False)
+        tk.Label(right, text="כיתות (אפשר לבחור כמה):", bg="#ffffff", fg="#334155", font=("Segoe UI", 10, "bold"), anchor="e").pack(fill=tk.X)
+        lb_f = tk.Frame(right, bg="#ffffff"); lb_f.pack(fill=tk.BOTH, expand=True, pady=4)
+        cls_lb = tk.Listbox(lb_f, selectmode=tk.EXTENDED, font=("Segoe UI", 10), justify="right", exportselection=False, activestyle="none")
+        lsb = tk.Scrollbar(lb_f, orient="vertical", command=cls_lb.yview); cls_lb.configure(yscrollcommand=lsb.set)
+        cls_lb.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True); lsb.pack(side=tk.LEFT, fill=tk.Y)
+        tk.Label(right, text="או הקלד שם כיתה (גם חדשה / שלא קיימת):", bg="#ffffff", fg="#475569", font=("Segoe UI", 9, "bold"), anchor="e").pack(fill=tk.X, pady=(6, 0))
+        typed_var = tk.StringVar()
+        tk.Entry(right, textvariable=typed_var, font=("Segoe UI", 11), justify="right").pack(fill=tk.X, pady=3)
+        cls_names = []
+
+        def _fill_classes():
+            sel = set(cls_lb.get(i) for i in cls_lb.curselection())
+            update_school_classes()
+            names = list(classes_list) + sorted(c for c in school_classes_seen if c not in classes_list)
+            for inf in list(active_students.values()):
+                for x in (inf.get("classes") or []):
+                    if x and x not in names: names.append(x)
+            cls_names[:] = names
+            y0 = cls_lb.yview()[0]
+            cls_lb.delete(0, tk.END)
+            for i, c in enumerate(names):
+                n = sum(1 for inf in active_students.values() if c in (inf.get("classes") or []))
+                tag = "⭐" if c in classes_list else "🏫"
+                lbl = f"{tag} {c}  ({n})"
+                cls_lb.insert(tk.END, lbl)
+                if lbl in sel or any(x.startswith(f"{tag} {c}  (") for x in sel): cls_lb.selection_set(i)
+            cls_lb.yview_moveto(y0)
+
+        def chosen_classes():
+            out = [cls_names[i] for i in cls_lb.curselection() if i < len(cls_names)]
+            t = " ".join(typed_var.get().split())
+            if t:
+                out.append(find_school_class(t) or t)
+            seen = []
+            for c in out:
+                if c not in seen: seen.append(c)
+            return seen
+
+        # ----- צד שמאל: מחשבים -----
+        left = tk.Frame(body, bg="#ffffff"); left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        ff = tk.Frame(left, bg="#ffffff"); ff.pack(fill=tk.X)
+        search_var = tk.StringVar(); flt_var = tk.StringVar(value="כל המחשבים")
+        tk.Entry(ff, textvariable=search_var, font=("Segoe UI", 10), justify="right", width=22).pack(side=tk.RIGHT, padx=(4, 0))
+        tk.Label(ff, text="🔎 חיפוש:", bg="#ffffff", fg="#475569", font=("Segoe UI", 9, "bold")).pack(side=tk.RIGHT)
+        flt_cb = ttk.Combobox(ff, textvariable=flt_var, state="readonly", width=26)
+        flt_cb.pack(side=tk.RIGHT, padx=8)
+        tk.Label(ff, text="הצג:", bg="#ffffff", fg="#475569", font=("Segoe UI", 9, "bold")).pack(side=tk.RIGHT)
+        cols = ("classes", "seat", "ip", "comp", "name")
+        tv_f = tk.Frame(left, bg="#ffffff"); tv_f.pack(fill=tk.BOTH, expand=True, pady=6)
+        tv = ttk.Treeview(tv_f, columns=cols, show="headings", selectmode="extended")
+        for c, t, wd in (("name", "שם תלמיד", 170), ("comp", "מחשב", 140), ("ip", "כתובת", 110), ("seat", "מושב", 60), ("classes", "כיתות משויכות", 300)):
+            tv.heading(c, text=t); tv.column(c, width=wd, anchor="e")
+        tv.tag_configure("foreign", foreground="#92400e"); tv.tag_configure("none", foreground="#64748b"); tv.tag_configure("noseat", foreground="#991b1b")
+        tsb = tk.Scrollbar(tv_f, orient="vertical", command=tv.yview); tv.configure(yscrollcommand=tsb.set)
+        tv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True); tsb.pack(side=tk.RIGHT, fill=tk.Y)
+        sel_bar = tk.Frame(left, bg="#ffffff"); sel_bar.pack(fill=tk.X)
+        status_lbl = tk.Label(left, text="", bg="#ffffff", fg="#0f766e", font=("Segoe UI", 9, "bold"), anchor="e"); status_lbl.pack(fill=tk.X, pady=(4, 0))
+
+        def _filter_options():
+            return ["כל המחשבים", "לא משויכים לאף כיתה", "עם כיתות שאינן שלי"] + [f"בכיתה: {c}" for c in cls_names]
+
+        def _match(c, inf):
+            f = flt_var.get(); cl = inf.get("classes") or []
+            if f == "לא משויכים לאף כיתה" and cl: return False
+            if f == "עם כיתות שאינן שלי" and not any(x not in classes_list for x in cl): return False
+            if f.startswith("בכיתה: ") and f[7:] not in cl: return False
+            q = search_var.get().strip().lower()
+            if q and q not in ((inf.get("student_name") or "") + " " + c + " " + (inf.get("lan_ip") or "") + " " + " ".join(cl)).lower(): return False
+            return True
+
+        def _fill_students():
+            sel = set(tv.selection()); y0 = tv.yview()[0]
+            lic = licensed_set()
+            for iid in tv.get_children(): tv.delete(iid)
+            for c in sorted(active_students.keys(), key=lambda k: ((active_students[k].get("student_name") or k).lower())):
+                inf = active_students.get(c, {})
+                if not _match(c, inf): continue
+                cl = inf.get("classes") or []
+                txt = " , ".join(x if x in classes_list else f"{x} (לא שלי)" for x in cl) or "— לא משויך —"
+                tag = "noseat" if c not in lic else ("foreign" if any(x not in classes_list for x in cl) else ("none" if not cl else ""))
+                tv.insert("", tk.END, iid=c, values=(txt, "✔" if c in lic else "⛔", inf.get("lan_ip", ""), c, inf.get("student_name") or c), tags=(tag,))
+            keep = [i for i in sel if tv.exists(i)]
+            if keep: tv.selection_set(keep)
+            tv.yview_moveto(y0)
+            _upd_status()
+
+        def _upd_status(msg=None):
+            n_sel = len(tv.selection()); n_all = len(tv.get_children())
+            status_lbl.config(text=(msg + "   |   " if msg else "") + f"נבחרו {n_sel} מתוך {n_all} מחשבים בתצוגה")
+        tv.bind("<<TreeviewSelect>>", lambda e: _upd_status())
+
+        def _sel_all(): tv.selection_set(tv.get_children())
+        def _sel_none(): tv.selection_remove(tv.selection())
+        mkbtn(sel_bar, "☑️ בחר הכל בתצוגה", "#e0f2fe", "#0369a1", _sel_all, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=3)
+        mkbtn(sel_bar, "⬜ נקה בחירה", "#f1f5f9", "#475569", _sel_none, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=3)
+        mkbtn(sel_bar, "✔ סמן את המסומנים בלוח הראשי", "#f1f5f9", "#475569", lambda: tv.selection_set([c for c in checked_computers if tv.exists(c)]), font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=3)
+
+        def _need_sel():
+            s_ = list(tv.selection())
+            if not s_: messagebox.showinfo("בחר מחשבים", "בחר קודם מחשב אחד או יותר ברשימה.", parent=w)
+            return s_
+        def _need_cls():
+            c_ = chosen_classes()
+            if not c_: messagebox.showinfo("בחר כיתה", "בחר כיתה מהרשימה או הקלד שם כיתה.", parent=w)
+            return c_
+
+        def act_add():
+            comps = _need_sel()
+            if not comps: return
+            cls = _need_cls()
+            if not cls: return
+            n = bulk_assign(comps, cls)
+            typed_var.set(""); _refresh_all(f"✅ שויכו {n} מחשבים ל: {', '.join(cls)}")
+        def act_remove():
+            comps = _need_sel()
+            if not comps: return
+            cls = _need_cls()
+            if not cls: return
+            n = bulk_unassign(comps, cls)
+            typed_var.set(""); _refresh_all(f"➖ הוסר שיוך ל: {', '.join(cls)} מ-{n} מחשבים")
+        def act_move():
+            comps = _need_sel()
+            if not comps: return
+            cls = _need_cls()
+            if not cls: return
+            if not messagebox.askyesno("העברה לכיתה", f"להסיר מ-{len(comps)} המחשבים את כל השיוכים הקיימים ולשייך אותם רק ל: {', '.join(cls)}?", parent=w): return
+            bulk_unassign(comps, None); n = bulk_assign(comps, cls)
+            typed_var.set(""); _refresh_all(f"🔁 {n} מחשבים הועברו ל: {', '.join(cls)}")
+        def act_foreign():
+            comps = _need_sel()
+            if not comps: return
+            fx = sorted({x for c in comps for x in _student_classes(c) if x not in classes_list})
+            if not fx: _upd_status("אין כיתות שאינן שלך אצל המחשבים שנבחרו"); return
+            if not messagebox.askyesno("הסרת כיתות שאינן שלי", f"להסיר את השיוכים הבאים מ-{len(comps)} מחשבים?\n\n" + "\n".join(fx), parent=w): return
+            bulk_unassign(comps, fx); _refresh_all(f"🧹 הוסרו {len(fx)} כיתות שאינן שלך")
+        def act_clear():
+            comps = _need_sel()
+            if not comps: return
+            if not messagebox.askyesno("ניקוי כל השיוכים", f"להסיר את כל השיוכים (כולל של מורים אחרים) מ-{len(comps)} מחשבים?", parent=w): return
+            n = bulk_unassign(comps, None); _refresh_all(f"🗑️ נוקו כל השיוכים מ-{n} מחשבים")
+        def act_join():
+            cls = _need_cls()
+            if not cls: return
+            for c in cls:
+                if c not in classes_list: classes_list.append(c)
+            save_classes_list(); refresh_class_choices(); _refresh_all(f"⭐ נוספו לכיתות שלי: {', '.join(cls)}")
+        def act_select_class_members():
+            cls = _need_cls()
+            if not cls: return
+            ks = {norm_class(c) for c in cls}
+            ids = [c for c in tv.get_children() if any(norm_class(x) in ks for x in _student_classes(c))]
+            tv.selection_set(ids); _upd_status(f"נבחרו כל המחשבים בכיתות: {', '.join(cls)}")
+
+        af = tk.LabelFrame(right, text="פעולות על המחשבים שנבחרו", bg="#ffffff", fg="#334155", font=("Segoe UI", 9, "bold"), padx=6, pady=4)
+        af.pack(fill=tk.X, pady=(8, 0))
+        for txt, bg, fg, fn in (("➕ הוסף שיוך לכיתה", "#0d9488", "white", act_add),
+                                ("➖ הסר שיוך מהכיתה", "#e11d48", "white", act_remove),
+                                ("🔁 העבר לכיתה (במקום הקיימות)", "#0369a1", "white", act_move),
+                                ("🧹 הסר כיתות שאינן שלי", "#fef3c7", "#92400e", act_foreign),
+                                ("🗑️ נקה את כל השיוכים", "#ffe4e6", "#9f1239", act_clear)):
+            mkbtn(af, txt, bg, fg, fn, font=("Segoe UI", 9, "bold"), padx=8, pady=3).pack(fill=tk.X, pady=2)
+        cf2 = tk.Frame(right, bg="#ffffff"); cf2.pack(fill=tk.X, pady=(6, 0))
+        mkbtn(cf2, "🎯 בחר את תלמידי הכיתה", "#e0f2fe", "#0369a1", act_select_class_members, font=("Segoe UI", 8, "bold"), padx=6, pady=2).pack(side=tk.RIGHT, padx=2)
+        mkbtn(cf2, "⭐ הוסף לכיתות שלי", "#fef3c7", "#92400e", act_join, font=("Segoe UI", 8, "bold"), padx=6, pady=2).pack(side=tk.LEFT, padx=2)
+
+        def _refresh_all(msg=None):
+            _fill_classes()
+            flt_cb.config(values=_filter_options())
+            if flt_var.get() not in _filter_options(): flt_var.set("כל המחשבים")
+            _fill_students()
+            if msg: _upd_status(msg); status_lbl.after(6000, lambda: status_lbl.winfo_exists() and _upd_status())
+        search_var.trace_add("write", lambda *a: _fill_students())
+        flt_cb.bind("<<ComboboxSelected>>", lambda e: _fill_students())
+        _refresh_all()
+        def _auto():
+            if not w.winfo_exists(): return
+            try:
+                # לא מרעננים בזמן שהמשתמש בוחר/מקליד – רק נתונים, הבחירה נשמרת
+                _refresh_all()
+            except Exception: pass
+            w.after(3000, _auto)
+        w.after(3000, _auto)
+        w.protocol("WM_DELETE_WINDOW", lambda: (assign_mgr_win.__setitem__(0, None), w.destroy()))
+
     def set_mode_ui(m):
         global display_mode
         display_mode = m
@@ -1805,6 +2035,7 @@ def build_dashboard():
     cls_info_lbl.pack(side=tk.RIGHT, padx=4)
     mkbtn(top, "➕ כיתה", "#d1fae5", "#065f46", add_new_class_btn, font=("Segoe UI", 8, "bold"), padx=7, pady=2).pack(side=tk.RIGHT, padx=2)
     mkbtn(top, "🗑️", "#ffe4e6", "#9f1239", delete_class_btn, font=("Segoe UI", 8, "bold"), padx=6, pady=2).pack(side=tk.RIGHT, padx=1)
+    mkbtn(top, "🏷️ ניהול שיוכים", "#ede9fe", "#5b21b6", open_assign_manager, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=2)
     tk.Checkbutton(top, text="הצג הכל / לא משויכים", variable=show_unassigned_var, bg="#ffffff", fg="#475569", activebackground="#ffffff", font=("Segoe UI", 8, "bold")).pack(side=tk.RIGHT, padx=4)
     mkbtn(top, "📋+🖥️ משולב", "#e0f2fe", "#0369a1", lambda: set_mode_ui("BOTH"), font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=2)
     mkbtn(top, "🔲 36 מסכים", "#e0e7ff", "#3730a3", lambda: set_mode_ui("MATRIX36"), font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=2)
