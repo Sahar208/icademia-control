@@ -1,0 +1,8 @@
+{
+ "312173": [
+  {
+   "payload": "{\"epub\":\"c008b5b056997bf3154df55c919c8951935043706315a0df335495b74bba005a\",\"kid\":\"c25f80c321c07273\",\"kind\":\"key_grant\",\"req\":\"kmxpuf7hrff2hpt\",\"sym\":\"312173\",\"tpub\":\"ba1951f5c43acc0cd617b95bd4d4f77f83d4f6c2c3661e6110462ec3e3342e69\",\"ts\":1797408207.8908021,\"v\":1,\"wk\":\"5e367a429c63e45961ebcb7a6515d0e070e2b9cb3f1139ca835889b50be331e1\",\"wmac\":\"a368be586c618cdb98c11e20fd77b210\"}",
+   "sig": "9VF2zwUzcBOGhZp17Rmq7iMvBWxtObo2M7Xe-V2n2dQotEZ2gRKF93XQQXQi1zMIc6I4tMMNI8ZBnum6GALYDg"
+  }
+ ]
+}
