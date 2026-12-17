@@ -5,7 +5,7 @@ import socket, json, threading, time, os, sys, queue, webbrowser, ctypes, subpro
 import random
 from concurrent.futures import ThreadPoolExecutor
 import icad_core as core
-from icad_exam import ExamGuard, KeyHook, lock_key_blocked
+from icad_exam import ExamGuard, KeyHook, lock_key_blocked, open_url_in
 
 def _cfg(v, d):
     return d if str(v).startswith("__ICAD_") else v
@@ -105,13 +105,18 @@ AGENT_VERSION = APP_VERSION          # הגרסה האמיתית של ה-exe (ב
 SCHOOL_NAME = _read(SCHOOL_NAME_FILE, "")
 SCHOOL_SYMBOL = _read(SCHOOL_SYMBOL_FILE, "")
 try: assigned_classes = json.loads(open(CLASSES_FILE, "r", encoding="utf-8").read())
-except Exception: assigned_classes = ["כיתה ח1"]
+except Exception: assigned_classes = []   # תלמיד חדש לא משויך לאף כיתה עד שהמורה משייך אותו
 student_name = _read(NAME_FILE, "")
 name_locked = _read(NAME_LOCK_FILE, "0") == "1"
 pill_hidden = _read(PILL_HIDE_FILE, "0") == "1"
 PILL_COLLAPSE_FILE = os.path.join(DATA_DIR, "pill_collapsed.txt")
 pill_collapsed = _read(PILL_COLLAPSE_FILE, "0") == "1"
 LIC = core.LicenseManager(os.path.join(DATA_DIR, "license_v2.json"), PUBKEY, lambda: SCHOOL_SYMBOL, TRIAL_EXPIRY, TRIAL_SEATS)
+# מפתח הענן של בית הספר: מגיע מהמורה רק ברשת המקומית, עם אישור חתום מהאדמין. איתו הענן מוצפן,
+# ופקודה מהחדר הפתוח מתקבלת רק אם היא חתומה בעצמה (רישיון) או לא מזיקה (בדיקת עדכון).
+CK = core.CloudKey(os.path.join(DATA_DIR, "cloud_keys.json"), PUBKEY, lambda: SCHOOL_SYMBOL)
+ADMIN_SEEN = set()
+PUBLIC_OK_WITH_KEY = ("LICENSE_TOKEN", "OTA_UPDATE", "PING_STUDENT")
 MARK_FILE = os.path.join(DATA_DIR, "license_mark.json")
 try: lic_mark = json.loads(open(MARK_FILE, "r", encoding="utf-8").read())
 except Exception: lic_mark = None
@@ -252,6 +257,17 @@ def capture_screen_b64(w=128, h=72):
         return base64.b64encode(buf.getvalue()).decode("ascii")
     except Exception: return ""
 
+CLOUD_MAX = 2800   # (מוצפן גדל בשליש) הענן (ntfy) הופך הודעה מעל 4096 בתים לקובץ מצורף, ואז האדמין והמורה לא קוראים אותה
+
+def cloud_body(pkt):
+    """דיווח לענן: קטן ומהיר, בלי תמונת מסך (התמונות עוברות רק ברשת המקומית למורה)."""
+    d = dict(pkt)
+    d["thumb_b64"] = ""
+    body = wrap_cloud_msg(d)
+    if len(body) > CLOUD_MAX:
+        d["active_window"] = str(d.get("active_window", ""))[:60]; body = wrap_cloud_msg(d)
+    return body
+
 _thumb_lock = threading.Lock()
 _thumb_cache = {"t": 0.0, "v": ""}
 def cached_thumb():
@@ -299,7 +315,7 @@ def build_status_dict(include_thumb=True):
         "battery": get_battery_pct(), "classes": assigned_classes,
         "active_window": get_active_window_title(),
         "is_locked": overlay_lock is not None, "exam_mode": exam_guard.active,
-        "lic_mark": lic_mark, "lic_valid": is_license_valid(),
+        "lic_mark": lic_mark, "lic_valid": is_license_valid(), "kid": CK.kid(),
         "thumb_b64": cached_thumb() if include_thumb else "",
         "ts": time.time()
     }
@@ -364,34 +380,56 @@ def tx_worker_loop():
                 tcp_pool.submit(_push_to_teacher, thost, raw_bytes)
 
         now = time.time()
-        if urgent_cloud or (now - last_cloud_ts >= 6.8):
+        if now - last_cloud_ts >= (1800 if teacher_near() else (60 if urgent_cloud else 600)):     # ענן: כשהמורה ברשת הוא מדווח עלינו, אז רק פעם בחצי שעה; בלי מורה – כל 10 דקות. ברשת המקומית – מיד, כמו קודם
             last_cloud_ts = now
             try:
-                cloud_pkt = dict(pkt)
-                cloud_pkt["thumb_b64"] = capture_screen_b64(84, 48)
-                req = urllib.request.Request(f"https://ntfy.sh/{cloud_room('telemetry')}", data=wrap_cloud_msg(cloud_pkt), method="POST", headers=PLAIN_HEADERS)
-                urllib.request.urlopen(req, timeout=3.5, context=_ssl_ctx).read()
+                K = CK.key()
+                if K:
+                    room = core.secret_room(K, SCHOOL_SYMBOL, "telemetry", int(time.time() // 600))
+                    body = core.seal(K, cloud_body(pkt)[9:], room).encode("ascii")     # cloud_body = "ICAD_PKT:" + JSON, קטן מ-3,900
+                else:
+                    room, body = cloud_room("telemetry"), cloud_body(pkt)
+                req = urllib.request.Request(f"https://ntfy.sh/{room}", data=body, method="POST", headers=PLAIN_HEADERS)
+                core.cloud_urlopen(req, timeout=3.5, context=_ssl_ctx).read()
             except Exception: pass
 
+def _poll_cmd_rooms(rooms):
+    url = core.cloud_poll_url(rooms, "960s")          # בקשה אחת לכל החדרים
+    return core.cloud_urlopen(urllib.request.Request(url, headers=PLAIN_HEADERS), timeout=4.5, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines()
+
 def cloud_command_poll_loop():
-    seen_ids = set()
+    seen_ids, seen_nonces = set(), set()
+    time.sleep(random.random() * 30)       # פיזור: לא כל הכיתה פונה לענן באותה שנייה
     while True:
-        for room in cloud_rooms("commands"):
-            try:
-                url = f"https://ntfy.sh/{room}/json?poll=1&since=20s"
-                req = urllib.request.Request(url, headers=PLAIN_HEADERS)
-                lines = urllib.request.urlopen(req, timeout=4.5, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines()
-                for ln in lines:
-                    if not ln.strip(): continue
-                    ev = json.loads(ln)
-                    eid = ev.get("id")
-                    if eid and eid not in seen_ids:
-                        seen_ids.add(eid)
-                        m = unwrap_cloud_msg(ev.get("message", ""))
-                        if m: handle_incoming(m)
-            except Exception: pass
+        K = CK.key()
+        w = int(time.time() // 600)
+        sec = [core.secret_room(K, SCHOOL_SYMBOL, "commands", w - b) for b in (0, 1)] if K else []
+        try:
+            for ln in _poll_cmd_rooms(sec + cloud_rooms("commands")):
+                if not ln.strip(): continue
+                ev = json.loads(ln)
+                eid = ev.get("id")
+                if not eid or eid in seen_ids: continue
+                seen_ids.add(eid)
+                msg, room = ev.get("message", "") or "", ev.get("topic", "")
+                if room in sec:
+                    if not msg.startswith("ICAD_ENC:"): continue
+                    pt, nonce = core.open_sealed(K, msg, room)
+                    if not pt or nonce in seen_nonces: continue          # הודעה מזויפת או שידור חוזר
+                    seen_nonces.add(nonce)
+                    handle_incoming(pt.decode("utf-8", errors="ignore"))
+                else:
+                    m = unwrap_cloud_msg(msg)
+                    if not m: continue
+                    if K:
+                        try: c0 = json.loads(m).get("command")
+                        except Exception: continue
+                        if c0 not in PUBLIC_OK_WITH_KEY: continue           # יש מפתח: פקודה לא מוצפנת לא מתקבלת
+                    handle_incoming(m)
+        except Exception: pass
         if len(seen_ids) > 4000: seen_ids.clear()
-        time.sleep(5.5)
+        if len(seen_nonces) > 4000: seen_nonces.clear()
+        time.sleep(900 if teacher_near() else 300)       # פקודות מהענן (רישיון, עדכון): כל 15 דקות כשיש מורה, כל 5 בלי. פקודות המורה בכיתה מגיעות ברשת המקומית מיד
 
 def send_to_teacher(payload, urgent=True):
     payload["lan_ip"] = MY_LAN_IP
@@ -402,9 +440,9 @@ def send_to_teacher(payload, urgent=True):
 def send_instant_status_ping():
     send_to_teacher(build_status_dict(include_thumb=False), urgent=True)
 
-def start_strict_exam(url, minutes=90, allow_extra=""):
+def start_strict_exam(url, minutes=90, allow_extra="", browser=""):
     if not is_license_valid(): return
-    exam_guard.start(url, minutes, allow_extra)
+    exam_guard.start(url, minutes, allow_extra, browser)
 
 def stop_strict_exam():
     if exam_guard.active:
@@ -489,6 +527,24 @@ def hide_pairing_badge():
         except Exception: pass
         pairing_badge_win = None
 
+def _norm_cls(n):
+    t = str(n or "").strip()
+    if t.startswith("כיתה"): t = t[4:]
+    return "".join(ch for ch in t if ch not in " \t'\"׳״-_").lower()
+
+def _remove_classes(name=None):
+    """name=None מסיר את כל השיוכים. השוואה סלחנית (רווחים, 'כיתה', גרשיים)."""
+    if name is None: keep = []
+    else:
+        k = _norm_cls(name)
+        keep = [c for c in assigned_classes if _norm_cls(c) != k]
+    if keep != assigned_classes:
+        assigned_classes[:] = keep
+        try: open(CLASSES_FILE, "w", encoding="utf-8").write(json.dumps(assigned_classes, ensure_ascii=False))
+        except Exception: pass
+    cmd_queue.put(("UPDATE_PILL", None))
+    send_instant_status_ping()
+
 def open_name_input_dialog(force=False):
     global active_name_win
     if name_locked and not force:
@@ -504,16 +560,16 @@ def open_name_input_dialog(force=False):
     tk.Label(w, text="שם מלא של התלמיד:", fg="#475569", bg="#ffffff", font=("Arial", 10, "bold")).pack(pady=4)
     e = tk.Entry(w, font=("Arial", 12), justify="center", width=24); e.insert(0, student_name); e.pack(pady=2)
     cf = tk.Frame(w, bg="#ffffff"); cf.pack(pady=6)
-    g_var, n_var = tk.StringVar(value="ח"), tk.StringVar(value="1")
-    ttk.Combobox(cf, textvariable=n_var, values=[str(i) for i in range(1,15)], width=5, state="readonly").pack(side=tk.LEFT, padx=4)
-    ttk.Combobox(cf, textvariable=g_var, values=["ה","ו","ז","ח","ט","י","יא","יב"], width=5, state="readonly").pack(side=tk.LEFT, padx=4)
+    g_var, n_var = tk.StringVar(value=""), tk.StringVar(value="")   # בלי כיתה ברירת-מחדל
+    ttk.Combobox(cf, textvariable=n_var, values=[""] + [str(i) for i in range(1,15)], width=5, state="readonly").pack(side=tk.LEFT, padx=4)
+    ttk.Combobox(cf, textvariable=g_var, values=["", "ה","ו","ז","ח","ט","י","יא","יב"], width=5, state="readonly").pack(side=tk.LEFT, padx=4)
     def sv():
         global student_name, active_name_win
         val = e.get().strip()
         if val:
             student_name = val
-            c_ch = f"כיתה {g_var.get()}{n_var.get()}"
-            if c_ch not in assigned_classes:
+            c_ch = f"כיתה {g_var.get()}{n_var.get()}" if g_var.get() and n_var.get() else ""
+            if c_ch and c_ch not in assigned_classes:
                 assigned_classes.append(c_ch)
                 open(CLASSES_FILE, "w", encoding="utf-8").write(json.dumps(assigned_classes, ensure_ascii=False))
             open(NAME_FILE, "w", encoding="utf-8").write(student_name)
@@ -545,6 +601,11 @@ def open_teacher_message_popup(text):
         active_msg_win = None; w.destroy()
     tk.Button(w, text="שלח תגובה למורה", bg="#10b981", fg="white", font=("Arial", 10, "bold"), command=send_rep).pack(pady=6)
 
+TEACHER_SEEN = [0.0]      # מתי המורה פנה אלינו לאחרונה ברשת המקומית
+def teacher_near():
+    """יש מורה ברשת המקומית: הוא מדווח עלינו לאדמין ומעביר פקודות, אז כמעט לא פונים לענן (חוסך את המכסה החינמית)."""
+    return time.time() - TEACHER_SEEN[0] < 180
+
 def _remember_teacher(ip):
     if ip and ip not in ("127.0.0.1", "0.0.0.0", "255.255.255.255") and ip not in known_teachers:
         known_teachers.add(ip)
@@ -560,6 +621,7 @@ def handle_incoming(raw_str, sender_ip=None):
     # מורים נלמדים רק מהודעות שנראות כמו הודעת מורה (לא מכל מי שנוקש על הפורט)
     if payload.get("teacher_ip") or payload.get("command"):
         _remember_teacher(sender_ip)
+        if sender_ip: TEACHER_SEEN[0] = time.time()
     for k_host in (payload.get("teacher_ip"), payload.get("teacher_host")):
         _remember_teacher(k_host)
 
@@ -578,6 +640,12 @@ def handle_incoming(raw_str, sender_ip=None):
 
     c0 = payload.get("command")
     if c0 == "LICENSE_STATE":      # פרוטוקול ישן – מתעלמים (הרישוי עבר לטוקנים חתומים)
+        return
+
+    if c0 == "SCHOOL_KEY":         # מפתח הענן – רק מהרשת המקומית (לא מהענן), ורק עם אישור חתום מהאדמין
+        tgt = payload.get("targets")
+        if sender_ip and (not isinstance(tgt, list) or COMPUTER_NAME in tgt):
+            if CK.accept_key(payload.get("key", ""), payload.get("grant")): send_instant_status_ping()
         return
 
     if c0 == "LICENSE_TOKEN":      # רישיון חתום מהאדמין (דרך המורה/ענן) – מתלבש על הקיים אם serial גבוה יותר
@@ -602,6 +670,17 @@ def handle_incoming(raw_str, sender_ip=None):
         tgt = payload.get("targets")
         if isinstance(tgt, list) and COMPUTER_NAME in tgt:
             lic_mark = None; save_mark(); send_instant_status_ping()
+        return
+
+    if c0 == "ADMIN_CMD":          # מהאדמין, רק דרך הענן (לא מהרשת המקומית). המורה מעביר את אותה פקודה גם ברשת
+        if sender_ip or not core.admin_cmd_ok(payload, ADMIN_SEEN, SCHOOL_SYMBOL): return
+        if payload.get("role") != "students" or not core.admin_match(payload.get("scope") or {}, COMPUTER_NAME, assigned_classes): return
+        cid = "adm_" + str(payload.get("id"))
+        with cmd_lock:
+            if cid in seen_cmd_ids: return
+            seen_cmd_ids.add(cid)
+        if payload.get("action") == "UNLOCK": cmd_queue.put(("UNLOCK", None))
+        elif payload.get("action") == "MSG" and payload.get("text"): cmd_queue.put(("TEACHER_MSG", "📢 הודעה מהנהלה: " + str(payload.get("text"))[:500]))
         return
 
     if c0 == "UPDATE_AVAILABLE":   # הודעת עדכון חתומה; האימות נעשה מול המפתח הציבורי המוטבע
@@ -637,8 +716,14 @@ def handle_incoming(raw_str, sender_ip=None):
     targets = payload.get("targets")
     if isinstance(targets, list) and COMPUTER_NAME not in targets and "ALL" not in targets: return
 
+    # הסרת שיוך לכיתה לא דורשת רישיון/מושב – כדי שתמיד אפשר יהיה לנקות כיתות ישנות או של מורים אחרים
+    if cmd in ("UNASSIGN_CLASS", "CLEAR_CLASSES"):
+        _remove_classes(None if cmd == "CLEAR_CLASSES" else payload.get("class_name"))
+        return
+
     if not is_license_valid():
         if cmd in ("UNLOCK", "EXIT_EXAM", "STOP_TEACHER_BROADCAST", "CLEAR_HELP"): cmd_queue.put(("UNLOCK", None))
+        elif cmd == "TEACHER_MSG" and payload.get("from_admin") and payload.get("text"): cmd_queue.put(("TEACHER_MSG", str(payload.get("text"))[:520]))
         return
 
     if cmd == "LOCK": cmd_queue.put(("LOCK", None))
@@ -676,13 +761,6 @@ def handle_incoming(raw_str, sender_ip=None):
             open(CLASSES_FILE, "w", encoding="utf-8").write(json.dumps(assigned_classes, ensure_ascii=False))
         cmd_queue.put(("DISMISS_PAIRING", None)); cmd_queue.put(("UPDATE_PILL", None))
         send_instant_status_ping()
-    elif cmd == "UNASSIGN_CLASS":
-        rc = payload.get("class_name")
-        if rc in assigned_classes:
-            assigned_classes.remove(rc)
-            open(CLASSES_FILE, "w", encoding="utf-8").write(json.dumps(assigned_classes, ensure_ascii=False))
-        cmd_queue.put(("UPDATE_PILL", None))
-        send_instant_status_ping()
     elif cmd == "ASK_NAME": cmd_queue.put(("ASK_NAME", False))
     elif cmd == "SET_NAME":
         if "student_name" in payload and payload.get("student_name").strip():
@@ -701,11 +779,11 @@ def handle_incoming(raw_str, sender_ip=None):
                 return
             last_url_opened = u
             last_url_time = now_u
-        webbrowser.open(u)
+        open_url_in(u, str(payload.get("browser", "")))
     elif cmd == "START_EXAM" and payload.get("url"):
         try: mins = int(payload.get("minutes", 90))
         except Exception: mins = 90
-        cmd_queue.put(("START_EXAM", (payload.get("url"), mins, str(payload.get("allow", "")))))
+        cmd_queue.put(("START_EXAM", (payload.get("url"), mins, str(payload.get("allow", "")), str(payload.get("browser", "")))))
     elif cmd == "EXIT_EXAM": cmd_queue.put(("EXIT_EXAM", None))
     elif cmd == "TEACHER_MSG" and payload.get("text"): cmd_queue.put(("TEACHER_MSG", payload.get("text")))
     elif cmd == "REQUEST_SCREEN":
@@ -1008,6 +1086,7 @@ update_pill()
 start_student_tcp_server()
 threading.Thread(target=udp_listener, daemon=True).start()
 threading.Thread(target=tx_worker_loop, daemon=True).start()
+core.start_relay_updater(_update_base, os.path.join(DATA_DIR, "relay.json"))
 threading.Thread(target=cloud_command_poll_loop, daemon=True).start()
 threading.Thread(target=hotkey_watcher, daemon=True).start()
 threading.Thread(target=update_poll_loop, daemon=True).start()

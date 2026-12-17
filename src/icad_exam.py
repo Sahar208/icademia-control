@@ -5,6 +5,7 @@ icad_exam – נעילת מבחן אמיתית (Windows).  שכבות הגנה:
   2. מדיניות משתמש ברישום: ביטול Task Manager / נעילת תחנה / Logoff (נשחזר בסיום, גם אחרי קריסה/אתחול)
   3. שמירת מצב לדיסק – אם התלמיד מאתחל את המחשב, המבחן ממשיך מיד עם עליית הסוכן
   4. Edge בפרופיל ייעודי + פורט דיבוג מקומי: כל לשונית שמחוץ לדומיינים המותרים נסגרת אוטומטית
+     + נעילה על דף המבחן: כל ניווט לדף אחר (קישור, הפניה ב-JS, גם באותו אתר) נעצר לפני שהוא קורה – התלמיד נשאר בדף והתשובות נשמרות
   5. שומר חלונות: כל חלון אחר ממוזער, חלונות דפדפן נוספים נסגרים, חלון המבחן תמיד בחזית ו-TOPMOST
   6. מגבלת זמן (שחרור אוטומטי) – כדי שמבחן לא יישאר תקוע אם נפלה הרשת
 """
@@ -62,6 +63,241 @@ def url_allowed(url, allow):
         return False
     h = p.hostname or ""
     return any(h == s or h.endswith("." + s) for s in allow)
+
+# ---------------------------------------------------------------------
+#  נעילה על דף המבחן עצמו (לוגיקה טהורה)
+#  במבחן התלמיד נשאר על דף המבחן: קישור לדף אחר – גם באותו אתר – פשוט לא עובד.
+#  מותר: דף המבחן (כולל שליחה / עמוד הבא שלו), כניסה לחשבון, והדומיינים הנוספים שהמורה אישר.
+# ---------------------------------------------------------------------
+LOGIN_GOOGLE = ("accounts.google.com", "accounts.youtube.com")
+LOGIN_MS = ("login.microsoftonline.com", "login.microsoft.com", "login.live.com")
+MS_SUFFIXES = ("office.com", "microsoft.com", "office365.com", "sharepoint.com", "live.com")
+_DOC_ID = re.compile(r"/(?:u/\d+/)?d/(?:e/)?([\w-]{10,})")
+
+def _host(p):
+    h = (p.hostname or "").lower()
+    return h[4:] if h.startswith("www.") else h
+
+def page_key(url):
+    """מזהה 'הדף': מארח + נתיב (בלי ?query ו-#). בגוגל דוקס/טפסים – מזהה המסמך,
+    כך שמילוי, 'הבא', שליחה וצפייה בציון של אותו טופס נחשבים אותו דף."""
+    p = urllib.parse.urlparse((url or "").strip())
+    h = _host(p)
+    path = p.path or "/"
+    if h == "docs.google.com":
+        m = _DOC_ID.search(path)
+        if m:
+            return h, "id:" + m.group(1)
+    return h, (path.rstrip("/") or "/")
+
+def extra_domains(extra=""):
+    out = set()
+    for e in re.split(r"[,\s;]+", extra or ""):
+        e = e.strip().lower()
+        if not e:
+            continue
+        if "//" in e:
+            e = urllib.parse.urlparse(e).hostname or ""
+        e = e.lstrip("*.").split("/")[0]
+        if e.startswith("www."):
+            e = e[4:]
+        if e:
+            out.add(e)
+    return out
+
+class PageLock:
+    def __init__(self, url, extra=""):
+        self.anchors = set()
+        self.extra = extra_domains(extra)
+        self.login = set()
+        self.add_anchor(url)
+
+    def add_anchor(self, url):
+        p = urllib.parse.urlparse((url or "").strip())
+        if p.scheme not in ("http", "https") or not p.hostname:
+            return
+        self.anchors.add(page_key(url))
+        h = _host(p)
+        if any(h == g or h.endswith("." + g) for g in GOOGLE_SUFFIXES):
+            self.login.update(LOGIN_GOOGLE)
+        if any(h == m or h.endswith("." + m) for m in MS_SUFFIXES):
+            self.login.update(LOGIN_MS)
+
+    def allowed(self, url):
+        u = (url or "").strip()
+        if u.lower().startswith("about:blank"):
+            return True
+        p = urllib.parse.urlparse(u)
+        if p.scheme.lower() not in ("http", "https"):
+            return False
+        h = _host(p)
+        if any(h == s or h.endswith("." + s) for s in self.extra):
+            return True
+        if h in self.login:
+            return True
+        kh, kp = page_key(u)
+        for ah, ap in self.anchors:
+            if kh != ah:
+                continue
+            if kp == ap:
+                return True
+            if not ap.startswith("id:") and not kp.startswith("id:") and kp.startswith(ap.rstrip("/") + "/"):
+                return True                                   # עמוד-בן של דף המבחן (מבחן בכמה עמודים)
+        return False
+
+# ---------------------------------------------------------------------
+#  לקוח DevTools מינימלי (WebSocket בספרייה הסטנדרטית בלבד)
+# ---------------------------------------------------------------------
+class _WS:
+    def __init__(self, ws_url, timeout=3.0):
+        import base64
+        p = urllib.parse.urlparse(ws_url)
+        self.sock = socket.create_connection((p.hostname, p.port or 80), timeout=timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = ("GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+               "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n") % (p.path or "/", p.hostname, p.port or 80, key)
+        self.sock.sendall(req.encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            c = self.sock.recv(4096)
+            if not c:
+                raise IOError("ws handshake")
+            head += c
+        if b" 101 " not in head.split(b"\r\n", 1)[0]:
+            raise IOError("ws handshake refused")
+        self.buf = head.split(b"\r\n\r\n", 1)[1]
+        self.sock.settimeout(None)
+        self.lock = threading.Lock()
+
+    def _read(self, n):
+        while len(self.buf) < n:
+            c = self.sock.recv(65536)
+            if not c:
+                raise IOError("ws closed")
+            self.buf += c
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def _frame(self, op, data):
+        import struct
+        hdr = bytearray([0x80 | op])
+        n = len(data)
+        if n < 126:
+            hdr.append(0x80 | n)
+        elif n < 65536:
+            hdr.append(0x80 | 126); hdr += struct.pack(">H", n)
+        else:
+            hdr.append(0x80 | 127); hdr += struct.pack(">Q", n)
+        mask = os.urandom(4)
+        hdr += mask
+        body = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        with self.lock:
+            self.sock.sendall(bytes(hdr) + body)
+
+    def send(self, obj):
+        self._frame(0x1, json.dumps(obj).encode("utf-8"))
+
+    def recv(self):
+        import struct
+        msg = b""
+        while True:
+            b1, b2 = self._read(2)
+            op, n = b1 & 0x0F, b2 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._read(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._read(8))[0]
+            mask = self._read(4) if b2 & 0x80 else None
+            data = self._read(n)
+            if mask:
+                data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+            if op == 0x8:
+                raise IOError("ws closed")
+            if op == 0x9:
+                self._frame(0xA, data)
+                continue
+            if op in (0x0, 0x1, 0x2):
+                msg += data
+                if b1 & 0x80:
+                    return json.loads(msg.decode("utf-8", "ignore"))
+
+    def close(self):
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+_TOAST_JS = r"""(function(){try{var d=document.getElementById('icad-blk');if(!d){d=document.createElement('div');d.id='icad-blk';
+d.style.cssText='position:fixed;top:18px;left:50%;transform:translateX(-50%);z-index:2147483647;background:#b91c1c;color:#fff;'+
+'font:bold 16px Segoe UI,Arial;padding:10px 22px;border-radius:10px;box-shadow:0 6px 20px rgba(0,0,0,.3);direction:rtl;pointer-events:none';
+(document.body||document.documentElement).appendChild(d);}d.textContent='🔒 מצב מבחן: אי אפשר לצאת מדף המבחן';d.style.display='block';
+clearTimeout(window.__icadT);window.__icadT=setTimeout(function(){d.style.display='none';},2500);}catch(e){}})()"""
+
+class TabLock:
+    """מחובר ללשונית אחת דרך DevTools ועוצר כל ניווט של הדף הראשי שיוצא מדף המבחן.
+    הניווט נענה ב-204 (No Content) – הדפדפן נשאר על הדף הנוכחי, והתשובות שהתלמיד כבר מילא לא נמחקות."""
+
+    def __init__(self, ws_url, target_id, lock):
+        self.ws_url = ws_url
+        self.target_id = target_id
+        self.lock = lock
+        self.ws = None
+        self.ready = threading.Event()
+        self.blocked = 0
+        self._ok_net = set()
+        self._ok_req = set()
+        self._id = 0
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def alive(self):
+        return self.thread.is_alive()
+
+    def _send(self, method, params=None):
+        self._id += 1
+        self.ws.send({"id": self._id, "method": method, "params": params or {}})
+
+    def _run(self):
+        try:
+            self.ws = _WS(self.ws_url)
+            self._send("Fetch.enable", {"patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]})
+            self.ready.set()
+            while True:
+                m = self.ws.recv()
+                if m.get("method") == "Fetch.requestPaused":
+                    self._paused(m.get("params") or {})
+        except Exception:
+            pass
+        finally:
+            self.ready.set()
+            if self.ws:
+                self.ws.close()
+
+    def _paused(self, p):
+        rid = p.get("requestId")
+        url = (p.get("request") or {}).get("url", "")
+        net = p.get("networkId")
+        main = p.get("frameId") == self.target_id
+        ok = (not main) or self.lock.allowed(url)
+        if not ok and ((net and net in self._ok_net) or p.get("redirectedRequestId") in self._ok_req):
+            ok = True                                  # הפניה (redirect) של ניווט מותר, למשל forms.gle → טופס / כניסה לחשבון
+            self.lock.add_anchor(url)
+        if ok:
+            if main:
+                if net:
+                    self._ok_net.add(net)
+                self._ok_req.add(rid)
+                if len(self._ok_req) > 500:
+                    self._ok_net.clear(); self._ok_req.clear()
+            self._send("Fetch.continueRequest", {"requestId": rid})
+        else:
+            self.blocked += 1
+            self._send("Fetch.fulfillRequest", {"requestId": rid, "responseCode": 204, "responseHeaders": [], "body": ""})
+            self._send("Runtime.evaluate", {"expression": _TOAST_JS})
+
+    def close(self):
+        if self.ws:
+            self.ws.close()
 
 # ---------------------------------------------------------------------
 #  חסימת מקשים (לוגיקה טהורה)
@@ -239,6 +475,37 @@ def _find_edge():
                 return p
     return shutil.which("msedge")
 
+BROWSER_PATHS = {
+    "edge": (r"Microsoft\Edge\Application\msedge.exe",),
+    "chrome": (r"Google\Chrome\Application\chrome.exe",),
+    "firefox": (r"Mozilla Firefox\firefox.exe",),
+}
+BROWSER_CMD = {"edge": "msedge", "chrome": "chrome", "firefox": "firefox"}
+
+def find_browser(name):
+    """נתיב לדפדפן שנבחר (edge / chrome / firefox), או None אם לא מותקן."""
+    name = (name or "").lower()
+    if name == "edge":
+        return _find_edge()
+    for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"), os.environ.get("LOCALAPPDATA")):
+        for rel in BROWSER_PATHS.get(name, ()):
+            if base and os.path.exists(os.path.join(base, rel)):
+                return os.path.join(base, rel)
+    return shutil.which(BROWSER_CMD.get(name, "")) if name in BROWSER_CMD else None
+
+def open_url_in(url, browser=""):
+    """פותח קישור בדפדפן שהמורה בחר; בלי בחירה / דפדפן לא מותקן – בדפדפן ברירת המחדל."""
+    exe = find_browser(browser) if browser else None
+    if exe:
+        try:
+            subprocess.Popen([exe, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        except Exception:
+            pass
+    import webbrowser
+    webbrowser.open(url)
+    return False
+
 def _free_port():
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -269,6 +536,9 @@ class ExamGuard:
         self._exe_cache = {}
         self._launch_ts = 0.0
         self._relaunches = 0
+        self.page_lock = None
+        self.tab_locks = {}
+        self.main_tab = None
         self.hook = KeyHook(lambda: self.active)
 
     # ----- חיי המבחן -----
@@ -287,17 +557,21 @@ class ExamGuard:
             self._restore_policies()
             self._clear_state()
             return False
-        self.start(st.get("url", ""), 0, st.get("allow_extra", ""), _resume_end=end)
+        self.start(st.get("url", ""), 0, st.get("allow_extra", ""), st.get("browser", ""), _resume_end=end)
         return True
 
-    def start(self, url, minutes=0, allow_extra="", _resume_end=None):
+    def start(self, url, minutes=0, allow_extra="", browser="", _resume_end=None):
         if not url:
             return
         if self.active:
             self._teardown(quiet=True)
         self.url = url
         self.allow_extra = allow_extra
+        self.browser = "chrome" if (browser or "").lower() == "chrome" else "edge"   # הנעילה עובדת ב-Edge וב-Chrome
         self.allow = build_allow(url, allow_extra)
+        self.page_lock = PageLock(url, allow_extra)
+        self._close_tab_locks()
+        self.main_tab = None
         self.end = _resume_end if _resume_end is not None else (time.time() + float(minutes) * 60 if minutes and float(minutes) > 0 else 0.0)
         self._stop.clear()
         self._relaunches = 0
@@ -325,11 +599,12 @@ class ExamGuard:
         was = self.active
         self.active = False
         self._stop.set()
+        self._close_tab_locks()
         if IS_WIN:
             self.hook.stop()
             self._restore_policies()
             self._taskbar(True)
-            for exe in ("msedge.exe",):
+            for exe in (("msedge.exe", "chrome.exe") if getattr(self, "browser", "edge") == "chrome" else ("msedge.exe",)):
                 subprocess.run(["taskkill", "/f", "/im", exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WIN)
             for h in self.minimized:
                 try:
@@ -350,7 +625,7 @@ class ExamGuard:
         try:
             os.makedirs(self.data_dir, exist_ok=True)
             open(self.state_file, "w", encoding="utf-8").write(json.dumps(
-                {"url": self.url, "end": self.end, "allow_extra": getattr(self, "allow_extra", ""), "prev": self.prev}, ensure_ascii=False))
+                {"url": self.url, "end": self.end, "allow_extra": getattr(self, "allow_extra", ""), "browser": getattr(self, "browser", "edge"), "prev": self.prev}, ensure_ascii=False))
         except Exception:
             pass
 
@@ -456,15 +731,29 @@ class ExamGuard:
             except Exception:
                 pass
 
+    def _close_tab_locks(self):
+        for tl in list(self.tab_locks.values()):
+            try:
+                tl.close()
+            except Exception:
+                pass
+        self.tab_locks = {}
+
     def _launch_edge(self):
         self._launch_ts = time.time()
+        self._close_tab_locks()
+        self.main_tab = None
         self.port = _free_port()
-        edge = _find_edge()
-        os.makedirs(self.profile_dir, exist_ok=True)
-        if edge:
-            subprocess.Popen([edge, "--kiosk", self.url, "--edge-kiosk-type=fullscreen", "--no-first-run",
-                              "--no-default-browser-check", "--disable-session-crashed-bubble",
-                              "--user-data-dir=" + self.profile_dir, "--remote-debugging-port=%d" % self.port],
+        chrome = find_browser("chrome") if getattr(self, "browser", "edge") == "chrome" else None
+        edge = None if chrome else _find_edge()                       # Chrome לא מותקן → Edge
+        prof = self.profile_dir + ("_chrome" if chrome else "")
+        os.makedirs(prof, exist_ok=True)
+        if chrome or edge:
+            args = [chrome or edge, "--kiosk", self.url]
+            if not chrome:
+                args.append("--edge-kiosk-type=fullscreen")
+            subprocess.Popen(args + ["--no-first-run", "--no-default-browser-check", "--disable-session-crashed-bubble",
+                                     "--user-data-dir=" + prof, "--remote-debugging-port=%d" % self.port],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
             self.port = 0
@@ -503,10 +792,40 @@ class ExamGuard:
             tabs = [t for t in json.loads(urllib.request.urlopen(base + "/json/list", timeout=0.7).read().decode("utf-8", "ignore")) if t.get("type") == "page"]
         except Exception:
             return
-        bad = [t for t in tabs if not url_allowed(t.get("url", ""), self.allow)]
+        ids = {t.get("id") for t in tabs}
+        if self.main_tab not in ids:
+            self.main_tab = None
+        lock = self.page_lock
+        for t in tabs:
+            tid = t.get("id")
+            url = t.get("url", "")
+            if self.main_tab is None and url_allowed(url, self.allow):
+                self.main_tab = tid                                  # לשונית המבחן
+            # בשניות הראשונות: הכתובת שאליה המבחן נפתח בפועל (אחרי הפניות, למשל forms.gle → docs.google.com) היא דף המבחן
+            if lock and tid == self.main_tab and time.time() - self._launch_ts < 25 and url_allowed(url, self.allow) \
+                    and not url.lower().startswith(("about:", "chrome-error:")):
+                lock.add_anchor(url)
+            tl = self.tab_locks.get(tid)
+            if lock and (tl is None or not tl.alive()):
+                ws = t.get("webSocketDebuggerUrl") or "ws://127.0.0.1:%d/devtools/page/%s" % (self.port, tid)
+                self.tab_locks[tid] = TabLock(ws, tid, lock)
+        for tid in [k for k in self.tab_locks if k not in ids]:
+            self.tab_locks.pop(tid).close()
+
+        def ok(t):
+            u = t.get("url", "")
+            if t.get("id") == self.main_tab:
+                # לשונית המבחן: ניווטים כבר נעצרים בזמן אמת; כאן רק רשת ביטחון ברמת האתר
+                # (שינוי כתובת פנימי של אפליקציית דף-יחיד לא ייחשב יציאה)
+                return url_allowed(u, self.allow)
+            if u.lower().startswith("chrome-error://"):
+                return True
+            return lock.allowed(u) if lock else url_allowed(u, self.allow)   # לשונית נוספת – רק לדף המבחן / לאתרים שאושרו
+        bad = [t for t in tabs if not ok(t)]
         if not bad:
             return
         if len(bad) == len(tabs):                                    # אין לשונית תקינה – פותחים את המבחן מחדש לפני שסוגרים
+            self.main_tab = None
             try:
                 urllib.request.urlopen(urllib.request.Request(base + "/json/new?" + self.url, method="PUT"), timeout=1.5).read()
             except Exception:
@@ -516,6 +835,9 @@ class ExamGuard:
                 urllib.request.urlopen(base + "/json/close/" + str(t.get("id")), timeout=1.0).read()
             except Exception:
                 pass
+            tl = self.tab_locks.pop(t.get("id"), None)
+            if tl:
+                tl.close()
 
     # ----- לולאת השמירה -----
     def _tick(self, n):
@@ -556,7 +878,7 @@ class ExamGuard:
                 self._force_foreground(self.hwnd)
         if n % 15 == 0:
             self._taskbar(False)
-        if n % 4 == 0:
+        if n % 3 == 0:
             self._check_tabs()
 
     def _loop(self):

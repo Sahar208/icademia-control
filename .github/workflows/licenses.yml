@@ -1,0 +1,51 @@
+name: issue-licenses
+run-name: "licenses ${{ fromJSON(inputs.request).id }}"
+# אדמין הרשת (docs/admin) מפעיל את זה כדי לחתום רישיונות עם הסוד ICAD_SEED – בלי קובץ מפתח על המחשב.
+# התוצאה נכתבת ל-licenses.json, license_codes.json ו-seat_releases.json בענף release, ומשודרת למורים דרך ntfy.
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        description: "JSON מאדמין הרשת"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      REQ: ${{ inputs.request }}
+      EXPECTED_PUB: c0757b64c78783cab1031d58538be32d9c91a50152bd3d80968ed2188b1cb8e5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Sign and publish to the release branch
+        env:
+          ICAD_SEED: ${{ secrets.ICAD_SEED }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          for attempt in 1 2 3 4 5; do
+            rm -rf rel
+            git clone -q --depth 1 --filter=blob:none --no-checkout --branch release \
+              "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" rel
+            git -C rel sparse-checkout set --no-cone /licenses.json /license_codes.json /seat_releases.json /key_grants.json /teacher_states.json /relay.json
+            git -C rel checkout -q release
+            python .github/scripts/sign_licenses.py sign rel
+            git -C rel add licenses.json license_codes.json seat_releases.json key_grants.json teacher_states.json
+            git -C rel -c user.name="iCademiA licenses" -c user.email="build@users.noreply.github.com" commit -q -m "licenses (web admin)"
+            if git -C rel push -q origin HEAD:release; then echo "pushed"; exit 0; fi
+            echo "release branch moved - retrying ($attempt)"; sleep $((attempt * 5))
+          done
+          exit 1
+
+      - name: Broadcast to teachers (ntfy)
+        run: python .github/scripts/sign_licenses.py broadcast rel

@@ -798,3 +798,316 @@ def self_install(exe_name, install_dir, version):
         except Exception:
             pass
     return me            # לא הצלחנו להתקין – רצים במקום (עדכונים יחליפו את הקובץ הזה)
+
+# =====================================================================
+#  8.  הצפנת הענן: מפתח בית ספר, חדרים סודיים, אישור מורים
+#  - האדמין יוצר מפתח K לכל בית ספר, ושולח אותו למורה שאישר: מוצפן למפתח X25519 של המורה,
+#    וחתום ב-GitHub Actions (ICAD_SEED) כדי שאיש לא יוכל לשתול מפתח מזויף.
+#  - המורה מעביר את K לתלמידים רק ברשת המקומית, יחד עם האישור החתום (התלמיד בודק את החתימה).
+#  - עם K: שמות החדרים בענן סודיים, וכל הודעה מוצפנת ומאומתת (HMAC-SHA256). מהיר מאוד: hashlib בלבד.
+# =====================================================================
+import hmac as _hmac
+
+_X_P = 2 ** 255 - 19
+
+def x25519(k32, u32):
+    """RFC 7748."""
+    k = bytearray(k32); k[0] &= 248; k[31] &= 127; k[31] |= 64
+    k = int.from_bytes(k, "little")
+    x1 = int.from_bytes(u32, "little") & ((1 << 255) - 1)
+    x2, z2, x3, z3, swap = 1, 0, x1, 1, 0
+    for t in range(254, -1, -1):
+        kt = (k >> t) & 1
+        swap ^= kt
+        if swap: x2, x3, z2, z3 = x3, x2, z3, z2
+        swap = kt
+        A = (x2 + z2) % _X_P; AA = A * A % _X_P; B = (x2 - z2) % _X_P; BB = B * B % _X_P; E = (AA - BB) % _X_P
+        C = (x3 + z3) % _X_P; D = (x3 - z3) % _X_P; DA = D * A % _X_P; CB = C * B % _X_P
+        x3 = (DA + CB) ** 2 % _X_P; z3 = x1 * (DA - CB) ** 2 % _X_P
+        x2 = AA * BB % _X_P; z2 = E * (AA + 121665 * E) % _X_P
+    if swap: x2, x3, z2, z3 = x3, x2, z3, z2
+    return (x2 * pow(z2, _X_P - 2, _X_P) % _X_P).to_bytes(32, "little")
+
+_X_BASE = (9).to_bytes(32, "little")
+
+def _hm(k, m):
+    return _hmac.new(k, m, hashlib.sha256).digest()
+
+def key_id(K):
+    return _hm(K, b"icad-kid").hex()[:16]
+
+def secret_room(K, sym, suffix, window):
+    return "ic5_" + _hm(_hm(K, b"icad-room"), ("%s|%s|%d" % (sym, suffix, window)).encode()).hex()[:24]
+
+def _keystream(ke, nonce, n):
+    out = bytearray(); c = 0
+    while len(out) < n:
+        out += _hm(ke, nonce + c.to_bytes(4, "big")); c += 1
+    return bytes(out[:n])
+
+def seal(K, data, aad=""):
+    """data: bytes. aad = שם החדר, כך שאי אפשר להעביר הודעה לחדר/חלון אחר."""
+    ke, km = _hm(K, b"icad-enc"), _hm(K, b"icad-mac")
+    nonce = secrets.token_bytes(12)
+    n = len(data)
+    ct = (int.from_bytes(data, "big") ^ int.from_bytes(_keystream(ke, nonce, n), "big")).to_bytes(n, "big") if n else b""
+    tag = _hm(km, aad.encode() + b"|" + nonce + ct)[:16]
+    return "ICAD_ENC:" + b64u(nonce + ct + tag)
+
+def open_sealed(K, txt, aad=""):
+    """מחזיר (bytes, nonce) או (None, None)."""
+    try:
+        raw = b64u_d(txt.strip()[9:])
+        if len(raw) < 28: return None, None
+        nonce, ct, tag = raw[:12], raw[12:-16], raw[-16:]
+        km = _hm(K, b"icad-mac")
+        if not _hmac.compare_digest(tag, _hm(km, aad.encode() + b"|" + nonce + ct)[:16]): return None, None
+        n = len(ct)
+        pt = (int.from_bytes(ct, "big") ^ int.from_bytes(_keystream(_hm(K, b"icad-enc"), nonce, n), "big")).to_bytes(n, "big") if n else b""
+        return pt, nonce
+    except Exception:
+        return None, None
+
+def grant_kek(shared, tpub, epub):
+    return _hm(shared, b"icad-grant|" + tpub + epub)
+
+def unwrap_grant(p, tsk):
+    """המורה פותח את המפתח שנשלח אליו. מחזיר K או None."""
+    try:
+        tpub, epub = bytes.fromhex(p["tpub"]), bytes.fromhex(p["epub"])
+        kek = grant_kek(x25519(tsk, epub), tpub, epub)
+        wk = bytes.fromhex(p["wk"])
+        if not _hmac.compare_digest(bytes.fromhex(p["wmac"]), _hm(kek, b"mac|" + wk)[:16]): return None
+        K = bytes(a ^ b for a, b in zip(wk, _hm(kek, b"wrap")))
+        return K if key_id(K) == p.get("kid") else None
+    except Exception:
+        return None
+
+def load_or_create_xkey(path):
+    try:
+        d = json.load(open(path, encoding="utf-8"))
+        sk = bytes.fromhex(d["sk"])
+        if len(sk) == 32: return sk, x25519(sk, _X_BASE).hex()
+    except Exception:
+        pass
+    sk = secrets.token_bytes(32)
+    try:
+        with open(path, "w", encoding="utf-8") as f: json.dump({"sk": sk.hex()}, f)
+    except Exception:
+        pass
+    return sk, x25519(sk, _X_BASE).hex()
+
+class CloudKey:
+    """מפתח הענן לכל סמל מוסד, נשמר עם האישור החתום שממנו הגיע (כדי להעביר אותו לתלמידים)."""
+    def __init__(self, path, pub_hex, symbol_fn):
+        self.path, self.pub, self.sym = path, pub_hex, symbol_fn
+        self.lock = threading.Lock()
+        try:
+            d = json.load(open(path, encoding="utf-8"))
+            self.d = d if isinstance(d, dict) else {}
+        except Exception:
+            self.d = {}
+        self._cache = {}
+
+    def _rec(self):
+        return self.d.get(str(self.sym() or ""))
+
+    def key(self):
+        r = self._rec()
+        if not r: return None
+        k = self._cache.get(r["k"])
+        if k is None:
+            k = self._cache[r["k"]] = bytes.fromhex(r["k"])
+        return k
+
+    def kid(self):
+        r = self._rec(); return r["kid"] if r else ""
+
+    def grant(self):
+        r = self._rec(); return r.get("grant") if r else None
+
+    def _store(self, sym, K, p, blob):
+        with self.lock:
+            old = self.d.get(sym)
+            if old and float(old.get("ts", 0)) >= float(p.get("ts", 0)): return False
+            self.d[sym] = {"k": K.hex(), "kid": key_id(K), "ts": float(p.get("ts", 0)), "grant": blob}
+            try:
+                tmp = self.path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f: json.dump(self.d, f)
+                os.replace(tmp, self.path)
+            except Exception:
+                pass
+            return True
+
+    def _check(self, blob):
+        p = open_blob(blob, self.pub) if isinstance(blob, dict) else None
+        if not isinstance(p, dict) or p.get("kind") != "key_grant": return None
+        sym = str(self.sym() or "")
+        return p if sym and str(p.get("sym")) == sym else None
+
+    def accept_grant(self, blob, tsk, tpub_hex):
+        """מורה: אישור שנשלח אליו מהאדמין."""
+        p = self._check(blob)
+        if not p or p.get("tpub") != tpub_hex: return False
+        K = unwrap_grant(p, tsk)
+        return bool(K) and self._store(str(p["sym"]), K, p, blob)
+
+    def accept_key(self, k_hex, blob):
+        """תלמיד: מפתח שהמורה העביר ברשת המקומית, עם האישור החתום."""
+        p = self._check(blob)
+        try: K = bytes.fromhex(str(k_hex))
+        except Exception: return False
+        if not p or len(K) != 32 or key_id(K) != p.get("kid"): return False
+        return self._store(str(p["sym"]), K, p, blob)
+
+
+# =====================================================================
+#  9.  ממסר ענן משלנו (Cloudflare), עם ntfy.sh כגיבוי
+#  ntfy.sh הציבורי מגביל כל כתובת אינטרנט ל-250 הודעות ביום, וכל בית הספר יוצא מכתובת אחת.
+#  לכן ההודעות עוברות קודם דרך הממסר שלנו (relay/worker.js, אותו API), ורק אם הוא לא זמין – ntfy.sh.
+#  כתובת הממסר: CLOUD_RELAYS כאן, או relay.json בענף release (מתעדכן בלי גרסה חדשה).
+# =====================================================================
+import urllib.error
+NTFY = "https://ntfy.sh"
+CLOUD_RELAYS = ["https://icad-relay.milim-baderech.workers.dev"]     # הממסר שלנו (גם relay.json בענף release יכול לעדכן)
+_relay = {"list": [], "bad": {}, "lock": threading.Lock(), "cache": None}
+_RELAY_RE = re.compile(r"^https://[A-Za-z0-9.-]{3,200}(/[A-Za-z0-9._/-]*)?$")
+
+def _set_relays(lst):
+    good = []
+    for u in (lst or []):
+        u = str(u).strip().rstrip("/")
+        if _RELAY_RE.match(u) and u != NTFY and u not in good: good.append(u)
+    with _relay["lock"]: _relay["list"] = good[:3]
+    return good
+
+def relay_bases():
+    with _relay["lock"]: lst = list(_relay["list"])
+    for u in CLOUD_RELAYS:
+        u = u.rstrip("/")
+        if u not in lst: lst.append(u)
+    return lst
+
+def relay_refresh(base):
+    """קורא relay.json ממקור העדכונים (ענף release) ושומר עותק מקומי למקרה שאין רשת."""
+    try:
+        d = json.loads(read_source(base, "relay.json", timeout=8, max_bytes=4096).decode("utf-8"))
+        got = _set_relays(d.get("relays") if isinstance(d, dict) else [])
+        if got and _relay["cache"]:
+            try: open(_relay["cache"], "w", encoding="utf-8").write(json.dumps({"relays": got}))
+            except Exception: pass
+        return got
+    except Exception:
+        return None
+
+def start_relay_updater(get_base, cache_path):
+    """רקע: טוען את העותק המקומי מיד, ואז מרענן מהענף release כל שעה. לא מעכב את עליית התוכנה."""
+    _relay["cache"] = cache_path
+    try: _set_relays(json.loads(open(cache_path, "r", encoding="utf-8").read()).get("relays"))
+    except Exception: pass
+    def loop():
+        while True:
+            try:
+                b = get_base()
+                if b: relay_refresh(b)
+            except Exception: pass
+            time.sleep(3600)
+    threading.Thread(target=loop, daemon=True).start()
+
+class _Body:
+    def __init__(self, b): self._b = b
+    def read(self, n=-1): return self._b if n is None or n < 0 else self._b[:n]
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+def cloud_urlopen(req, timeout=5, context=None):
+    """כמו urllib.request.urlopen. בקשה ל-ntfy.sh הולכת קודם לממסר שלנו, ואם הוא נכשל – ל-ntfy.sh.
+    כל כתובת אחרת עוברת כרגיל. כתובת שנכשלה נדחית לסוף התור ל-5 דקות, כדי לא להאט."""
+    url = req if isinstance(req, str) else req.full_url
+    if not url.startswith(NTFY + "/"):
+        return urllib.request.urlopen(req, timeout=timeout, context=context)
+    path = url[len(NTFY):]
+    data = None if isinstance(req, str) else req.data
+    method = "GET" if isinstance(req, str) else req.get_method()
+    headers = {} if isinstance(req, str) else dict(req.header_items())
+    now = time.time()
+    bases = relay_bases() + [NTFY]
+    bases.sort(key=lambda b: _relay["bad"].get(b, 0) > now)       # sort יציב: התקינים קודם, לפי הסדר
+    err = None
+    for b in bases:
+        try:
+            r2 = urllib.request.Request(b + path, data=data, method=method, headers=headers)
+            body = urllib.request.urlopen(r2, timeout=timeout, context=context or _ssl).read()
+            if body.lstrip()[:1] == b"<":
+                raise IOError("blocked by network filter")              # דף חסימה של מסנן תוכן
+            _relay["bad"].pop(b, None)
+            return _Body(body)
+        except urllib.error.HTTPError as e:
+            if e.code in (400, 413): raise                                 # בקשה פגומה – לא יעזור לנסות במקום אחר
+            err = e; _relay["bad"][b] = now + 300
+        except Exception as e:
+            err = e; _relay["bad"][b] = now + 300
+    raise err or IOError("cloud unreachable")
+
+def cloud_poll_url(topics, since):
+    """בקשה אחת לכמה חדרים (ntfy והממסר תומכים בפסיק)."""
+    return "%s/%s/json?poll=1&since=%s" % (NTFY, ",".join(topics), since)
+
+
+# =====================================================================
+#  10.  רשימת בתי הספר מהרישיונות החתומים שהאדמין הוציא
+# =====================================================================
+def schools_from_licenses(base, pub_hex):
+    """[(סמל, שם)] מכל רישיון חתום ותקף בענף release. רק אחרי בדיקת חתימה."""
+    out = []
+    for tok in fetch_license_bundle(base):
+        try:
+            p = parse_token(tok, pub_hex)
+            if not isinstance(p, dict) or p.get("revoked"): continue
+            sy, nm = str(p.get("sym", "")).strip(), str(p.get("school", "")).strip()
+            if sy.isdigit() and nm: out.append((sy, nm[:120]))
+        except Exception:
+            pass
+    return out
+
+
+# =====================================================================
+# 11. פקודות מהאדמין (ADMIN_CMD): שחרור נעילה והודעות, לפי בית ספר / שכבה / כיתה / מחשב
+# =====================================================================
+def norm_cls(n):
+    t = str(n or "").strip()
+    if t.startswith("כיתה"): t = t[4:]
+    return "".join(ch for ch in t if ch not in " \t'\"׳״-_").lower()
+
+def grade_of(n):
+    """שכבה = האותיות שלפני המספר: ח1 → ח, י״א2 → יא."""
+    t = norm_cls(n); i = 0
+    while i < len(t) and not t[i].isdigit(): i += 1
+    return t[:i]
+
+def admin_match(scope, comp, classes):
+    lvl = (scope or {}).get("level")
+    vals = [str(v) for v in ((scope or {}).get("values") or [])]
+    if lvl == "school": return True
+    if lvl == "computer": return str(comp) in vals
+    if lvl == "class":
+        nv = {norm_cls(v) for v in vals}
+        return any(norm_cls(c) in nv for c in (classes or []))
+    if lvl == "grade":
+        gv = {norm_cls(v) for v in vals}
+        return any(grade_of(c) in gv for c in (classes or []))
+    return False
+
+def admin_cmd_ok(p, seen, sym):
+    """פקודה טרייה (עד ttl, לכל היותר 30 דקות), של בית הספר הזה, ולא שהתקבלה כבר."""
+    i = str(p.get("id") or "")
+    if not i or i in seen: return False
+    try: age = time.time() - float(p.get("ts") or 0)
+    except Exception: return False
+    try: ttl = min(float(p.get("ttl") or 900), 1800)
+    except Exception: ttl = 900
+    if age > ttl or age < -300: return False
+    if sym and str(p.get("school_symbol") or "") not in ("", str(sym)): return False
+    if len(seen) > 2000: seen.clear()
+    seen.add(i)
+    return True

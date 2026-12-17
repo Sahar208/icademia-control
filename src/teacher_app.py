@@ -2,6 +2,7 @@
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
 import socket, json, threading, time, os, sys, queue, subprocess, base64, io, datetime, ssl, urllib.request, re, ipaddress, errno
+import concurrent.futures
 import random
 from concurrent.futures import ThreadPoolExecutor
 import icad_core as core
@@ -52,6 +53,7 @@ TEACHER_COMP = socket.gethostname()
 CTRL_PORT = 44557
 UDP_TEACHER_PORT, UDP_STUDENT_PORT = 44555, 44556
 SCHOOL_SYMBOL, SCHOOL_NAME = "", ""      # בלי ברירת מחדל – רק מה שהוזן בכניסה
+TEACHER_NAME = ""                        # שם מלא של המורה (מוזן בכניסה, נשלח לאדמין כדי לעקוב אחרי מורים)
 teacher_broadcasting = False
 students_pill_hidden = False
 display_mode = "BOTH"
@@ -86,6 +88,10 @@ def cloud_rooms(suffix):
 def wrap_cloud_msg(payload_dict):
     return ("ICAD_PKT:" + json.dumps(payload_dict, ensure_ascii=False)).encode("utf-8")
 
+def cloud_too_big(payload_dict):
+    """ntfy הופך הודעה מעל 4096 בתים לקובץ מצורף. הצפנה מגדילה בשליש, לכן הסף נמוך יותר כשיש מפתח."""
+    return len(wrap_cloud_msg(payload_dict)) > (2800 if CK.key() else 3900)
+
 def unwrap_cloud_msg(txt):
     if not txt: return None
     s = txt.strip()
@@ -93,10 +99,29 @@ def unwrap_cloud_msg(txt):
     if s.startswith("{"): return s
     return None
 
-def cloud_post(suffix, payload):
+def secret_rooms(suffix):
+    """חדרים סודיים (רק עם מפתח הענן של בית הספר, אחרי אישור המורה באדמין)."""
+    K = CK.key()
+    w = int(time.time() // 600)
+    return [core.secret_room(K, SCHOOL_SYMBOL, suffix, w - b) for b in (0, 1)] if K else []
+
+def students_without_key():
+    """תלמידים (גם בגרסה ישנה) שעוד אין להם את מפתח הענן – להם עדיין שולחים גם בחדר הפתוח."""
+    kid, now = CK.kid(), time.time()
+    return any(now - i.get("last_seen", 0) < 900 and i.get("kid", "") != kid for i in list(active_students.values()))
+
+def _ntfy_post(room, data):
+    core.cloud_urlopen(urllib.request.Request(f"https://ntfy.sh/{room}", data=data, method="POST", headers=PLAIN_HEADERS), timeout=3.5, context=_ssl_ctx).read()
+
+def cloud_post(suffix, payload, public=None):
+    """עם מפתח: הודעה מוצפנת לחדר הסודי. החדר הפתוח רק בלי מפתח, או כשיש תלמידים שעוד לא קיבלו מפתח."""
     try:
-        req = urllib.request.Request(f"https://ntfy.sh/{current_cloud_room(suffix)}", data=wrap_cloud_msg(payload), method="POST", headers=PLAIN_HEADERS)
-        urllib.request.urlopen(req, timeout=3.5, context=_ssl_ctx).read()
+        K = CK.key()
+        if K:
+            room = core.secret_room(K, SCHOOL_SYMBOL, suffix, int(time.time() // 600))
+            _ntfy_post(room, core.seal(K, json.dumps(payload, ensure_ascii=False).encode("utf-8"), room).encode("ascii"))
+        if not K or (public if public is not None else (suffix == "commands" and students_without_key())):
+            _ntfy_post(current_cloud_room(suffix), wrap_cloud_msg(payload))
         cloud_state["tx_ok"] = time.time()
         return True
     except Exception as e:
@@ -117,7 +142,60 @@ def _load_json(path, default):
     except Exception: return default
 
 TEACHER_VERSION = APP_VERSION
-classes_list = _load_json(T_CLS_FILE, ["כיתה ח1", "כיתה ח2", "כיתה ט1"])
+classes_list = _load_json(T_CLS_FILE, [])   # מורה חדש מתחיל בלי כיתות פרטיות – רואה את כיתות בית הספר מהתלמידים
+if not isinstance(classes_list, list): classes_list = []
+
+def norm_class(n):
+    """השוואת שמות כיתות בלי רווחים/גרשיים/המילה 'כיתה' – מונע כפילויות כמו 'ח2' מול 'כיתה ח2'."""
+    t = str(n or "").strip()
+    if t.startswith("כיתה"): t = t[4:]
+    return "".join(ch for ch in t if ch not in " \t'\"׳״-_").lower()
+
+def _school_cls_file():
+    return os.path.join(TDATA_DIR, f"school_classes_{SCHOOL_SYMBOL or 'none'}.json")
+
+school_classes_seen = {}   # שם כיתה -> {"n": מס' תלמידים שנראו, "seen": זמן} – נשמר כדי שהכיתות יופיעו גם לפני שהתלמידים מחוברים
+
+def load_school_classes():
+    global school_classes_seen
+    d = _load_json(_school_cls_file(), {})
+    school_classes_seen = d if isinstance(d, dict) else {}
+
+def update_school_classes():
+    """אוסף את כל הכיתות שהתלמידים מדווחים עליהם (מכל המורים בבית הספר)."""
+    cnt = {}
+    for inf in list(active_students.values()):
+        for c in (inf.get("classes") or []):
+            c = str(c).strip()
+            if c: cnt[c] = cnt.get(c, 0) + 1
+    changed = False
+    now = time.time()
+    for c, n in cnt.items():
+        rec = school_classes_seen.get(c)
+        if not rec or rec.get("n", 0) != n or now - rec.get("seen", 0) > 600:
+            school_classes_seen[c] = {"n": n, "seen": now}; changed = True
+    for c in list(school_classes_seen):
+        if c not in cnt and now - school_classes_seen[c].get("seen", 0) > 14 * 86400:
+            school_classes_seen.pop(c, None); changed = True
+    if changed: save_school_classes()
+    return cnt
+
+def save_school_classes():
+    try: open(_school_cls_file(), "w", encoding="utf-8").write(json.dumps(school_classes_seen, ensure_ascii=False))
+    except Exception: pass
+
+def forget_class(name):
+    """מוחק כיתה מהרשימות אצל המורה (שלי + בית הספר)."""
+    k = norm_class(name)
+    for c in [x for x in classes_list if norm_class(x) == k]: classes_list.remove(c)
+    for c in [x for x in school_classes_seen if norm_class(x) == k]: school_classes_seen.pop(c, None)
+    save_classes_list(); save_school_classes()
+
+def find_school_class(name):
+    k = norm_class(name)
+    for c in list(classes_list) + list(school_classes_seen.keys()):
+        if norm_class(c) == k: return c
+    return None
 url_favorites = _load_json(T_FAV_FILE, [
     {"title": "Google Classroom", "url": "https://classroom.google.com"},
     {"title": "אופק - מטח", "url": "https://ofek.cet.ac.il"},
@@ -168,8 +246,36 @@ def compute_sos_pin(ch):
 #  אחרים באותו בית ספר (ואדמין) יכולים לספור את המושבים שנתפסו.
 # ---------------------------------------------------------------------
 LIC = core.LicenseManager(os.path.join(TDATA_DIR, "license_v2.json"), PUBKEY, lambda: SCHOOL_SYMBOL, TRIAL_EXPIRY, TRIAL_SEATS)
-SEAT_STALE_SECONDS = 26 * 3600   # מחשב (או מורה) שלא נראה מעבר לזמן הזה משחרר אוטומטית את המושב שלו לתור הבא -
-                                  # כך "תלמיד שהתחבר אתמול ולא היום" לא תופס מושב לנצח, ומחשב עודף יכול לקבל אותו היום.
+# הצפנת הענן: זוג מפתחות של המחשב הזה (האדמין מצפין אליו את מפתח בית הספר כשהוא מאשר את המורה)
+XSK, XPUB = core.load_or_create_xkey(os.path.join(TDATA_DIR, "teacher_xkey.json"))
+CK = core.CloudKey(os.path.join(TDATA_DIR, "cloud_keys.json"), PUBKEY, lambda: SCHOOL_SYMBOL)
+_key_sent = {}
+
+def accept_key_grants(blobs):
+    got = False
+    for b in blobs:
+        if isinstance(b, dict) and XPUB in str(b.get("payload", "")) and CK.accept_grant(b, XSK, XPUB): got = True
+    return got
+
+def fetch_key_grants(base):
+    try:
+        d = json.loads(core.read_source(base, "key_grants.json").decode("utf-8"))
+        lst = d.get(str(SCHOOL_SYMBOL)) if isinstance(d, dict) else None
+        return lst if isinstance(lst, list) else []
+    except Exception:
+        return []
+
+def share_key_lan(comp, ip, their_kid):
+    """מעביר את מפתח הענן לתלמיד – רק ברשת המקומית (TCP ישיר), לעולם לא דרך הענן."""
+    K, g = CK.key(), CK.grant()
+    if not K or not g or their_kid == CK.kid() or not ip or not _is_ipv4(ip): return
+    now = time.time()
+    if now - _key_sent.get(comp, 0) < 60: return
+    _key_sent[comp] = now
+    raw = json.dumps({"command": "SCHOOL_KEY", "targets": [comp], "school_symbol": SCHOOL_SYMBOL, "key": K.hex(), "grant": g, "ts": now}).encode("utf-8")
+    push_pool.submit(_push_tcp, ip, raw)
+SEAT_STALE_SECONDS = float("inf")   # מושב לא משתחרר מעצמו: כל מחשב שהתחבר פעם אחת נגרע מהרישיון, גם כשהוא כבוי.
+                                     # רק האדמין משחרר מושב: שחרור חתום (seat_releases.json / פקודת SEAT_RELEASE)
 seat_lock = threading.RLock()
 seats = {}                      # comp -> {"ts": first_seen, "seen": last_seen}
 _last_mark_sent = {}
@@ -184,7 +290,7 @@ def load_seats():
         d = _load_json(_seats_file(), {})
         now = time.time()
         for c, v in (d.items() if isinstance(d, dict) else []):
-            if isinstance(v, dict) and now - float(v.get("seen", 0)) < 90 * 86400:
+            if isinstance(v, dict):
                 seats[c] = {"ts": float(v.get("ts", now)), "seen": float(v.get("seen", now))}
         _seats_loaded_for[0] = SCHOOL_SYMBOL
 
@@ -235,6 +341,74 @@ def release_seat(comp):
         seats.pop(comp, None); save_seats()
     _last_mark_sent.pop(comp, None)
     _send_direct(comp, {"command": "LICENSE_UNMARK", "targets": [comp]})
+
+_REL_DONE_FILE = os.path.join(TDATA_DIR, "seat_releases_done.json")
+_rel_done = set(_load_json(_REL_DONE_FILE, []) or [])
+
+def apply_seat_release(blob):
+    """שחרור מושבים שהאדמין חתם (Ed25519, אותו מפתח של הרישיונות). כל שחרור מוחל פעם אחת בלבד,
+       ומוחק רק מושבים שנתפסו לפני זמן השחרור – מחשב שהתחבר שוב אחרי השחרור תופס מושב מחדש."""
+    try:
+        sig = str(blob.get("sig", ""))
+        if not sig or sig in _rel_done: return 0
+        p = core.open_blob(blob, PUBKEY)
+        if not isinstance(p, dict) or p.get("kind") != "seat_release" or str(p.get("sym")) != str(SCHOOL_SYMBOL) or not SCHOOL_SYMBOL:
+            return 0
+        n = 0
+        for comp in p.get("comps") or []:
+            comp = str(comp)
+            with seat_lock: rec = seats.get(comp)
+            if rec and rec["ts"] < float(p.get("ts", 0)):
+                release_seat(comp); n += 1
+        _rel_done.add(sig)
+        try: open(_REL_DONE_FILE, "w", encoding="utf-8").write(json.dumps(sorted(_rel_done)[-500:]))
+        except Exception: pass
+        if n and teacher_seat_key() in (p.get("comps") or []): ensure_teacher_seat()
+        return n
+    except Exception:
+        return 0
+
+# ---------- מצב המורה שהאדמין קבע (חתום): פעיל / מוגבל / מושהה ----------
+_TSTATE_FILE = os.path.join(TDATA_DIR, "teacher_state.json")
+TSTATE = _load_json(_TSTATE_FILE, {}) or {}            # {"sym":..., "state":..., "ts":...}
+LIMITED_BLOCK = ("SHUTDOWN", "RESTART", "OPEN_URL", "START_EXAM", "START_TEACHER_BROADCAST")
+SUSPEND_ALLOW = ("UNLOCK", "EXIT_EXAM", "STOP_TEACHER_BROADCAST", "CLEAR_HELP")    # גם מורה מושהה יכול לשחרר
+
+def teacher_state():
+    return TSTATE.get("state", "active") if str(TSTATE.get("sym", "")) == str(SCHOOL_SYMBOL) else "active"
+
+def apply_teacher_state(blob):
+    try:
+        p = core.open_blob(blob, PUBKEY)
+        if not isinstance(p, dict) or p.get("kind") != "teacher_state" or not SCHOOL_SYMBOL or str(p.get("sym")) != str(SCHOOL_SYMBOL): return
+        if str(p.get("comp")) != TEACHER_COMP or p.get("state") not in ("active", "limited", "suspended"): return
+        if str(TSTATE.get("sym", "")) == str(SCHOOL_SYMBOL) and float(TSTATE.get("ts", 0)) >= float(p.get("ts", 0)): return
+        old = teacher_state()
+        TSTATE.clear(); TSTATE.update({"sym": str(SCHOOL_SYMBOL), "state": p["state"], "ts": float(p.get("ts", 0))})
+        try: open(_TSTATE_FILE, "w", encoding="utf-8").write(json.dumps(TSTATE))
+        except Exception: pass
+        if p["state"] != old:
+            msg = {"suspended": "מנהל המערכת השהה את תוכנת המורה במחשב הזה. אפשר לראות את התלמידים ולשחרר נעילה, אבל לא לשלוט בהם.",
+                   "limited": "מנהל המערכת הגביל את תוכנת המורה במחשב הזה: אין כיבוי והפעלה מחדש, פתיחת אתרים, מבחן ושידור מסך.",
+                   "active": "מנהל המערכת החזיר את תוכנת המורה לפעולה מלאה."}[p["state"]]
+            app.after(0, lambda: show_admin_msg(msg))
+    except Exception: pass
+
+def fetch_teacher_states(base):
+    try:
+        d = json.loads(core.read_source(base, "teacher_states.json").decode("utf-8"))
+        lst = d.get(str(SCHOOL_SYMBOL)) if isinstance(d, dict) else None
+        return [b for b in lst if isinstance(b, dict)] if isinstance(lst, list) else []
+    except Exception:
+        return []
+
+def fetch_seat_releases(base):
+    try:
+        d = json.loads(core.read_source(base, "seat_releases.json").decode("utf-8"))
+        lst = d.get(str(SCHOOL_SYMBOL)) if isinstance(d, dict) else None
+        return [b for b in lst if isinstance(b, dict)] if isinstance(lst, list) else []
+    except Exception:
+        return []
 
 def _send_direct(comp, payload):
     payload["ts"] = time.time()
@@ -366,13 +540,34 @@ try:
         _tgt = core.self_install("TeacherApp.exe", TDATA_DIR, APP_VERSION)
         if _tgt: T_TARGET_EXE = _tgt
         if not core.single_instance("iCademiaTeacherApp"): os._exit(0)
-        _lnk = os.path.join(TDATA_DIR, ".shortcut_done")
-        if not os.path.exists(_lnk):
-            subprocess.Popen(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
-                "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\iCademiA Teacher.lnk');"
-                "$s.TargetPath='" + os.path.join(TDATA_DIR, "TeacherApp.exe") + "';$s.WorkingDirectory='" + TDATA_DIR + "';$s.Save()"],
-                creationflags=NO_WIN, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            open(_lnk, "w").write("1")
+        # קיצור דרך בשולחן העבודה: נבדק בכל הפעלה (לא רק בראשונה), ונוצר מחדש אם חסר
+        def _ensure_shortcut():
+            try:
+                desk = ""
+                try:
+                    import ctypes
+                    buf = ctypes.create_unicode_buffer(260)
+                    if ctypes.windll.shell32.SHGetFolderPathW(None, 0x0010, None, 0, buf) == 0: desk = buf.value   # CSIDL_DESKTOPDIRECTORY (גם OneDrive)
+                except Exception: pass
+                desk = desk or os.path.join(os.path.expanduser("~"), "Desktop")
+                pub = os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "Desktop")
+                names = ("iCademiA Teacher.lnk", "iCademiA Control - Teacher.lnk")
+                if any(os.path.exists(os.path.join(d, n)) for d in (desk, pub) for n in names): return
+                exe = os.path.join(TDATA_DIR, "TeacherApp.exe")
+                if not os.path.exists(exe): exe = sys.executable
+                q = lambda v: v.replace("'", "''")
+                cmd = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut('" + q(os.path.join(desk, names[0])) + "');"
+                       "$s.TargetPath='" + q(exe) + "';$s.WorkingDirectory='" + q(os.path.dirname(exe)) + "';$s.IconLocation='" + q(exe) + ",0';$s.Save()")
+                subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", cmd],
+                               creationflags=NO_WIN, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+                if not os.path.exists(os.path.join(desk, names[0])):      # גיבוי: VBScript, אם PowerShell חסום
+                    vbs = os.path.join(TDATA_DIR, "mk_shortcut.vbs")
+                    open(vbs, "w", encoding="utf-16").write(
+                        'Set s = CreateObject("WScript.Shell").CreateShortcut("' + os.path.join(desk, names[0]) + '")\r\n'
+                        's.TargetPath = "' + exe + '"\r\ns.WorkingDirectory = "' + os.path.dirname(exe) + '"\r\ns.Save\r\n')
+                    subprocess.run(["wscript", "//B", "//Nologo", vbs], creationflags=NO_WIN, timeout=20)
+            except Exception: pass
+        threading.Thread(target=_ensure_shortcut, daemon=True).start()
 except Exception: pass
 
 # מחילים עדכון ממתין של המורה מיד בהפעלה (לפני שנפתח חלון)
@@ -540,7 +735,11 @@ def command_tx_worker():
             push_pool.submit(cloud_post, "commands", payload)
 
 def broadcast_cmd(payload, bypass_license=False):
-    if not bypass_license and payload.get("command") not in ("UNLOCK", "EXIT_EXAM", "STOP_TEACHER_BROADCAST", "OTA_UPDATE", "HIDE_PILL", "SHOW_PILL", "CLEAR_HELP", "PING_STUDENT"):
+    st, c0 = teacher_state(), payload.get("command")
+    if not bypass_license and ((st == "suspended" and c0 not in SUSPEND_ALLOW) or (st == "limited" and c0 in LIMITED_BLOCK)):
+        messagebox.showwarning("הפעולה חסומה", "מנהל המערכת " + ("השהה את תוכנת המורה במחשב הזה." if st == "suspended" else "הגביל את הפעולה הזו במחשב הזה.") + "\nלפרטים פנו למנהל המערכת.")
+        return False
+    if not bypass_license and payload.get("command") not in ("UNLOCK", "EXIT_EXAM", "STOP_TEACHER_BROADCAST", "OTA_UPDATE", "HIDE_PILL", "SHOW_PILL", "CLEAR_HELP", "PING_STUDENT", "UNASSIGN_CLASS", "CLEAR_CLASSES"):
         if not is_school_licensed():
             cur = LIC.current()
             messagebox.showwarning("רישיון לא פעיל", f"הרישיון של בית הספר אינו פעיל ({cur['reason']}).\nלא ניתן לשלוט במחשבי התלמידים עד להטמעת רישיון חדש (כפתור 🔑 רישיון).")
@@ -621,39 +820,141 @@ def veyon_mesh_discovery_loop():
         cycle += 1
         time.sleep(2.5)
 
+def _poll_rooms(rooms):
+    url = core.cloud_poll_url(rooms, "100s")          # בקשה אחת לכל החדרים
+    return core.cloud_urlopen(urllib.request.Request(url, headers=PLAIN_HEADERS), timeout=4.5, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines()
+
 def cloud_telemetry_poll_loop():
+    """תלמידים שמדווחים לענן (למשל כשאינם ברשת של המורה). פעם בדקה, בבקשה אחת – כדי לא לחרוג ממכסת הענן."""
     seen_ids = set()
     while True:
-        ok_any = False
-        for room in cloud_rooms("telemetry"):
-            try:
-                url = f"https://ntfy.sh/{room}/json?poll=1&since=25s"
-                req = urllib.request.Request(url, headers=PLAIN_HEADERS)
-                lines = urllib.request.urlopen(req, timeout=4.5, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines()
-                ok_any = True
-                for ln in lines:
-                    if not ln.strip(): continue
-                    ev = json.loads(ln)
-                    eid = ev.get("id")
-                    if eid and eid not in seen_ids:
-                        seen_ids.add(eid)
-                        m = unwrap_cloud_msg(ev.get("message", ""))
-                        if m:
-                            cloud_state["rx"] += 1
-                            handle_incoming(m)
-            except Exception as e:
-                cloud_state["err"] = str(e)[:90]
-        if ok_any: cloud_state["poll_ok"] = time.time()
+        K = CK.key()
+        sec = secret_rooms("telemetry")
+        try:
+            lines = _poll_rooms(sec + cloud_rooms("telemetry"))
+            cloud_state["poll_ok"] = time.time()
+            for ln in lines:
+                if not ln.strip(): continue
+                ev = json.loads(ln)
+                eid = ev.get("id")
+                if not eid or eid in seen_ids: continue
+                seen_ids.add(eid)
+                msg, room = ev.get("message", "") or "", ev.get("topic", "")
+                if room in sec:
+                    if not msg.startswith("ICAD_ENC:"): continue
+                    pt, _n = core.open_sealed(K, msg, room)
+                    m = pt.decode("utf-8", errors="ignore") if pt else None
+                else:
+                    m = unwrap_cloud_msg(msg)
+                if m:
+                    cloud_state["rx"] += 1
+                    if '"ADMIN_CMD"' in m:                         # פקודה מהאדמין (שחרור נעילה / הודעה)
+                        if K and room not in sec: continue           # יש מפתח: מהאדמין מתקבל רק מוצפן
+                        try: handle_admin_cmd(json.loads(m))
+                        except Exception: pass
+                        continue
+                    handle_incoming(m)
+        except Exception as e:
+            cloud_state["err"] = str(e)[:90]
         if len(seen_ids) > 4000: seen_ids.clear()
-        time.sleep(5.5)
+        time.sleep(60)
+
+# ---------- פקודות מהאדמין: מגיעות בענן (כל דקה) ומועברות לתלמידים ברשת המקומית ----------
+_admin_seen = set()
+
+def show_admin_msg(text):
+    try:
+        w = tk.Toplevel(app); w.title("הודעה מהנהלת המערכת"); w.attributes("-topmost", True); w.configure(bg="#fff")
+        tk.Label(w, text="📢 הודעה מהנהלת המערכת", font=("Segoe UI", 14, "bold"), bg="#fff", fg="#0f172a").pack(padx=24, pady=(18, 6))
+        tk.Label(w, text=text, font=("Segoe UI", 12), bg="#fff", fg="#1e293b", wraplength=460, justify="right").pack(padx=24, pady=6)
+        tk.Button(w, text="אישור", font=("Segoe UI", 11), command=w.destroy, width=10).pack(pady=(6, 18))
+        w.lift(); w.focus_force()
+    except Exception: pass
+
+def handle_admin_cmd(p):
+    if p.get("command") != "ADMIN_CMD" or not core.admin_cmd_ok(p, _admin_seen, SCHOOL_SYMBOL): return
+    role, act, scope = p.get("role"), p.get("action"), p.get("scope") or {}
+    text = str(p.get("text") or "").strip()[:500]
+    if role == "teachers":
+        if act == "MSG" and text and core.admin_match(scope, TEACHER_COMP, []):
+            app.after(0, lambda: show_admin_msg(text))
+        return
+    if role != "students": return
+    lvl = scope.get("level")
+    if lvl == "school": tg = ["ALL"]
+    elif lvl == "computer": tg = [str(c) for c in (scope.get("values") or [])][:200]
+    else: tg = [c for c, i in list(active_students.items()) if core.admin_match(scope, c, i.get("classes"))]
+    if not tg: return
+    base = {"targets": tg, "cmd_id": "adm_" + str(p.get("id")), "ts": time.time(), "from_admin": True, "school_symbol": SCHOOL_SYMBOL}
+    if act == "UNLOCK": cmd_tx_queue.put(dict(base, command="UNLOCK"))
+    elif act == "MSG" and text: cmd_tx_queue.put(dict(base, command="TEACHER_MSG", text="📢 הודעה מהנהלה: " + text))
+
+# ---------- מדידת שימוש (נשלח לאדמין) ----------
+# לכל יום: m = שניות שהתוכנה פתוחה, s = שניות עם תלמידים מחוברים, c = {כיתה: [שניות עם תלמידים, מקסימום תלמידים]}
+CURRENT_CLASS = [""]
+usage_lock = threading.Lock()
+_usage = {"sym": None, "days": {}}
+
+def _usage_file():
+    return os.path.join(TDATA_DIR, f"usage_{SCHOOL_SYMBOL}.json")
+
+def usage_tick(dt):
+    with usage_lock:
+        if _usage["sym"] != SCHOOL_SYMBOL:
+            d = _load_json(_usage_file(), {})
+            _usage["days"] = d if isinstance(d, dict) else {}
+            _usage["sym"] = SCHOOL_SYMBOL
+        day = time.strftime("%Y-%m-%d")
+        rec = _usage["days"].setdefault(day, {"m": 0, "s": 0, "c": {}})
+        rec["m"] += dt
+        now = time.time()
+        online = [i for i in list(active_students.values()) if now - i.get("last_seen", 0) < 25]
+        if online: rec["s"] += dt
+        cls = CURRENT_CLASS[0]
+        n = sum(1 for i in online if cls in (i.get("classes") or []))
+        if cls and n:
+            cr = rec["c"].setdefault(cls[:30], [0, 0]); cr[0] += dt; cr[1] = max(cr[1], n)
+        for k in sorted(_usage["days"])[:-45]: _usage["days"].pop(k, None)
+
+def usage_save():
+    with usage_lock:
+        try: open(_usage_file(), "w", encoding="utf-8").write(json.dumps(_usage["days"], ensure_ascii=False))
+        except Exception: pass
+
+def usage_packet():
+    """14 הימים האחרונים בדקות, קומפקטי (הודעת ענן מוגבלת ל-4KB)."""
+    with usage_lock:
+        days = {}
+        for k in sorted(_usage["days"])[-14:]:
+            r = _usage["days"][k]
+            days[k] = {"m": round(r["m"] / 60), "s": round(r["s"] / 60), "c": {c: [round(v[0] / 60), v[1]] for c, v in list(r["c"].items())[:6]}}
+    pkt = {"type": "usage", "role": "teacher", "computer": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "teacher_name": TEACHER_NAME, "days": days, "ts": time.time()}
+    while len(days) > 1 and cloud_too_big(pkt): days.pop(min(days))
+    return pkt
+
+def seats_packets():
+    """זמן התחברות ראשון ואחרון של כל מושב, במנות קטנות."""
+    with seat_lock: items = sorted((c, int(v["ts"]), int(v["seen"])) for c, v in seats.items())
+    for i in range(0, len(items), 40):
+        yield {"type": "seats", "role": "teacher", "computer": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL,
+               "seats": {c: [a, b] for c, a, b in items[i:i + 40]}, "ts": time.time()}
 
 def teacher_heartbeat_loop():
+    last_tick = time.time(); last_report = 0.0
     while True:
+        try:
+            now = time.time(); usage_tick(min(90.0, max(0.0, now - last_tick))); last_tick = now
+            if now - last_report > 600 and SCHOOL_SYMBOL:
+                last_report = now; usage_save()
+                cloud_post("telemetry", usage_packet())
+                for pk in seats_packets(): cloud_post("telemetry", pk)
+        except Exception: pass
         try:
             pkt = {
                 "type": "telemetry", "role": "teacher", "computer": TEACHER_COMP,
                 "teacher_ip": MY_TEACHER_IP, "teacher_host": TEACHER_COMP,
-                "school_symbol": SCHOOL_SYMBOL, "school_name": SCHOOL_NAME,
+                "school_symbol": SCHOOL_SYMBOL, "school_name": SCHOOL_NAME, "teacher_name": TEACHER_NAME,
+                "tpub": XPUB, "kid": CK.kid(),
                 "version": TEACHER_VERSION, "connected_students": list(active_students.keys()), "ts": time.time()
             }
             try: ensure_teacher_seat()
@@ -661,9 +962,22 @@ def teacher_heartbeat_loop():
             _u, _c = lic_usage()
             pkt.update({"lic_id": _c["id"], "lic_seats": _c["seats"], "lic_used": _u, "lic_serial": _c["serial"], "lic_expires": _c["expires"],
                         "seat_list": sorted(licensed_set()), "lic_overflow": lic_overflow()})
+            # מצב הכיתה לדשבורד באדמין (מספרים בלבד, בלי תמונות)
+            _now = time.time(); _on = [i for i in list(active_students.values()) if _now - i.get("last_seen", 0) < 60]
+            pkt["tstate"] = teacher_state()
+            pkt.update({"st_locked": sum(1 for i in _on if i.get("is_locked")), "st_exam": sum(1 for i in _on if i.get("exam_mode")),
+                        "st_help": sum(1 for i in _on if i.get("help_requested")), "cur_class": str(CURRENT_CLASS[0] or "")[:30],
+                        "classes": sorted({str(c)[:24] for c in list(school_classes_seen) + list(classes_list or []) if str(c).strip()})[:60]})
+            # הודעת ענן מעל 4KB הופכת לקובץ מצורף שלא נקרא: מקצרים (רשימת המושבים המלאה נשלחת גם בחבילות "seats")
+            if cloud_too_big(pkt): pkt["classes"] = pkt["classes"][:15]
+            if cloud_too_big(pkt):
+                now_ = time.time()
+                pkt["connected_students"] = [c for c, i in list(active_students.items()) if now_ - i.get("last_seen", 0) < 60][:120]
+                if cloud_too_big(pkt): pkt["seat_list"] = []
+                if cloud_too_big(pkt): pkt["connected_students"] = pkt["connected_students"][:40]
             cloud_post("telemetry", pkt)
         except Exception: pass
-        time.sleep(8.0)
+        time.sleep(60.0)       # דיווח לאדמין פעם בדקה – העבודה בכיתה ברשת המקומית לא תלויה בזה
 
 def capture_teacher_screen_b64():
     if not HAS_PIL: return ""
@@ -682,6 +996,16 @@ def handle_incoming(raw_str, sender_ip=None):
     if payload.get("command") == "LICENSE_STATE": return       # פרוטוקול ישן
     if payload.get("command") == "LICENSE_TOKEN":
         ok, _ = LIC.offer(payload.get("token", ""))
+        return
+    if payload.get("command") == "KEY_GRANT":
+        if isinstance(payload.get("blob"), dict): accept_key_grants([payload["blob"]])
+        return
+    if payload.get("command") == "SCHOOL_KEY": return
+    if payload.get("command") == "TEACHER_STATE":
+        if isinstance(payload.get("blob"), dict): apply_teacher_state(payload["blob"])
+        return
+    if payload.get("command") == "SEAT_RELEASE":
+        if isinstance(payload.get("blob"), dict): apply_seat_release(payload["blob"])
         return
     if payload.get("command") == "OTA_UPDATE":
         if payload.get("target_role") in ("teacher", "both") and str(payload.get("school_symbol") or SCHOOL_SYMBOL) == str(SCHOOL_SYMBOL):
@@ -723,10 +1047,13 @@ def handle_incoming(raw_str, sender_ip=None):
             "battery": payload.get("battery", 100),
             "active_window": payload.get("active_window", "שולחן עבודה"),
             "is_locked": payload.get("is_locked", False), "exam_mode": payload.get("exam_mode", False),
-            "thumb_b64": new_thumb, "last_seen": time.time()
+            "thumb_b64": new_thumb, "last_seen": time.time(), "kid": str(payload.get("kid", "") or "")
         }
         try: note_seat(comp, payload)
         except Exception: pass
+        if sender_ip:
+            try: share_key_lan(comp, sender_ip, str(payload.get("kid", "") or ""))
+            except Exception: pass
     elif ptype == "student_chat":
         mid = payload.get("msg_id")
         if mid and mid in seen_msg_ids: return
@@ -738,7 +1065,7 @@ def handle_incoming(raw_str, sender_ip=None):
             if tid not in dismissed_help_tickets:
                 sticky_help_active[comp] = tid
                 if comp not in active_students:
-                    active_students[comp] = {"version": "0", "classes": [classes_list[0]], "net_type": "קווי", "lan_ip": payload.get("lan_ip") or sender_ip or "", "student_name": st_nm, "name_locked": False, "help_requested": True, "help_ticket_id": tid, "battery": 100, "active_window": "", "is_locked": False, "exam_mode": False, "thumb_b64": "", "last_seen": time.time()}
+                    active_students[comp] = {"version": "0", "classes": [], "net_type": "קווי", "lan_ip": payload.get("lan_ip") or sender_ip or "", "student_name": st_nm, "name_locked": False, "help_requested": True, "help_ticket_id": tid, "battery": 100, "active_window": "", "is_locked": False, "exam_mode": False, "thumb_b64": "", "last_seen": time.time()}
                 else:
                     active_students[comp]["help_requested"] = True
                     active_students[comp]["help_ticket_id"] = tid
@@ -869,9 +1196,9 @@ def open_diag_window():
         lst = _port_state("127.0.0.1", 0.5)
         add("האזנה מקומית על הפורט: " + ("תקין" if lst == "OPEN" else "לא פעיל! (תוכנה אחרת תופסת את הפורט?)"), "ok" if lst == "OPEN" else "bad")
         add("")
-        add("== ענן HTTPS 443 (ntfy.sh) ==", "h")
+        add("== ענן HTTPS 443 (ממסר iCademiA / ntfy.sh) ==", "h")
         try:
-            urllib.request.urlopen(urllib.request.Request("https://ntfy.sh/v1/health", headers=PLAIN_HEADERS), timeout=4, context=_ssl_ctx).read()
+            core.cloud_urlopen(urllib.request.Request("https://ntfy.sh/v1/health", headers=PLAIN_HEADERS), timeout=4, context=_ssl_ctx).read()
             add("נגיש ✔", "ok")
         except Exception as e:
             add(f"חסום או לא זמין ✖  ({str(e)[:70]})  – ייתכן שסינון האינטרנט חוסם. הפתרון האמיתי: לפתוח TCP {CTRL_PORT} בין הרשתות.", "warn")
@@ -931,13 +1258,16 @@ def lic_poll_loop():
             base = update_source()
             if base:
                 for tok in core.fetch_license_bundle(base): LIC.offer(tok)
+                for blob in fetch_seat_releases(base): apply_seat_release(blob)
+                for blob in fetch_teacher_states(base): apply_teacher_state(blob)
+                accept_key_grants(fetch_key_grants(base))
             req = urllib.request.Request(f"https://ntfy.sh/ic280_lic_{SCHOOL_SYMBOL}/json?poll=1&since=12h", headers=PLAIN_HEADERS)
-            for ln in urllib.request.urlopen(req, timeout=6, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines():
+            for ln in core.cloud_urlopen(req, timeout=6, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines():
                 if not ln.strip(): continue
                 m = (json.loads(ln).get("message") or "").strip()
                 if m.startswith("ICAD1."): LIC.offer(m)
         except Exception: pass
-        time.sleep(600)
+        time.sleep(600 if CK.key() else 120)   # ממתין לאישור מורה: בודק לעתים קרובות יותר
 
 def adopt_symbol_from(p):
     """רישיון חתום נושא סמל מוסד. אם המורה לא הזין סמל – מאמצים אותו (כך אין תקלות 'הרישיון לא מזוהה')."""
@@ -946,7 +1276,7 @@ def adopt_symbol_from(p):
     if sym and not SCHOOL_SYMBOL:
         SCHOOL_SYMBOL = sym
         load_seats(); ensure_teacher_seat()
-        try: open(os.path.join(TDATA_DIR, "last_school.json"), "w", encoding="utf-8").write(json.dumps({"name": SCHOOL_NAME, "symbol": SCHOOL_SYMBOL}, ensure_ascii=False))
+        try: open(os.path.join(TDATA_DIR, "last_school.json"), "w", encoding="utf-8").write(json.dumps({"name": SCHOOL_NAME, "symbol": SCHOOL_SYMBOL, "teacher": TEACHER_NAME}, ensure_ascii=False))
         except Exception: pass
         return True
     return False
@@ -992,9 +1322,9 @@ def open_license_dialog():
         src = "חתום ע\"י היוצר" if cur["source"] == "signed" else "ניסיון מובנה"
         st = "✅ פעיל" if cur["valid"] else f"⛔ {cur['reason']}"
         info.config(text=f"{st}   |   מושבים: {used} נספרו מתוך {cur['seats']}   |   בתוקף עד {cur['expires']}")
-        sub.config(text=f"בית ספר: {cur['school'] or SCHOOL_NAME} ({SCHOOL_SYMBOL}) · סוג: {src} · מזהה {cur['id']} · serial {cur['serial']}")
+        sub.config(text=f"בית ספר: {cur['school'] or SCHOOL_NAME} ({SCHOOL_SYMBOL}) · סוג: {src} · מזהה {cur['id']} · serial {cur['serial']}\n" + ("🔐 הענן מוצפן: המורה אושר ע\"י מנהל המערכת" if CK.key() else "🔓 הענן עוד לא מוצפן: ממתין לאישור המורה באדמין (" + (TEACHER_NAME or TEACHER_COMP) + ")"))
         if ovf > 0:
-            overflow_lbl.config(text=f"⚠️ {ovf} מחשב/ים פעילים מעבר למכסת הרישיון - לא ניתן לשלוט בהם או לשייך לכיתה עד שיתפנה מושב (הגדל רישיון, או שחרר מושב ממחשב שלא בשימוש)", fg=C["bad"])
+            overflow_lbl.config(text=f"⚠️ {ovf} מחשב/ים פעילים מעבר למכסת הרישיון - לא ניתן לשלוט בהם או לשייך לכיתה עד שיתפנה מושב (פנה למנהל המערכת להגדלת הרישיון או לשחרור מושב)", fg=C["bad"])
         else:
             overflow_lbl.config(text="✅ כל המחשבים הפעילים מכוסים ברישיון", fg=C["ok"])
         lt.delete(*lt.get_children())
@@ -1004,7 +1334,6 @@ def open_license_dialog():
         for i, (c_, rec) in enumerate(order, 1):
             is_teacher, stale = c_.startswith("T:"), (now - rec["seen"] >= SEAT_STALE_SECONDS)
             if is_teacher: state = "✅ מושב מורה"
-            elif stale: state = "⚪ לא פעיל (מושב שוחרר אוטומטית)"
             elif c_ in lic: state = "✅ מורשה"
             else: state = "⛔ אין מושב פנוי"
             tag = "ovf" if (not is_teacher and not stale and c_ not in lic) else ("stale" if stale and not is_teacher else "")
@@ -1012,14 +1341,9 @@ def open_license_dialog():
                       values=(i, ("👩‍🏫 מורה: " + c_[2:]) if is_teacher else c_, "" if is_teacher else active_students.get(c_, {}).get("student_name", ""), state, time.strftime("%d/%m %H:%M", time.localtime(rec["seen"]))))
         lt.tag_configure("ovf", background="#fee2e2")
         lt.tag_configure("stale", background="#f1f5f9", foreground="#94a3b8")
-    def _release():
-        for c_ in lt.selection():
-            if c_ != teacher_seat_key(): release_seat(c_)
-        _fill()
     bf = tk.Frame(w, bg=C["panel"]); bf.pack(pady=8)
-    mkbtn(bf, "♻️ שחרר מושב (למחשבים שיצאו מהשירות)", "#fef3c7", "#92400e", _release, padx=12, pady=4).pack(side=tk.RIGHT, padx=4)
     mkbtn(bf, "🔄 רענן", "#e2e8f0", "#334155", _fill, padx=12, pady=4).pack(side=tk.RIGHT, padx=4)
-    tk.Label(w, text="* מחשב שנשאר מחוץ לרישיון מופיע כ'אין מושב' ולא מקבל פקודות. שחרור מחשב מחובר מחזיר אותו לסוף התור.",
+    tk.Label(w, text="* מחשב שנשאר מחוץ לרישיון מופיע כ'אין מושב' ולא מקבל פקודות. כל מחשב שהתחבר פעם אחת נשאר במושב גם כשהוא כבוי; שחרור מושב נעשה רק ע\"י מנהל המערכת.",
              bg=C["panel"], fg=C["mute"], font=("Segoe UI", 8), wraplength=660, justify="right").pack(padx=14, pady=(0, 8))
     _fill()
 
@@ -1066,21 +1390,34 @@ def open_update_dialog():
              bg=C["panel"], fg=C["mute"], font=("Segoe UI", 9), justify="right", wraplength=580).pack(padx=14, pady=10)
     _fill()
 
+# ---------- בחירת דפדפן אצל התלמיד ----------
+BROWSERS_OPEN = [("", "ללא בחירה (דפדפן ברירת המחדל)"), ("edge", "Microsoft Edge"), ("chrome", "Google Chrome"), ("firefox", "Firefox")]
+BROWSERS_EXAM = [("", "ללא בחירה (Edge)"), ("chrome", "Google Chrome")]
+def browser_picker(parent, choices, current, bg):
+    """תיבת בחירה של דפדפן; מחזירה פונקציה שמחזירה את הקוד שנבחר ('' = ללא בחירה)."""
+    labels = [l for _, l in choices]
+    var = tk.StringVar(value=next((l for k, l in choices if k == current), labels[0]))
+    f = tk.Frame(parent, bg=bg)
+    tk.Label(f, text="פתח אצל התלמיד ב:", bg=bg, fg="#475569", font=("Segoe UI", 10, "bold")).pack(side=tk.RIGHT)
+    ttk.Combobox(f, textvariable=var, values=labels, state="readonly", width=30, justify="right").pack(side=tk.RIGHT, padx=6)
+    return f, (lambda: next((k for k, l in choices if l == var.get()), ""))
+
 # ---------- דיאלוג מבחן ----------
 EXAM_PREF_FILE = os.path.join(TDATA_DIR, "exam_prefs.json")
 def ask_exam(targets):
     if not targets:
         messagebox.showinfo("מבחן", "אין תלמידים מורשים/נבחרים."); return
     pref = _load_json(EXAM_PREF_FILE, {})
-    w = tk.Toplevel(app); w.title("🛡️ נעילה למבחן הרמטי"); w.geometry("560x430"); w.configure(bg=C["panel"]); w.grab_set()
+    w = tk.Toplevel(app); w.title("🛡️ נעילה למבחן הרמטי"); w.geometry("560x490"); w.configure(bg=C["panel"]); w.grab_set()
     tk.Label(w, text=f"🛡️ מבחן הרמטי · {len(targets)} מחשבים", bg=C["panel"], fg=C["exam"], font=("Segoe UI", 14, "bold")).pack(pady=(14, 6))
     tk.Label(w, text="כתובת המבחן:", bg=C["panel"], fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20)
     ue = tk.Entry(w, font=("Segoe UI", 11), relief="solid", bd=1, justify="left"); ue.insert(0, pref.get("url", "https://forms.gle/")); ue.pack(fill=tk.X, padx=20, pady=3)
     tk.Label(w, text="משך המבחן בדקות (0 = ללא הגבלה; בתום הזמן הנעילה משתחררת אוטומטית):", bg=C["panel"], fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20, pady=(8, 0))
     me = tk.Spinbox(w, from_=0, to=600, width=8, font=("Segoe UI", 11)); me.delete(0, tk.END); me.insert(0, str(pref.get("minutes", 90))); me.pack(anchor="e", padx=20, pady=3)
-    tk.Label(w, text="דומיינים נוספים מותרים (אופציונלי, מופרדים בפסיק – למשל קישור לקובץ/מחשבון):", bg=C["panel"], fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20, pady=(8, 0))
+    tk.Label(w, text="אתרים נוספים מותרים (אופציונלי, בפסיק). ריק = נעילה מלאה על דף המבחן בלבד:", bg=C["panel"], fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20, pady=(8, 0))
     ae = tk.Entry(w, font=("Segoe UI", 11), relief="solid", bd=1, justify="left"); ae.insert(0, pref.get("allow", "")); ae.pack(fill=tk.X, padx=20, pady=3)
-    tk.Label(w, text="במהלך המבחן: אין מעבר בין חלונות (Win / Alt+Tab / Alt+F4 חסומים), מנהל המשימות כבוי,\nלשוניות מחוץ לאתר המבחן נסגרות מיד, והחלון תמיד בחזית. הנעילה שורדת הפעלה מחדש של המחשב.\nלשחרור: '❌ צא ממבחן'.",
+    bf_, get_browser = browser_picker(w, BROWSERS_EXAM, pref.get("browser", ""), C["panel"]); bf_.pack(anchor="e", padx=20, pady=(8, 0))
+    tk.Label(w, text="במהלך המבחן: אין מעבר בין חלונות (Win / Alt+Tab / Alt+F4 חסומים), מנהל המשימות כבוי,\nהתלמיד נעול על דף המבחן: קישורים לדפים אחרים (גם באותו אתר) לא נפתחים,\nלשוניות נוספות נסגרות מיד, והחלון תמיד בחזית. הנעילה שורדת הפעלה מחדש של המחשב.\nלשחרור: '❌ צא ממבחן'.",
              bg=C["panel"], fg=C["mute"], font=("Segoe UI", 9), justify="right", wraplength=510).pack(padx=20, pady=10)
     def _go():
         u = ue.get().strip()
@@ -1089,9 +1426,9 @@ def ask_exam(targets):
         try: mins = max(0, int(me.get()))
         except Exception: mins = 90
         al = ae.get().strip()
-        try: open(EXAM_PREF_FILE, "w", encoding="utf-8").write(json.dumps({"url": u, "minutes": mins, "allow": al}, ensure_ascii=False))
+        try: open(EXAM_PREF_FILE, "w", encoding="utf-8").write(json.dumps({"url": u, "minutes": mins, "allow": al, "browser": get_browser()}, ensure_ascii=False))
         except Exception: pass
-        broadcast_cmd({"command": "START_EXAM", "url": u, "minutes": mins, "allow": al, "targets": list(targets)})
+        broadcast_cmd({"command": "START_EXAM", "url": u, "minutes": mins, "allow": al, "browser": get_browser(), "targets": list(targets)})
         w.destroy()
     mkbtn(w, "🚀 התחל מבחן", C["exam"], "white", _go, font=("Segoe UI", 12, "bold"), padx=30, pady=7).pack(pady=6)
 
@@ -1133,13 +1470,41 @@ def _add_school():
         messagebox.showinfo("נוסף", f"נשמר: {nm} ({sy})", parent=app)
     else:
         messagebox.showinfo("הוספת בית ספר", "בית הספר כבר קיים ברשימה.", parent=app)
+# בתי ספר שנפתחו באדמין (מתוך הרישיונות החתומים) נוספים לרשימה לבד, ברקע – בלי לעכב את מסך הפתיחה
+_lic_schools = []
+def _fetch_lic_schools():
+    try:
+        b = update_source()
+        if b and PUBKEY: _lic_schools.extend(core.schools_from_licenses(b, PUBKEY))
+    except Exception: pass
+    _lic_schools.append(None)
+def _merge_lic_schools(tries=0):
+    if None not in _lic_schools:
+        if tries < 120: app.after(250, _merge_lic_schools, tries + 1)
+        return
+    changed = False
+    for sy, nm in [x for x in _lic_schools if x]:
+        if sy not in dict(NESHER_SCHOOLS) or (sy not in dict(core.KNOWN_SCHOOLS) and dict(NESHER_SCHOOLS).get(sy) != nm):
+            changed = core.school_add(CUSTOM_SCHOOLS_FILE, sy, nm) or changed
+    if changed:
+        NESHER_SCHOOLS[:] = core.schools_all(CUSTOM_SCHOOLS_FILE)
+        try: sn_e["values"] = _school_choices(); _on_sym_type()
+        except Exception: pass
+threading.Thread(target=_fetch_lic_schools, daemon=True).start()
+app.after(300, _merge_lic_schools)
+core.start_relay_updater(update_source, os.path.join(TDATA_DIR, "relay.json"))
 tk.Button(login_f, text="➕ הוסף בית ספר לרשימה", bg="#e2e8f0", fg="#334155", relief="flat", cursor="hand2", font=("Segoe UI", 9), command=_add_school).pack(pady=(0, 6))
+tk.Label(login_f, text="שם מלא של המורה:", bg="#ffffff", fg="#475569", font=("Segoe UI", 10, "bold")).pack()
+tn_e = tk.Entry(login_f, font=("Segoe UI", 12), justify="center", width=26, relief="solid", bd=1); tn_e.insert(0, _saved_school.get("teacher", "")); tn_e.pack(pady=3)
 tk.Label(login_f, text="סיסמת מורה (1234):", bg="#ffffff", fg="#475569", font=("Segoe UI", 10, "bold")).pack()
 ep = tk.Entry(login_f, show="*", font=("Segoe UI", 13), justify="center", width=18, relief="solid", bd=1); ep.pack(pady=4); ep.focus()
 
 def build_dashboard():
     app.configure(bg=C["bg"])
-    class_var = tk.StringVar(value=classes_list[0])
+    load_school_classes()
+    class_var = tk.StringVar(value=(classes_list[0] if classes_list else (sorted(school_classes_seen)[0] if school_classes_seen else "")))
+    CURRENT_CLASS[0] = class_var.get()
+    class_var.trace_add("write", lambda *a: CURRENT_CLASS.__setitem__(0, class_var.get()))
     show_unassigned_var = tk.BooleanVar(value=True)
 
     # ----- כותרת כהה עם צ'יפים חיים -----
@@ -1226,24 +1591,51 @@ def build_dashboard():
         t = t if t else list(v.keys())
         return [c for c in t if c in lic]       # רק מחשבים עם מושב ברישיון
 
+    def all_class_choices():
+        update_school_classes()
+        others = sorted(c for c in school_classes_seen if c not in classes_list)
+        return list(classes_list) + others
+
+    def refresh_class_choices():
+        cb.config(values=all_class_choices())
+
+    def join_school_class(name):
+        if name and name not in classes_list:
+            classes_list.append(name); save_classes_list()
+        refresh_class_choices(); class_var.set(name)
+
     def add_new_class_btn():
-        nc = simpledialog.askstring("יצירת כיתה חדשה", "הזן שם לכיתה החדשה (למשל: כיתה ח3 / מדעים ז1):")
+        nc = simpledialog.askstring("יצירת כיתה / הצטרפות לכיתה", "הזן שם כיתה (למשל: כיתה ח3 / מדעים ז1).\nאם הכיתה כבר קיימת בבית הספר – תצטרף אליה עם התלמידים שכבר משויכים אליה.")
         if nc and nc.strip():
-            clean = nc.strip()
-            if clean not in classes_list:
-                classes_list.append(clean)
-                save_classes_list()
-            cb.config(values=classes_list)
-            class_var.set(clean)
+            clean = " ".join(nc.split())
+            same = find_school_class(clean)
+            if same and same != clean:
+                n = school_classes_seen.get(same, {}).get("n", 0)
+                if not messagebox.askyesno("הכיתה כבר קיימת", f"בבית הספר כבר יש כיתה בשם '{same}' ({n} תלמידים משויכים).\nלהצטרף אליה במקום ליצור כיתה חדשה '{clean}'?\n(לא = ליצור כיתה חדשה בשם שהקלדת)"):
+                    same = None
+            join_school_class(same or clean)
+
+    def delete_class_everywhere(cur, parent=None):
+        """מחיקת כיתה לגמרי: מסיר את השיוך מכל המחשבים המחוברים ומוחק אותה מהרשימות. מחזיר True אם נמחקה."""
+        if not cur: return False
+        k = norm_class(cur)
+        members = [c for c, i in active_students.items() if any(norm_class(x) == k for x in (i.get("classes") or []))]
+        msg = f"למחוק את '{cur}'?\n\n"
+        msg += (f"השיוך יוסר מ-{len(members)} המחשבים המחוברים שמשויכים אליה, והכיתה תימחק מהרשימה." if members else "אף מחשב מחובר לא משויך אליה – היא תימחק מהרשימה.")
+        msg += "\n(מחשב כבוי שעדיין משויך אליה יחזיר אותה לרשימה כשיתחבר – אפשר למחוק שוב.)"
+        if not messagebox.askyesno("מחיקת כיתה", msg, parent=parent or app): return False
+        if members: bulk_unassign(members, [x for x in {y for c in members for y in _student_classes(c)} if norm_class(x) == k])
+        forget_class(cur)
+        return True
 
     def delete_class_btn():
         cur = class_var.get()
-        if len(classes_list) <= 1: return
-        if messagebox.askyesno("מחיקת כיתה", f"האם להסיר את '{cur}' מרשימת הכיתות?"):
-            classes_list.remove(cur)
-            save_classes_list()
-            cb.config(values=classes_list)
-            class_var.set(classes_list[0])
+        if not cur:
+            messagebox.showinfo("מחיקת כיתה", "לא נבחרה כיתה."); return
+        if delete_class_everywhere(cur):
+            ch = all_class_choices()
+            cb.config(values=ch)
+            class_var.set(classes_list[0] if classes_list else (ch[0] if ch else ""))
 
     def toggle_students_pill_btn():
         global students_pill_hidden
@@ -1278,8 +1670,15 @@ def build_dashboard():
 
     def open_url_favorites_dialog(target_override=None):
         if not is_school_licensed(): return
-        uw = tk.Toplevel(app); uw.title("🔗 רשימת אתרים מועדפים ושיגור מהיר"); uw.geometry("600x520"); uw.configure(bg="#ffffff")
+        uw = tk.Toplevel(app); uw.title("🔗 רשימת אתרים מועדפים ושיגור מהיר"); uw.geometry("600x550"); uw.configure(bg="#ffffff")
         tk.Label(uw, text="בחר אתר לשיגור מיידי לתלמידים, או ערוך/הוסף אתר לרשימה הקבועה:", bg="#ffffff", fg="#1e1b4b", font=("Segoe UI", 10, "bold")).pack(pady=8)
+        bpref_file = os.path.join(TDATA_DIR, "open_url_browser.json")
+        bp_f, get_browser = browser_picker(uw, BROWSERS_OPEN, _load_json(bpref_file, {}).get("browser", ""), "#ffffff"); bp_f.pack(anchor="e", padx=16, pady=(0, 4))
+        def _launch(u):
+            b = get_browser()
+            try: open(bpref_file, "w", encoding="utf-8").write(json.dumps({"browser": b}))
+            except Exception: pass
+            broadcast_cmd({"command": "OPEN_URL", "url": u, "browser": b, "targets": get_targets(target_override)}); uw.destroy()
         canvas_f = tk.Frame(uw, bg="#f8fafc"); canvas_f.pack(fill=tk.BOTH, expand=True, padx=14, pady=4)
         cvs = tk.Canvas(canvas_f, bg="#f8fafc", highlightthickness=0); sb = tk.Scrollbar(canvas_f, orient="vertical", command=cvs.yview)
         lf = tk.Frame(cvs, bg="#f8fafc", padx=8, pady=6)
@@ -1301,7 +1700,7 @@ def build_dashboard():
                 row.pack(fill=tk.X, pady=2)
                 tk.Label(row, text=f"{item.get('title')}  ({item.get('url')})", bg="#ffffff", fg="#1e293b", font=("Segoe UI", 9, "bold"), anchor="e", justify="right").pack(side=tk.RIGHT, fill=tk.X, expand=True)
                 mkbtn(row, "🚀 שגר", "#4f46e5", "white",
-                      (lambda u=item.get("url"): (broadcast_cmd({"command": "OPEN_URL", "url": u, "targets": get_targets(target_override)}), uw.destroy())), font=("Segoe UI", 8, "bold"), padx=8, pady=1).pack(side=tk.LEFT, padx=3)
+                      (lambda u=item.get("url"): _launch(u)), font=("Segoe UI", 8, "bold"), padx=8, pady=1).pack(side=tk.LEFT, padx=3)
                 mkbtn(row, "✏️ ערוך", "#e0e7ff", "#3730a3",
                       (lambda i=idx: _edit_fav(i)), font=("Segoe UI", 8, "bold"), padx=6, pady=1).pack(side=tk.LEFT, padx=2)
                 mkbtn(row, "🗑️", "#fee2e2", "#991b1b",
@@ -1381,6 +1780,9 @@ def build_dashboard():
     def open_pairing_dialog():
         if not is_school_licensed(): return
         ch = class_var.get()
+        if not ch:
+            messagebox.showinfo("בחר כיתה", "בחר כיתה מהרשימה או צור כיתה חדשה (➕ כיתה) לפני שיוך תלמידים.")
+            return
         st_map = {}
         for idx, c in enumerate(sorted(active_students.keys()), start=1): st_map[c] = idx
         broadcast_cmd({"command": "SHOW_PAIRING", "station_numbers": st_map, "targets": "ALL"})
@@ -1461,6 +1863,281 @@ def build_dashboard():
             if c in active_students and ch in active_students[c].get("classes", []):
                 active_students[c]["classes"].remove(ch)
 
+    def _student_classes(comp):
+        return list(active_students.get(comp, {}).get("classes", []) or [])
+
+    def assign_student_class(comp, cl):
+        if not comp: return
+        if not cl:
+            messagebox.showinfo("בחר כיתה", "בחר כיתה מהרשימה או צור כיתה חדשה (➕ כיתה) קודם."); return
+        if not broadcast_cmd({"command": "ASSIGN_CLASS", "targets": [comp], "class_name": cl}): return
+        lst = active_students.get(comp, {}).setdefault("classes", []) if comp in active_students else None
+        if lst is not None and cl not in lst: lst.append(cl)
+
+    def unassign_student_classes(comp, cls):
+        # הסרת שיוך לכל כיתה ברשימה – גם כיתות שאינן ברשימת הכיתות של המורה הנוכחי
+        if not comp: return
+        for cl in list(cls):
+            if not cl: continue
+            broadcast_cmd({"command": "UNASSIGN_CLASS", "targets": [comp], "class_name": cl})
+            lst = active_students.get(comp, {}).get("classes", [])
+            if cl in lst: lst.remove(cl)
+
+    def clear_student_classes(comp):
+        # CLEAR_CLASSES מנקה גם שמות עם רווחים/תווים שונים; UNASSIGN לכל כיתה – לסוכנים בגרסה ישנה
+        if not comp: return
+        cur = _student_classes(comp)
+        broadcast_cmd({"command": "CLEAR_CLASSES", "targets": [comp]})
+        unassign_student_classes(comp, cur)
+        if comp in active_students: active_students[comp]["classes"] = []
+
+    def show_student_info(comp):
+        if not comp: return
+        inf = active_students.get(comp, {})
+        cur = _student_classes(comp)
+        cls_txt = "\n".join(f"  • {x}" + ("" if x in classes_list else "  (לא שלי)") for x in cur) or "  לא משויך לאף כיתה"
+        messagebox.showinfo("פרטי תלמיד", f"שם: {inf.get('student_name') or comp}\nמחשב: {comp}\nכתובת: {inf.get('lan_ip', '')} ({inf.get('net_type', '')})\nגרסת סוכן: {inf.get('version', '')}\nרישיון: {'יש מושב' if comp in licensed_set() else 'אין מושב'}\n\nכיתות:\n{cls_txt}")
+
+    def bulk_assign(comps, cls):
+        """שיוך מספר מחשבים לכיתות – פקודה אחת לכל כיתה (רק מחשבים עם מושב)."""
+        comps = [c for c in comps if c]
+        if not comps or not cls: return 0
+        lic = licensed_set()
+        ok = [c for c in comps if c in lic]
+        if not ok:
+            messagebox.showwarning("אין מושב", "לאף אחד מהמחשבים שנבחרו אין מושב ברישיון – לא ניתן לשייך אותם."); return 0
+        for cl in cls:
+            broadcast_cmd({"command": "ASSIGN_CLASS", "targets": list(ok), "class_name": cl})
+            for c in ok:
+                lst = active_students.get(c, {}).setdefault("classes", []) if c in active_students else None
+                if lst is not None and cl not in lst: lst.append(cl)
+        return len(ok)
+
+    def bulk_unassign(comps, cls=None):
+        """הסרת שיוך ממספר מחשבים. cls=None = כל השיוכים. לא דורש מושב."""
+        comps = [c for c in comps if c]
+        if not comps: return 0
+        if cls is None:
+            broadcast_cmd({"command": "CLEAR_CLASSES", "targets": list(comps)})
+            allc = sorted({x for c in comps for x in _student_classes(c)})
+            for cl in allc: broadcast_cmd({"command": "UNASSIGN_CLASS", "targets": list(comps), "class_name": cl})
+            for c in comps:
+                if c in active_students: active_students[c]["classes"] = []
+            return len(comps)
+        for cl in cls:
+            broadcast_cmd({"command": "UNASSIGN_CLASS", "targets": list(comps), "class_name": cl})
+            k = norm_class(cl)
+            for c in comps:
+                if c in active_students:
+                    active_students[c]["classes"] = [x for x in _student_classes(c) if norm_class(x) != k]
+        return len(comps)
+
+    assign_mgr_win = [None]
+    def open_assign_manager():
+        if assign_mgr_win[0] is not None and assign_mgr_win[0].winfo_exists():
+            assign_mgr_win[0].lift(); return
+        w = tk.Toplevel(app); assign_mgr_win[0] = w
+        w.title("🏷️ ניהול שיוכים לכיתות – כל המחשבים"); w.geometry("1060x640"); w.configure(bg="#ffffff")
+        tk.Label(w, text="בחר מחשבים משמאל (Ctrl/Shift לבחירה מרובה), בחר או הקלד כיתה מימין, ולחץ על פעולה. עובד גם על כיתות שלא קיימות ברשימה.",
+                 bg="#f0f9ff", fg="#0369a1", font=("Segoe UI", 10, "bold"), anchor="e", justify="right").pack(fill=tk.X, ipady=5)
+        body = tk.Frame(w, bg="#ffffff"); body.pack(fill=tk.BOTH, expand=True, padx=10, pady=8)
+
+        # ----- צד ימין: כיתות -----
+        right = tk.Frame(body, bg="#ffffff", width=300); right.pack(side=tk.RIGHT, fill=tk.Y, padx=(8, 0)); right.pack_propagate(False)
+        tk.Label(right, text="כיתות (אפשר לבחור כמה):", bg="#ffffff", fg="#334155", font=("Segoe UI", 10, "bold"), anchor="e").pack(fill=tk.X)
+        lb_f = tk.Frame(right, bg="#ffffff"); lb_f.pack(fill=tk.BOTH, expand=True, pady=4)
+        cls_lb = tk.Listbox(lb_f, selectmode=tk.EXTENDED, font=("Segoe UI", 10), justify="right", exportselection=False, activestyle="none")
+        lsb = tk.Scrollbar(lb_f, orient="vertical", command=cls_lb.yview); cls_lb.configure(yscrollcommand=lsb.set)
+        cls_lb.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True); lsb.pack(side=tk.LEFT, fill=tk.Y)
+        tk.Label(right, text="או הקלד שם כיתה (גם חדשה / שלא קיימת):", bg="#ffffff", fg="#475569", font=("Segoe UI", 9, "bold"), anchor="e").pack(fill=tk.X, pady=(6, 0))
+        typed_var = tk.StringVar()
+        tk.Entry(right, textvariable=typed_var, font=("Segoe UI", 11), justify="right").pack(fill=tk.X, pady=3)
+        cls_names = []
+
+        def _fill_classes():
+            sel = set(cls_lb.get(i) for i in cls_lb.curselection())
+            update_school_classes()
+            names = list(classes_list) + sorted(c for c in school_classes_seen if c not in classes_list)
+            for inf in list(active_students.values()):
+                for x in (inf.get("classes") or []):
+                    if x and x not in names: names.append(x)
+            cls_names[:] = names
+            y0 = cls_lb.yview()[0]
+            cls_lb.delete(0, tk.END)
+            for i, c in enumerate(names):
+                n = sum(1 for inf in active_students.values() if c in (inf.get("classes") or []))
+                tag = "⭐" if c in classes_list else "🏫"
+                lbl = f"{tag} {c}  ({n})"
+                cls_lb.insert(tk.END, lbl)
+                if lbl in sel or any(x.startswith(f"{tag} {c}  (") for x in sel): cls_lb.selection_set(i)
+            cls_lb.yview_moveto(y0)
+
+        def chosen_classes():
+            out = [cls_names[i] for i in cls_lb.curselection() if i < len(cls_names)]
+            t = " ".join(typed_var.get().split())
+            if t:
+                out.append(find_school_class(t) or t)
+            seen = []
+            for c in out:
+                if c not in seen: seen.append(c)
+            return seen
+
+        # ----- צד שמאל: מחשבים -----
+        left = tk.Frame(body, bg="#ffffff"); left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        ff = tk.Frame(left, bg="#ffffff"); ff.pack(fill=tk.X)
+        search_var = tk.StringVar(); flt_var = tk.StringVar(value="כל המחשבים")
+        tk.Entry(ff, textvariable=search_var, font=("Segoe UI", 10), justify="right", width=22).pack(side=tk.RIGHT, padx=(4, 0))
+        tk.Label(ff, text="🔎 חיפוש:", bg="#ffffff", fg="#475569", font=("Segoe UI", 9, "bold")).pack(side=tk.RIGHT)
+        flt_cb = ttk.Combobox(ff, textvariable=flt_var, state="readonly", width=26)
+        flt_cb.pack(side=tk.RIGHT, padx=8)
+        tk.Label(ff, text="הצג:", bg="#ffffff", fg="#475569", font=("Segoe UI", 9, "bold")).pack(side=tk.RIGHT)
+        cols = ("classes", "seat", "ip", "comp", "name")
+        tv_f = tk.Frame(left, bg="#ffffff"); tv_f.pack(fill=tk.BOTH, expand=True, pady=6)
+        tv = ttk.Treeview(tv_f, columns=cols, show="headings", selectmode="extended")
+        for c, t, wd in (("name", "שם תלמיד", 170), ("comp", "מחשב", 140), ("ip", "כתובת", 110), ("seat", "מושב", 60), ("classes", "כיתות משויכות", 300)):
+            tv.heading(c, text=t); tv.column(c, width=wd, anchor="e")
+        tv.tag_configure("foreign", foreground="#92400e"); tv.tag_configure("none", foreground="#64748b"); tv.tag_configure("noseat", foreground="#991b1b")
+        tsb = tk.Scrollbar(tv_f, orient="vertical", command=tv.yview); tv.configure(yscrollcommand=tsb.set)
+        tv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True); tsb.pack(side=tk.RIGHT, fill=tk.Y)
+        sel_bar = tk.Frame(left, bg="#ffffff"); sel_bar.pack(fill=tk.X)
+        status_lbl = tk.Label(left, text="", bg="#ffffff", fg="#0f766e", font=("Segoe UI", 9, "bold"), anchor="e"); status_lbl.pack(fill=tk.X, pady=(4, 0))
+
+        def _filter_options():
+            return ["כל המחשבים", "לא משויכים לאף כיתה", "עם כיתות שאינן שלי"] + [f"בכיתה: {c}" for c in cls_names]
+
+        def _match(c, inf):
+            f = flt_var.get(); cl = inf.get("classes") or []
+            if f == "לא משויכים לאף כיתה" and cl: return False
+            if f == "עם כיתות שאינן שלי" and not any(x not in classes_list for x in cl): return False
+            if f.startswith("בכיתה: ") and f[7:] not in cl: return False
+            q = search_var.get().strip().lower()
+            if q and q not in ((inf.get("student_name") or "") + " " + c + " " + (inf.get("lan_ip") or "") + " " + " ".join(cl)).lower(): return False
+            return True
+
+        def _fill_students():
+            sel = set(tv.selection()); y0 = tv.yview()[0]
+            lic = licensed_set()
+            for iid in tv.get_children(): tv.delete(iid)
+            for c in sorted(active_students.keys(), key=lambda k: ((active_students[k].get("student_name") or k).lower())):
+                inf = active_students.get(c, {})
+                if not _match(c, inf): continue
+                cl = inf.get("classes") or []
+                txt = " , ".join(x if x in classes_list else f"{x} (לא שלי)" for x in cl) or "— לא משויך —"
+                tag = "noseat" if c not in lic else ("foreign" if any(x not in classes_list for x in cl) else ("none" if not cl else ""))
+                tv.insert("", tk.END, iid=c, values=(txt, "✔" if c in lic else "⛔", inf.get("lan_ip", ""), c, inf.get("student_name") or c), tags=(tag,))
+            keep = [i for i in sel if tv.exists(i)]
+            if keep: tv.selection_set(keep)
+            tv.yview_moveto(y0)
+            _upd_status()
+
+        def _upd_status(msg=None):
+            n_sel = len(tv.selection()); n_all = len(tv.get_children())
+            status_lbl.config(text=(msg + "   |   " if msg else "") + f"נבחרו {n_sel} מתוך {n_all} מחשבים בתצוגה")
+        tv.bind("<<TreeviewSelect>>", lambda e: _upd_status())
+
+        def _sel_all(): tv.selection_set(tv.get_children())
+        def _sel_none(): tv.selection_remove(tv.selection())
+        mkbtn(sel_bar, "☑️ בחר הכל בתצוגה", "#e0f2fe", "#0369a1", _sel_all, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=3)
+        mkbtn(sel_bar, "⬜ נקה בחירה", "#f1f5f9", "#475569", _sel_none, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=3)
+        mkbtn(sel_bar, "✔ סמן את המסומנים בלוח הראשי", "#f1f5f9", "#475569", lambda: tv.selection_set([c for c in checked_computers if tv.exists(c)]), font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=3)
+
+        def _need_sel():
+            s_ = list(tv.selection())
+            if not s_: messagebox.showinfo("בחר מחשבים", "בחר קודם מחשב אחד או יותר ברשימה.", parent=w)
+            return s_
+        def _need_cls():
+            c_ = chosen_classes()
+            if not c_: messagebox.showinfo("בחר כיתה", "בחר כיתה מהרשימה או הקלד שם כיתה.", parent=w)
+            return c_
+
+        def act_add():
+            comps = _need_sel()
+            if not comps: return
+            cls = _need_cls()
+            if not cls: return
+            n = bulk_assign(comps, cls)
+            typed_var.set(""); _refresh_all(f"✅ שויכו {n} מחשבים ל: {', '.join(cls)}")
+        def act_remove():
+            comps = _need_sel()
+            if not comps: return
+            cls = _need_cls()
+            if not cls: return
+            n = bulk_unassign(comps, cls)
+            typed_var.set(""); _refresh_all(f"➖ הוסר שיוך ל: {', '.join(cls)} מ-{n} מחשבים")
+        def act_move():
+            comps = _need_sel()
+            if not comps: return
+            cls = _need_cls()
+            if not cls: return
+            if not messagebox.askyesno("העברה לכיתה", f"להסיר מ-{len(comps)} המחשבים את כל השיוכים הקיימים ולשייך אותם רק ל: {', '.join(cls)}?", parent=w): return
+            bulk_unassign(comps, None); n = bulk_assign(comps, cls)
+            typed_var.set(""); _refresh_all(f"🔁 {n} מחשבים הועברו ל: {', '.join(cls)}")
+        def act_foreign():
+            comps = _need_sel()
+            if not comps: return
+            fx = sorted({x for c in comps for x in _student_classes(c) if x not in classes_list})
+            if not fx: _upd_status("אין כיתות שאינן שלך אצל המחשבים שנבחרו"); return
+            if not messagebox.askyesno("הסרת כיתות שאינן שלי", f"להסיר את השיוכים הבאים מ-{len(comps)} מחשבים?\n\n" + "\n".join(fx), parent=w): return
+            bulk_unassign(comps, fx); _refresh_all(f"🧹 הוסרו {len(fx)} כיתות שאינן שלך")
+        def act_clear():
+            comps = _need_sel()
+            if not comps: return
+            if not messagebox.askyesno("ניקוי כל השיוכים", f"להסיר את כל השיוכים (כולל של מורים אחרים) מ-{len(comps)} מחשבים?", parent=w): return
+            n = bulk_unassign(comps, None); _refresh_all(f"🗑️ נוקו כל השיוכים מ-{n} מחשבים")
+        def act_join():
+            cls = _need_cls()
+            if not cls: return
+            for c in cls:
+                if c not in classes_list: classes_list.append(c)
+            save_classes_list(); refresh_class_choices(); _refresh_all(f"⭐ נוספו לכיתות שלי: {', '.join(cls)}")
+        def act_select_class_members():
+            cls = _need_cls()
+            if not cls: return
+            ks = {norm_class(c) for c in cls}
+            ids = [c for c in tv.get_children() if any(norm_class(x) in ks for x in _student_classes(c))]
+            tv.selection_set(ids); _upd_status(f"נבחרו כל המחשבים בכיתות: {', '.join(cls)}")
+
+        af = tk.LabelFrame(right, text="פעולות על המחשבים שנבחרו", bg="#ffffff", fg="#334155", font=("Segoe UI", 9, "bold"), padx=6, pady=4)
+        af.pack(fill=tk.X, pady=(8, 0))
+        for txt, bg, fg, fn in (("➕ הוסף שיוך לכיתה", "#0d9488", "white", act_add),
+                                ("➖ הסר שיוך מהכיתה", "#e11d48", "white", act_remove),
+                                ("🔁 העבר לכיתה (במקום הקיימות)", "#0369a1", "white", act_move),
+                                ("🧹 הסר כיתות שאינן שלי", "#fef3c7", "#92400e", act_foreign),
+                                ("🗑️ נקה את כל השיוכים", "#ffe4e6", "#9f1239", act_clear)):
+            mkbtn(af, txt, bg, fg, fn, font=("Segoe UI", 9, "bold"), padx=8, pady=3).pack(fill=tk.X, pady=2)
+        cf2 = tk.Frame(right, bg="#ffffff"); cf2.pack(fill=tk.X, pady=(6, 0))
+        mkbtn(cf2, "🎯 בחר את תלמידי הכיתה", "#e0f2fe", "#0369a1", act_select_class_members, font=("Segoe UI", 8, "bold"), padx=6, pady=2).pack(side=tk.RIGHT, padx=2)
+        mkbtn(cf2, "⭐ הוסף לכיתות שלי", "#fef3c7", "#92400e", act_join, font=("Segoe UI", 8, "bold"), padx=6, pady=2).pack(side=tk.LEFT, padx=2)
+        def act_delete_class():
+            cls = _need_cls()
+            if not cls: return
+            done = [c for c in cls if delete_class_everywhere(c, parent=w)]
+            if done:
+                refresh_class_choices()
+                if class_var.get() in done: class_var.set(classes_list[0] if classes_list else "")
+                typed_var.set(""); cls_lb.selection_clear(0, tk.END)
+                _refresh_all(f"🗑️ נמחקו: {', '.join(done)}")
+        mkbtn(right, "🗑️ מחק את הכיתה לגמרי (מכל המחשבים והרשימות)", "#ffe4e6", "#9f1239", act_delete_class, font=("Segoe UI", 8, "bold"), padx=6, pady=2).pack(fill=tk.X, pady=(4, 0))
+
+        def _refresh_all(msg=None):
+            _fill_classes()
+            flt_cb.config(values=_filter_options())
+            if flt_var.get() not in _filter_options(): flt_var.set("כל המחשבים")
+            _fill_students()
+            if msg: _upd_status(msg); status_lbl.after(6000, lambda: status_lbl.winfo_exists() and _upd_status())
+        search_var.trace_add("write", lambda *a: _fill_students())
+        flt_cb.bind("<<ComboboxSelected>>", lambda e: _fill_students())
+        _refresh_all()
+        def _auto():
+            if not w.winfo_exists(): return
+            try:
+                # לא מרעננים בזמן שהמשתמש בוחר/מקליד – רק נתונים, הבחירה נשמרת
+                _refresh_all()
+            except Exception: pass
+            w.after(3000, _auto)
+        w.after(3000, _auto)
+        w.protocol("WM_DELETE_WINDOW", lambda: (assign_mgr_win.__setitem__(0, None), w.destroy()))
+
     def set_mode_ui(m):
         global display_mode
         display_mode = m
@@ -1479,9 +2156,24 @@ def build_dashboard():
 
     # ----- סרגל כלים -----
     top = tk.Frame(app, bg="#ffffff", pady=5, padx=8, highlightbackground=C["line"], highlightthickness=1); top.pack(fill=tk.X)
-    cb = ttk.Combobox(top, textvariable=class_var, values=classes_list, state="readonly", width=12, font=("Segoe UI", 10, "bold")); cb.pack(side=tk.RIGHT, padx=2)
+    cb = ttk.Combobox(top, textvariable=class_var, values=list(classes_list), state="readonly", width=14, font=("Segoe UI", 10, "bold")); cb.pack(side=tk.RIGHT, padx=2)
+    cb.config(postcommand=refresh_class_choices)
+    cls_info_lbl = tk.Label(top, text="", bg="#ffffff", fg="#475569", font=("Segoe UI", 8, "bold"))
+    join_btn = mkbtn(top, "⭐ הוסף לכיתות שלי", "#fef3c7", "#92400e", lambda: join_school_class(class_var.get()), font=("Segoe UI", 8, "bold"), padx=7, pady=2)
+    def update_class_info():
+        ch = class_var.get()
+        n_on = sum(1 for i in active_students.values() if ch and ch in (i.get("classes") or []))
+        if not ch:
+            cls_info_lbl.config(text="⚠️ בחר או צור כיתה", fg=C["bad"]); join_btn.pack_forget()
+        elif ch in classes_list:
+            cls_info_lbl.config(text=f"⭐ הכיתה שלי · {n_on} תלמידים", fg="#065f46"); join_btn.pack_forget()
+        else:
+            cls_info_lbl.config(text=f"🏫 כיתה של בית הספר · {n_on} תלמידים", fg="#92400e")
+            if not join_btn.winfo_ismapped(): join_btn.pack(side=tk.RIGHT, padx=2, after=cls_info_lbl)
+    cls_info_lbl.pack(side=tk.RIGHT, padx=4)
     mkbtn(top, "➕ כיתה", "#d1fae5", "#065f46", add_new_class_btn, font=("Segoe UI", 8, "bold"), padx=7, pady=2).pack(side=tk.RIGHT, padx=2)
     mkbtn(top, "🗑️", "#ffe4e6", "#9f1239", delete_class_btn, font=("Segoe UI", 8, "bold"), padx=6, pady=2).pack(side=tk.RIGHT, padx=1)
+    mkbtn(top, "🏷️ ניהול שיוכים", "#ede9fe", "#5b21b6", open_assign_manager, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=2)
     tk.Checkbutton(top, text="הצג הכל / לא משויכים", variable=show_unassigned_var, bg="#ffffff", fg="#475569", activebackground="#ffffff", font=("Segoe UI", 8, "bold")).pack(side=tk.RIGHT, padx=4)
     mkbtn(top, "📋+🖥️ משולב", "#e0f2fe", "#0369a1", lambda: set_mode_ui("BOTH"), font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=2)
     mkbtn(top, "🔲 36 מסכים", "#e0e7ff", "#3730a3", lambda: set_mode_ui("MATRIX36"), font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=2)
@@ -1585,11 +2277,44 @@ def build_dashboard():
     ctx_menu.add_command(label="🔓 אפשר לתלמיד לשנות שם", command=lambda: broadcast_cmd({"command": "SET_NAME", "targets": [ctx_c[0]], "name_locked": False}))
     ctx_menu.add_command(label="🙈 הסתר תגית צפה אצל התלמיד", command=lambda: broadcast_cmd({"command": "HIDE_PILL", "targets": [ctx_c[0]]}, bypass_license=True))
     ctx_menu.add_command(label="👁️ הצג תגית צפה אצל התלמיד", command=lambda: broadcast_cmd({"command": "SHOW_PILL", "targets": [ctx_c[0]]}, bypass_license=True))
-    ctx_menu.add_command(label="📌 שייך / הוסף לכיתה זו", command=lambda: broadcast_cmd({"command": "ASSIGN_CLASS", "targets": [ctx_c[0]], "class_name": class_var.get()}))
-    ctx_menu.add_command(label="🚫 הסר שיוך מכיתה זו", command=lambda: (broadcast_cmd({"command": "UNASSIGN_CLASS", "targets": [ctx_c[0]], "class_name": class_var.get()}), active_students.get(ctx_c[0], {}).get("classes", []).remove(class_var.get()) if class_var.get() in active_students.get(ctx_c[0], {}).get("classes", []) else None))
+    ctx_menu.add_command(label="📌 שייך / הוסף לכיתה זו", command=lambda: assign_student_class(ctx_c[0], class_var.get()))
+    ctx_menu.add_command(label="🚫 הסר שיוך מכיתה זו", command=lambda: unassign_student_classes(ctx_c[0], [class_var.get()]))
+    ctx_assign_menu = tk.Menu(ctx_menu, tearoff=0, font=("Segoe UI", 9, "bold"))
+    ctx_unassign_menu = tk.Menu(ctx_menu, tearoff=0, font=("Segoe UI", 9, "bold"))
+    ctx_menu.add_cascade(label="➕ שייך לכיתה אחרת", menu=ctx_assign_menu)
+    ctx_menu.add_cascade(label="🧹 הסר שיוך מכיתה...", menu=ctx_unassign_menu)
+    ctx_menu.add_command(label="🧹 הסר שיוכים לכיתות שאינן שלי", command=lambda: unassign_student_classes(ctx_c[0], [x for x in _student_classes(ctx_c[0]) if x not in classes_list]))
+    ctx_menu.add_command(label="🗑️ הסר את כל השיוכים של התלמיד", command=lambda: (clear_student_classes(ctx_c[0]) if _student_classes(ctx_c[0]) and messagebox.askyesno("הסרת כל השיוכים", "להסיר את התלמיד מכל הכיתות (כולל כיתות של מורים אחרים)?") else None))
+    ctx_menu.add_command(label="ℹ️ פרטי תלמיד ושיוכים", command=lambda: show_student_info(ctx_c[0]))
+    ctx_menu.add_command(label="📝 בקש מהתלמיד להזין שם וכיתה", command=lambda: broadcast_cmd({"command": "ASK_NAME", "targets": [ctx_c[0]]}))
+
+    def _rebuild_ctx_submenus():
+        comp = ctx_c[0]
+        cur = _student_classes(comp)
+        ctx_assign_menu.delete(0, tk.END)
+        if not classes_list: ctx_assign_menu.add_command(label="(אין לך כיתות עדיין)", state="disabled")
+        for cl in classes_list:
+            if cl in cur: ctx_assign_menu.add_command(label=f"✔ {cl}", state="disabled")
+            else: ctx_assign_menu.add_command(label=cl, command=lambda x=cl: assign_student_class(comp, x))
+        others = sorted(c for c in school_classes_seen if c not in classes_list)
+        if others:
+            ctx_assign_menu.add_separator()
+            ctx_assign_menu.add_command(label="כיתות אחרות בבית הספר:", state="disabled")
+            for cl in others:
+                if cl in cur: ctx_assign_menu.add_command(label=f"✔ {cl}", state="disabled")
+                else: ctx_assign_menu.add_command(label=f"🏫 {cl}", command=lambda x=cl: assign_student_class(comp, x))
+        ctx_unassign_menu.delete(0, tk.END)
+        if not cur:
+            ctx_unassign_menu.add_command(label="(התלמיד לא משויך לאף כיתה)", state="disabled")
+        for cl in cur:
+            lbl = cl if cl in classes_list else f"{cl}  (לא שלי)"
+            ctx_unassign_menu.add_command(label=lbl, command=lambda x=cl: unassign_student_classes(comp, [x]))
+        n_foreign = sum(1 for x in cur if x not in classes_list)
+        ctx_menu.entryconfig("🧹 הסר שיוכים לכיתות שאינן שלי", state=("normal" if n_foreign else "disabled"))
+        ctx_menu.entryconfig("🗑️ הסר את כל השיוכים של התלמיד", state=("normal" if cur else "disabled"))
+    ctx_menu.config(postcommand=_rebuild_ctx_submenus)
     ctx_menu.add_separator()
     ctx_menu.add_command(label="🚀 עדכן גרסת סוכן לתלמיד זה", command=lambda: push_student_updates([ctx_c[0]], force=True))
-    ctx_menu.add_command(label="♻️ שחרר רישיון (מושב) של מחשב זה", command=lambda: (release_seat(ctx_c[0]), None))
     ctx_menu.add_command(label="⚡ כבה מחשב זה", command=lambda: broadcast_cmd({"command": "SHUTDOWN", "targets": [ctx_c[0]]}))
     ctx_menu.add_command(label="🔄 הפעל מחדש מחשב זה", command=lambda: broadcast_cmd({"command": "RESTART", "targets": [ctx_c[0]]}))
 
@@ -1619,7 +2344,7 @@ def build_dashboard():
         online = {c for c, i in active_students.items() if now - i.get("last_seen", 0) < 20}
         n_wifi = sum(1 for c in online if "Wi-Fi" in active_students[c].get("net_type", ""))
         n_wired = len(online) - n_wifi
-        app.title(f"iCademiA Control v{TEACHER_VERSION} - עמדת מורה (מחוברים: {len(online)} | חבילות ענן 443: {cloud_state['rx']})")
+        app.title(f"iCademiA Control v{TEACHER_VERSION} - עמדת מורה (מחוברים: {len(online)} | חבילות ענן 443: {cloud_state['rx']})" + {"suspended": " · ⛔ הושהה על ידי מנהל המערכת", "limited": " · ⚠️ מוגבל על ידי מנהל המערכת"}.get(teacher_state(), ""))
         chip_total.config(text=f"💻 {len(online)} מחוברים / {len(active_students)}")
         chip_wired.config(text=f"🔌 קווי {n_wired}")
         chip_wifi.config(text=f"📶 Wi-Fi {n_wifi}")
@@ -1762,12 +2487,19 @@ def build_dashboard():
     def refresh():
         try: _refresh_body()
         except Exception: pass
+        try:
+            update_school_classes(); update_class_info()
+        except Exception: pass
         app.after(900, refresh)
     refresh()
 
 def do_login(e=None):
-    global SCHOOL_NAME, SCHOOL_SYMBOL
+    global SCHOOL_NAME, SCHOOL_SYMBOL, TEACHER_NAME
     if ep.get().strip() == "1234":
+        TEACHER_NAME = " ".join(tn_e.get().split())[:60]
+        if len(TEACHER_NAME.split()) < 2:
+            messagebox.showinfo("שם מורה", "כתוב שם מלא (שם פרטי ושם משפחה). השם מוצג למנהל המערכת כדי לדעת איזה מורה משתמש בכל מחשב.", parent=app)
+            tn_e.focus(); return
         raw_s = sn_e.get().strip()
         for sy, nm in NESHER_SCHOOLS:
             if sy in raw_s or nm in raw_s:
@@ -1782,7 +2514,7 @@ def do_login(e=None):
         if not SCHOOL_SYMBOL:
             _ks = [k for k in LIC.known_symbols() if k]
             if len(_ks) == 1: SCHOOL_SYMBOL = _ks[0]          # רישיון חתום יחיד שהוטמע – מאמצים את הסמל שלו
-        try: open(os.path.join(TDATA_DIR, "last_school.json"), "w", encoding="utf-8").write(json.dumps({"name": SCHOOL_NAME, "symbol": SCHOOL_SYMBOL}, ensure_ascii=False))
+        try: open(os.path.join(TDATA_DIR, "last_school.json"), "w", encoding="utf-8").write(json.dumps({"name": SCHOOL_NAME, "symbol": SCHOOL_SYMBOL, "teacher": TEACHER_NAME}, ensure_ascii=False))
         except Exception: pass
         load_seats(); ensure_teacher_seat()
         threading.Thread(target=lic_poll_loop, daemon=True).start()
