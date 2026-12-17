@@ -637,6 +637,11 @@ def handle_incoming(raw_str, sender_ip=None):
     if not isinstance(payload, dict): return
 
     # תשובת המורה יכולה להכיל כמה פקודות (more = הפקודות שלפני האחרונה) – מבצעים לפי הסדר, כפילויות מסוננות לפי cmd_id
+    # רשימת המורות באותה רשת (מתשובת מורה) – מדווחים לכולן, כדי שכל מורה בכיתה תוכל לשלוט
+    tl = payload.pop("teachers", None)
+    if isinstance(tl, list) and sender_ip:
+        for ip in tl[:8]:
+            if isinstance(ip, str) and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ip): _remember_teacher(ip)
     more = payload.pop("more", None)
     if isinstance(more, list):
         for it in more[:40]:
