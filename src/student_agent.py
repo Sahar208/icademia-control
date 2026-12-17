@@ -217,6 +217,8 @@ help_seq = 0
 broadcast_active_flag = False
 sos_challenge = str(int(time.time()) % 8999 + 1000)
 used_sos, seen_cmd_ids = set(), set()
+teacher_clk = {}          # כתובת מורה -> הפרש השעון שלו מהשעון שלנו (שעון שגוי במחשב התלמיד לא יחסום יותר פקודות)
+rx_cids = []              # מזהי הפקודות האחרונות שהגיעו אלינו – המורה רואה מזה אם הפקודות שלו מגיעות
 cmd_lock = threading.Lock()
 last_msg_text = ""
 last_msg_time = 0.0
@@ -302,6 +304,8 @@ def _exam_ended(reason):
 exam_guard = ExamGuard(DATA_DIR, on_end=_exam_ended)
 
 udp_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try: udp_tx.bind(("0.0.0.0", 0))       # פורט קבוע לחבילה הזו – המורה עונה אליו, וחומת האש מעבירה תשובה לחבילה שיצאה מאיתנו
+except Exception: pass
 try: udp_tx.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
 except Exception: pass
 
@@ -317,7 +321,7 @@ def build_status_dict(include_thumb=True):
         "is_locked": overlay_lock is not None, "exam_mode": exam_guard.active,
         "lic_mark": lic_mark, "lic_valid": is_license_valid(), "kid": CK.kid(),
         "thumb_b64": cached_thumb() if include_thumb else "",
-        "ts": time.time()
+        "ts": time.time(), "rx": rx_cids[-8:]
     }
 
 def start_student_tcp_server():
@@ -637,6 +641,13 @@ def handle_incoming(raw_str, sender_ip=None):
     if not isinstance(payload, dict): return
 
     # תשובת המורה יכולה להכיל כמה פקודות (more = הפקודות שלפני האחרונה) – מבצעים לפי הסדר, כפילויות מסוננות לפי cmd_id
+    # השעון של המורה ברגע התשובה / הסריקה – לחישוב הפרש שעונים
+    tnow = payload.pop("tnow", None)
+    if sender_ip:
+        try:
+            if tnow: teacher_clk[sender_ip] = float(tnow) - time.time()
+            elif payload.get("command") == "PING_STUDENT" and payload.get("ts"): teacher_clk[payload.get("teacher_ip") or sender_ip] = float(payload["ts"]) - time.time()
+        except Exception: pass
     # רשימת המורות באותה רשת (מתשובת מורה) – מדווחים לכולן, כדי שכל מורה בכיתה תוכל לשלוט
     tl = payload.pop("teachers", None)
     if isinstance(tl, list) and sender_ip:
@@ -738,8 +749,9 @@ def handle_incoming(raw_str, sender_ip=None):
     # מניעת "הפעלה חוזרת" של פקודה ישנה (למשל LOCK שנשארה בתשובת המורה)
     # שיוך/הסרה מכיתה בטוחים גם באיחור (מגיעים מהענן אחרי עד 15 דקות) – מקבלים עד שעה
     max_age = 3600 if payload.get("command") in ("ASSIGN_CLASS", "UNASSIGN_CLASS", "CLEAR_CLASSES") else 300
-    if cid and payload.get("ts") and abs(time.time() - float(payload.get("ts"))) > max_age:
-        return
+    if cid and payload.get("ts"):
+        off = teacher_clk.get(payload.get("teacher_ip") or "", teacher_clk.get(sender_ip or "", 0.0))
+        if abs(time.time() + off - float(payload.get("ts"))) > max_age: return
     if cid and payload.get("command") != "TEACHER_SCREEN_FRAME":
         with cmd_lock:
             if cid in seen_cmd_ids:
@@ -749,6 +761,9 @@ def handle_incoming(raw_str, sender_ip=None):
     cmd = payload.get("command")
     targets = payload.get("targets")
     if isinstance(targets, list) and COMPUTER_NAME not in targets and "ALL" not in targets: return
+    if cid and cmd not in ("TEACHER_SCREEN_FRAME", "PING_STUDENT"):
+        rx_cids.append(str(cid)[-14:])
+        del rx_cids[:-8]
 
     # הסרת שיוך לכיתה לא דורשת רישיון/מושב – כדי שתמיד אפשר יהיה לנקות כיתות ישנות או של מורים אחרים
     if cmd in ("UNASSIGN_CLASS", "CLEAR_CLASSES"):
@@ -971,6 +986,16 @@ def udp_listener():
             except Exception: pass
     except Exception: pass
 
+def udp_reply_listener():
+    """תשובות המורה לדיווח ה-UDP שלנו. עובר גם כשחומת האש חוסמת פניות נכנסות (זו תשובה לחבילה שיצאה מאיתנו),
+    וכך גם מחשב שעוד לא מכיר אף מורה לומד את כתובתה ומקבל את הפקודות שלה."""
+    while True:
+        try:
+            data, addr = udp_tx.recvfrom(65500)
+            handle_incoming(data.decode("utf-8", errors="ignore"), addr[0])
+        except Exception:
+            time.sleep(0.5)
+
 def toggle_help_btn():
     global help_requested, help_ticket_id, help_seq, pill_hidden
     help_seq += 1
@@ -1121,6 +1146,7 @@ def update_pill():
 update_pill()
 start_student_tcp_server()
 threading.Thread(target=udp_listener, daemon=True).start()
+threading.Thread(target=udp_reply_listener, daemon=True).start()
 threading.Thread(target=tx_worker_loop, daemon=True).start()
 core.start_relay_updater(_update_base, os.path.join(DATA_DIR, "relay.json"))
 threading.Thread(target=cloud_command_poll_loop, daemon=True).start()

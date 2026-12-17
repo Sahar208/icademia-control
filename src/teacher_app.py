@@ -243,7 +243,7 @@ def class_registry_packet():
     now = time.time()
     items = sorted(class_registry.items(), key=lambda kv: -kv[1][0])
     items = [(n, v) for n, v in items if not v[1] or now - v[0] < 60 * 86400]      # מחיקות ישנות (60 יום) לא נשלחות
-    pkt = {"type": "class_registry", "role": "teacher", "computer": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL,
+    pkt = {"type": "class_registry", "role": "teacher", "computer": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "ip": MY_TEACHER_IP,
            "teacher_name": TEACHER_NAME, "creg": {n: [int(v[0]), v[1]] for n, v in items[:80]}, "ts": now}
     while len(pkt["creg"]) > 5 and cloud_too_big(pkt):
         pkt["creg"] = dict(list(pkt["creg"].items())[:len(pkt["creg"]) * 3 // 4])
@@ -670,7 +670,7 @@ peer_teachers = {}         # כתובת מורה אחר בבית הספר (בא�
 
 def live_peer_teachers():
     now = time.time()
-    return [ip for ip, t in list(peer_teachers.items()) if now - t < 300]
+    return [ip for ip, t in list(peer_teachers.items()) if now - t < 900]
 
 def relay_to_peers(payload):
     """פקודה שלי נשלחת גם למורים האחרים ברשת: הם מצרפים אותה לתשובות שלהם לתלמידים.
@@ -683,11 +683,29 @@ def relay_to_peers(payload):
         try: udp_tx.sendto(raw, (ip, UDP_TEACHER_PORT))
         except Exception: pass
 
+_tel_fwd_ts = {}
+def forward_tel_to_peers(comp, payload):
+    """מעביר דיווח של תלמיד (בלי תמונה) לשאר המורות ברשת – לכל היותר פעם ב-6 שניות לכל מחשב, ומיד כשהכיתות משתנות."""
+    peers = live_peer_teachers()
+    if not peers: return
+    now = time.time(); cls = payload.get("classes")
+    last = _tel_fwd_ts.get(comp)
+    if last and now - last[0] < 6 and last[1] == cls: return
+    _tel_fwd_ts[comp] = (now, cls)
+    t = {k: v for k, v in payload.items() if k not in ("thumb_b64",)}
+    raw = json.dumps({"type": "peer_tel", "role": "teacher", "computer": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "tel": t}, ensure_ascii=False).encode("utf-8")
+    if len(raw) > 60000: return
+    for ip in peers:
+        try: udp_tx.sendto(raw, (ip, UDP_TEACHER_PORT))
+        except Exception: pass
+
 def reply_for_student(data):
     """התשובה לתלמיד שדיווח: הפקודה האחרונה שמיועדת לו, ובשדה more – הפקודות שלפניה (סוכן ישן מתעלם מ-more)."""
     try: comp = json.loads(data).get("computer") if data and data.lstrip().startswith("{") else None
     except Exception: comp = None
     if not comp: return last_cmd_json
+    try: top = json.loads(last_cmd_json)
+    except Exception: top = {}
     now = time.time()
     with recent_cmds_lock: items = [p for t, p in recent_cmds if now - t <= RECENT_CMD_SECS]
     mine = []
@@ -697,18 +715,39 @@ def reply_for_student(data):
         mine.append(p)
     peers = live_peer_teachers()
     if not mine:
-        if not peers: return last_cmd_json
-        try: top = json.loads(last_cmd_json)
-        except Exception: top = {}
-        top["teachers"] = [MY_TEACHER_IP] + peers
+        top["teachers"] = [MY_TEACHER_IP] + peers      # גם לבד: כך תלמיד שעוד לא מכיר אותי לומד את הכתובת שלי
+        top["tnow"] = time.time()          # השעון שלי – התלמיד מחשב ממנו הפרש שעונים
         return json.dumps(top, ensure_ascii=False)
     mine = mine[-25:]
     # למעלה: הפקודה האחרונה שנשלחה למחשב הזה בשמו (לסוכן ישן שקורא רק אותה); ב-more: כולן לפי הסדר (לסוכן חדש, כפילויות מסוננות)
     named = [p for p in mine if isinstance(p.get("targets"), list) and comp in p.get("targets")]
     top = dict(named[-1] if named else mine[-1])
     if len(mine) > 1: top["more"] = mine
-    if peers: top["teachers"] = [MY_TEACHER_IP] + peers      # התלמיד לומד את כל המורות בכיתה ומדווח לכולן
+    top["teachers"] = [MY_TEACHER_IP] + peers      # התלמיד לומד את כל המורות בכיתה ומדווח לכולן
+    top["tnow"] = time.time()
     return json.dumps(top, ensure_ascii=False)
+
+# ===== אבחון: האם הפקודות מגיעות לכל מחשב =====
+last_sent = {}             # מחשב -> (מזהה הפקודה האחרונה שנשלחה אליו, זמן)
+NO_RX_CMDS = ("TEACHER_SCREEN_FRAME", "PING_STUDENT", "DISMISS_PAIRING", "LICENSE_MARK", "LICENSE_UNMARK", "SCHOOL_KEY")
+
+def note_sent(payload):
+    if payload.get("command") in NO_RX_CMDS or not payload.get("cmd_id"): return
+    tg = payload.get("targets"); now = time.time()
+    comps = list(active_students.keys()) if (tg == "ALL" or (isinstance(tg, list) and "ALL" in tg)) else (tg if isinstance(tg, list) else [])
+    for c in comps: last_sent[c] = (str(payload["cmd_id"])[-14:], now)
+
+def student_issue(comp, inf):
+    """סיבה שמחשב שרואים לא מקבל פקודות (או "" אם הכל תקין)."""
+    if inf.get("lic_valid") is False: return "⚠️ אין רישיון במחשב התלמיד"
+    if "rx" not in inf:
+        sk = inf.get("skew")
+        if sk is not None and abs(sk) > 290: return f"⚠️ שעון המחשב שגוי ({int(sk // 60)} דק') – צריך עדכון"
+        return ""
+    ls = last_sent.get(comp)
+    if ls and time.time() - ls[1] > 20 and inf.get("rx_seen", 0) > ls[1] + 15 and ls[0] not in (inf.get("rx") or []):
+        return "⚠️ לא מקבל פקודות"
+    return ""
 
 # שיוכים שנשלחו ועוד לא אושרו ע"י התלמיד: מוצגים כבר עכשיו, ונשלחים שוב עד שהתלמיד מאשר (עד 3 דקות).
 pending_cls = {}           # מחשב -> {מפתח כיתה: [פעולה, שם, זמן שליחה ראשון, זמן שליחה אחרון]}
@@ -911,6 +950,7 @@ def command_tx_worker():
         if not is_frame:
             last_cmd_json = raw_str
             _remember_cmd(payload)
+            note_sent(payload)
             if not lan_only: relay_to_peers(payload)
         raw_bytes = raw_str.encode("utf-8")
         if len(raw_bytes) < 60000:
@@ -1180,7 +1220,7 @@ def class_registry_share_loop():
             for dst in broadcast_targets():
                 try: udp_tx.sendto(raw, (dst, UDP_TEACHER_PORT))
                 except Exception: pass
-            if class_registry and (changed or time.time() - last_cloud > 600):
+            if changed or time.time() - last_cloud > 600:
                 last_cloud = time.time(); cloud_post("telemetry", pkt)
         except Exception: pass
 
@@ -1222,10 +1262,17 @@ def handle_incoming(raw_str, sender_ip=None):
 
     if payload.get("role") == "teacher" and payload.get("type") in ("class_registry", "peer_cmd"):
         if payload.get("computer") == TEACHER_COMP or not SCHOOL_SYMBOL or str(payload.get("school_symbol")) != str(SCHOOL_SYMBOL): return
-        if sender_ip and sender_ip != MY_TEACHER_IP: peer_teachers[sender_ip] = time.time()
+        pip = sender_ip or str(payload.get("ip") or "")        # גם מהענן: המורה מצרפת את הכתובת שלה ברשת
+        if pip and pip != MY_TEACHER_IP and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", pip): peer_teachers[pip] = time.time()
         if payload.get("type") == "peer_cmd":
             c = payload.get("cmd")
             if isinstance(c, dict) and c.get("command") and c.get("command") != "TEACHER_SCREEN_FRAME": _remember_cmd(c)
+            return
+        if payload.get("type") == "peer_tel":       # דיווח של תלמיד שמורה אחרת קיבלה – כך כל המורות רואות את כל התלמידים ואת השיוכים שלהם
+            t = payload.get("tel")
+            if isinstance(t, dict) and t.get("type") == "telemetry" and t.get("computer"):
+                t["_via_peer"] = True
+                handle_incoming(json.dumps(t, ensure_ascii=False), None)
             return
     if payload.get("type") == "class_registry":     # כיתות שמורה אחר בבית הספר פתח / מחק
         if SCHOOL_SYMBOL and str(payload.get("school_symbol")) == str(SCHOOL_SYMBOL) and payload.get("computer") != TEACHER_COMP and isinstance(payload.get("creg"), dict):
@@ -1253,6 +1300,12 @@ def handle_incoming(raw_str, sender_ip=None):
         st_nm = payload.get("student_name") or comp
         prev = active_students.get(comp, {})
         new_thumb = payload.get("thumb_b64", "") or prev.get("thumb_b64", "")
+        diag = {k: prev[k] for k in ("rx", "rx_seen", "skew") if k in prev}
+        via_peer = bool(payload.pop("_via_peer", False))
+        if sender_ip or via_peer:                    # ברשת המקומית: הדיווח טרי – אפשר לבדוק שעון ופקודות שהגיעו
+            try: diag["skew"] = float(payload.get("ts")) - time.time()
+            except Exception: pass
+            if isinstance(payload.get("rx"), list): diag["rx"] = [str(x) for x in payload["rx"]][-8:]; diag["rx_seen"] = time.time()
         active_students[comp] = {
             "version": payload.get("version", "0"), "classes": apply_pending_cls(comp, payload.get("classes", [])),
             "net_type": payload.get("net_type", "קווי"),
@@ -1264,10 +1317,14 @@ def handle_incoming(raw_str, sender_ip=None):
             "battery": payload.get("battery", 100),
             "active_window": payload.get("active_window", "שולחן עבודה"),
             "is_locked": payload.get("is_locked", False), "exam_mode": payload.get("exam_mode", False),
-            "thumb_b64": new_thumb, "last_seen": time.time(), "kid": str(payload.get("kid", "") or "")
+            "thumb_b64": new_thumb, "last_seen": time.time(), "kid": str(payload.get("kid", "") or ""),
+            "lic_valid": payload.get("lic_valid"), **diag
         }
         try: note_seat(comp, payload)
         except Exception: pass
+        if sender_ip and not via_peer:
+            try: forward_tel_to_peers(comp, payload)
+            except Exception: pass
         if sender_ip:
             try: share_key_lan(comp, sender_ip, str(payload.get("kid", "") or ""))
             except Exception: pass
@@ -1303,7 +1360,13 @@ def udp_listener():
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("0.0.0.0", UDP_TEACHER_PORT))
         while True:
             d, a = s.recvfrom(65500)
-            try: handle_incoming(d.decode("utf-8"), a[0])
+            try:
+                txt = d.decode("utf-8")
+                handle_incoming(txt, a[0])
+                # עונים לתלמיד לכתובת ולפורט שמהם שלח: תשובה עוברת את חומת האש שלו גם כשאי אפשר לפנות אליו ישירות
+                if txt[:300].find('"telemetry"') >= 0 and txt[:300].find('"role": "student"') >= 0:
+                    rep = reply_for_student(txt).encode("utf-8")
+                    if len(rep) < 60000: s.sendto(rep, a)
             except Exception: pass
     except Exception: pass
 
@@ -2115,7 +2178,7 @@ def build_dashboard():
         inf = active_students.get(comp, {})
         cur = _student_classes(comp)
         cls_txt = "\n".join(f"  • {x}" + ("" if x in classes_list else "  (לא שלי)") for x in cur) or "  לא משויך לאף כיתה"
-        messagebox.showinfo("פרטי תלמיד", f"שם: {inf.get('student_name') or comp}\nמחשב: {comp}\nכתובת: {inf.get('lan_ip', '')} ({inf.get('net_type', '')})\nגרסת סוכן: {inf.get('version', '')}\nרישיון: {'יש מושב' if comp in licensed_set() else 'אין מושב'}\n\nכיתות:\n{cls_txt}")
+        messagebox.showinfo("פרטי תלמיד", f"שם: {inf.get('student_name') or comp}\nמחשב: {comp}\nכתובת: {inf.get('lan_ip', '')} ({inf.get('net_type', '')})\nגרסת סוכן: {inf.get('version', '')}\nרישיון: {'יש מושב' if comp in licensed_set() else 'אין מושב'}\nמצב קבלת פקודות: {student_issue(comp, inf) or 'תקין'}\n\nכיתות:\n{cls_txt}")
 
     def bulk_assign(comps, cls):
         """שיוך מספר מחשבים לכיתות – פקודה אחת לכל כיתה (רק מחשבים עם מושב)."""
@@ -2612,12 +2675,13 @@ def build_dashboard():
             net_ic = "📶" if "Wi-Fi" in net_v else "🔌"
             if not is_on: state_s = "⚫ לא מחובר"
             elif c not in lic_set: state_s = "⛔ אין רישיון"
+            elif student_issue(c, inf): state_s = student_issue(c, inf)
             elif inf.get("is_locked"): state_s = "🔒 נעול"
             elif inf.get("exam_mode"): state_s = "🛡️ מבחן"
             else: state_s = "🟢 פתוח"
             vals = ("☑" if c in checked_computers else "☐", f"{inf.get('student_name') or c}{lk_s}{hlp_s}", c, inf.get("lan_ip", ""), f"{net_ic} {net_v}", f"🔋 {bat_v}%", ",".join(inf.get("classes", [])), inf.get("active_window", ""), state_s)
             if is_hlp: row_tags = ("help_row",)
-            elif not is_on or c not in lic_set: row_tags = ("off_row",)
+            elif not is_on or c not in lic_set or student_issue(c, inf): row_tags = ("off_row",)
             elif inf.get("is_locked"): row_tags = ("locked_row",)
             elif inf.get("exam_mode"): row_tags = ("exam_row",)
             else: row_tags = ()
