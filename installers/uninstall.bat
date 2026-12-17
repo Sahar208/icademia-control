@@ -13,6 +13,9 @@ if not "%PIN%"=="0000" (
     exit /b
 )
 schtasks /delete /tn "iCademiaWatchdog" /f >nul 2>&1
+powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'icad_upd_' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" >nul 2>&1
+taskkill /f /im StudentAgent.exe >nul 2>&1
+timeout /t 1 >nul
 taskkill /f /im StudentAgent.exe >nul 2>&1
 reg delete "HKLM\Software\Microsoft\Windows\CurrentVersion\Run" /v "iCademiaStudentAgent" /f >nul 2>&1
 reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "iCademiaStudentAgent" /f >nul 2>&1
