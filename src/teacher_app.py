@@ -666,6 +666,23 @@ def _remember_cmd(payload):
         recent_cmds.append((now, payload))
         while recent_cmds and (now - recent_cmds[0][0] > RECENT_CMD_SECS or len(recent_cmds) > 80): recent_cmds.pop(0)
 
+peer_teachers = {}         # כתובת מורה אחר בבית הספר (באותה רשת) -> מתי נשמע לאחרונה
+
+def live_peer_teachers():
+    now = time.time()
+    return [ip for ip, t in list(peer_teachers.items()) if now - t < 300]
+
+def relay_to_peers(payload):
+    """פקודה שלי נשלחת גם למורים האחרים ברשת: הם מצרפים אותה לתשובות שלהם לתלמידים.
+    כך תלמיד שמדבר רק עם מורה אחת (חומת אש) מקבל גם את הפקודות של המורה השנייה."""
+    peers = live_peer_teachers()
+    if not peers: return
+    raw = json.dumps({"type": "peer_cmd", "role": "teacher", "computer": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "cmd": payload}, ensure_ascii=False).encode("utf-8")
+    if len(raw) > 60000: return
+    for ip in peers:
+        try: udp_tx.sendto(raw, (ip, UDP_TEACHER_PORT))
+        except Exception: pass
+
 def reply_for_student(data):
     """התשובה לתלמיד שדיווח: הפקודה האחרונה שמיועדת לו, ובשדה more – הפקודות שלפניה (סוכן ישן מתעלם מ-more)."""
     try: comp = json.loads(data).get("computer") if data and data.lstrip().startswith("{") else None
@@ -678,12 +695,19 @@ def reply_for_student(data):
         tg = p.get("targets")
         if isinstance(tg, list) and comp not in tg and "ALL" not in tg: continue
         mine.append(p)
-    if not mine: return last_cmd_json
+    peers = live_peer_teachers()
+    if not mine:
+        if not peers: return last_cmd_json
+        try: top = json.loads(last_cmd_json)
+        except Exception: top = {}
+        top["teachers"] = [MY_TEACHER_IP] + peers
+        return json.dumps(top, ensure_ascii=False)
     mine = mine[-25:]
     # למעלה: הפקודה האחרונה שנשלחה למחשב הזה בשמו (לסוכן ישן שקורא רק אותה); ב-more: כולן לפי הסדר (לסוכן חדש, כפילויות מסוננות)
     named = [p for p in mine if isinstance(p.get("targets"), list) and comp in p.get("targets")]
     top = dict(named[-1] if named else mine[-1])
     if len(mine) > 1: top["more"] = mine
+    if peers: top["teachers"] = [MY_TEACHER_IP] + peers      # התלמיד לומד את כל המורות בכיתה ומדווח לכולן
     return json.dumps(top, ensure_ascii=False)
 
 # שיוכים שנשלחו ועוד לא אושרו ע"י התלמיד: מוצגים כבר עכשיו, ונשלחים שוב עד שהתלמיד מאשר (עד 3 דקות).
@@ -887,6 +911,7 @@ def command_tx_worker():
         if not is_frame:
             last_cmd_json = raw_str
             _remember_cmd(payload)
+            if not lan_only: relay_to_peers(payload)
         raw_bytes = raw_str.encode("utf-8")
         if len(raw_bytes) < 60000:
             for dst in (broadcast_targets() | set(known_student_hosts)):
@@ -1147,15 +1172,15 @@ def class_registry_share_loop():
     """משתף את רישום הכיתות עם שאר המורים: ברשת המקומית כל דקה (ומיד אחרי שינוי), בענן אחרי שינוי ופעם ב-10 דקות."""
     last_cloud = 0.0
     while True:
-        changed = CLASS_REG_SHARE.wait(60); CLASS_REG_SHARE.clear()
+        changed = CLASS_REG_SHARE.wait(30); CLASS_REG_SHARE.clear()
         try:
-            if not SCHOOL_SYMBOL or not class_registry: continue
+            if not SCHOOL_SYMBOL: continue          # נשלח גם בלי כיתות: משמש גם כ"אני כאן" לשאר המורים ברשת
             pkt = class_registry_packet()
             raw = json.dumps(pkt, ensure_ascii=False).encode("utf-8")
             for dst in broadcast_targets():
                 try: udp_tx.sendto(raw, (dst, UDP_TEACHER_PORT))
                 except Exception: pass
-            if changed or time.time() - last_cloud > 600:
+            if class_registry and (changed or time.time() - last_cloud > 600):
                 last_cloud = time.time(); cloud_post("telemetry", pkt)
         except Exception: pass
 
@@ -1195,6 +1220,13 @@ def handle_incoming(raw_str, sender_ip=None):
     if payload.get("school_symbol") and str(payload.get("school_symbol")) != str(SCHOOL_SYMBOL):
         return
 
+    if payload.get("role") == "teacher" and payload.get("type") in ("class_registry", "peer_cmd"):
+        if payload.get("computer") == TEACHER_COMP or not SCHOOL_SYMBOL or str(payload.get("school_symbol")) != str(SCHOOL_SYMBOL): return
+        if sender_ip and sender_ip != MY_TEACHER_IP: peer_teachers[sender_ip] = time.time()
+        if payload.get("type") == "peer_cmd":
+            c = payload.get("cmd")
+            if isinstance(c, dict) and c.get("command") and c.get("command") != "TEACHER_SCREEN_FRAME": _remember_cmd(c)
+            return
     if payload.get("type") == "class_registry":     # כיתות שמורה אחר בבית הספר פתח / מחק
         if SCHOOL_SYMBOL and str(payload.get("school_symbol")) == str(SCHOOL_SYMBOL) and payload.get("computer") != TEACHER_COMP and isinstance(payload.get("creg"), dict):
             merge_class_registry(payload["creg"])
