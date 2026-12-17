@@ -184,16 +184,87 @@ def save_school_classes():
     try: open(_school_cls_file(), "w", encoding="utf-8").write(json.dumps(school_classes_seen, ensure_ascii=False))
     except Exception: pass
 
-def forget_class(name):
-    """מוחק כיתה מהרשימות אצל המורה (שלי + בית הספר)."""
+# ===== רישום כיתות משותף לכל המורים בבית הספר =====
+# כיתה שמורה פותחת מופיעה גם אצל שאר המורים, עוד לפני שמשייכים אליה תלמידים.
+# כל כיתה: [זמן עדכון, נמחקה 0/1]. המורים מחליפים את הרישום ברשת המקומית ובענן, והעדכון האחרון גובר (גם מחיקה).
+class_registry = {}
+CLASS_REG_SHARE = threading.Event()      # שיתוף מיידי אחרי שינוי
+
+def _class_reg_file():
+    return os.path.join(TDATA_DIR, f"class_registry_{SCHOOL_SYMBOL or 'none'}.json")
+
+def load_class_registry():
+    global class_registry
+    d = _load_json(_class_reg_file(), {})
+    class_registry = {str(k): [float(v[0]), int(v[1])] for k, v in d.items() if isinstance(v, list) and len(v) >= 2} if isinstance(d, dict) else {}
+
+def save_class_registry():
+    try: open(_class_reg_file(), "w", encoding="utf-8").write(json.dumps(class_registry, ensure_ascii=False))
+    except Exception: pass
+
+def reg_live_classes():
+    return [n for n, v in list(class_registry.items()) if not v[1]]
+
+def reg_touch(name, deleted=False):
+    """פתיחה/מחיקה של כיתה ברישום המשותף, ושיתוף מיידי עם שאר המורים."""
+    name = " ".join(str(name or "").split())[:30]
+    if not name: return
+    now = time.time()
+    if deleted:
+        k = norm_class(name)
+        for n in [x for x in class_registry if norm_class(x) == k] + [name]: class_registry[n] = [now, 1]
+    else:
+        cur = class_registry.get(name)
+        if cur and not cur[1]: return          # כבר פתוחה
+        class_registry[name] = [now, 0]
+    save_class_registry(); CLASS_REG_SHARE.set()
+
+def _drop_local_class(name):
     k = norm_class(name)
     for c in [x for x in classes_list if norm_class(x) == k]: classes_list.remove(c)
     for c in [x for x in school_classes_seen if norm_class(x) == k]: school_classes_seen.pop(c, None)
+
+def merge_class_registry(reg):
+    """רישום שהגיע ממורה אחר: לכל כיתה גובר העדכון האחרון. מחיקה אצל מורה אחר מוחקת גם כאן."""
+    changed = False
+    for n, v in list(reg.items())[:200]:
+        try: n, ts, d = " ".join(str(n).split())[:30], float(v[0]), 1 if int(v[1]) else 0
+        except Exception: continue
+        if not n or ts > time.time() + 86400: continue
+        cur = class_registry.get(n)
+        if cur is None or ts > cur[0] + 0.5:
+            class_registry[n] = [ts, d]; changed = True
+            if d: _drop_local_class(n)
+    if changed:
+        save_class_registry(); save_classes_list(); save_school_classes()
+    return changed
+
+def class_registry_packet():
+    now = time.time()
+    items = sorted(class_registry.items(), key=lambda kv: -kv[1][0])
+    items = [(n, v) for n, v in items if not v[1] or now - v[0] < 60 * 86400]      # מחיקות ישנות (60 יום) לא נשלחות
+    pkt = {"type": "class_registry", "role": "teacher", "computer": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL,
+           "teacher_name": TEACHER_NAME, "creg": {n: [int(v[0]), v[1]] for n, v in items[:80]}, "ts": now}
+    while len(pkt["creg"]) > 5 and cloud_too_big(pkt):
+        pkt["creg"] = dict(list(pkt["creg"].items())[:len(pkt["creg"]) * 3 // 4])
+    return pkt
+
+def school_class_names():
+    """כל כיתות בית הספר: מה שהתלמידים מדווחים + מה שמורים פתחו (בלי כיתות שנמחקו)."""
+    out = []
+    for c in list(school_classes_seen.keys()) + reg_live_classes():
+        if c not in out: out.append(c)
+    return out
+
+def forget_class(name):
+    """מוחק כיתה מהרשימות אצל המורה (שלי + בית הספר) ומהרישום המשותף – כך שתימחק גם אצל שאר המורים."""
+    _drop_local_class(name)
     save_classes_list(); save_school_classes()
+    reg_touch(name, deleted=True)
 
 def find_school_class(name):
     k = norm_class(name)
-    for c in list(classes_list) + list(school_classes_seen.keys()):
+    for c in list(classes_list) + school_class_names():
         if norm_class(c) == k: return c
     return None
 url_favorites = _load_json(T_FAV_FILE, [
@@ -583,6 +654,96 @@ sticky_help_active = {}
 dismissed_help_tickets = set()
 cmd_tx_queue = queue.Queue()
 last_cmd_json = "{}"
+# פקודות אחרונות (2 דקות): תלמיד שפונה למורה מקבל בתשובה את כל הפקודות שמיועדות לו, לא רק את האחרונה שנשלחה בכיתה.
+# בלי זה, כשהמורה לא מצליח לפנות ישירות למחשב התלמיד (חומת אש), שיוך של כמה תלמידים ברצף "נבלע" – רק האחרון מגיע.
+recent_cmds = []
+recent_cmds_lock = threading.Lock()
+RECENT_CMD_SECS = 120
+
+def _remember_cmd(payload):
+    now = time.time()
+    with recent_cmds_lock:
+        recent_cmds.append((now, payload))
+        while recent_cmds and (now - recent_cmds[0][0] > RECENT_CMD_SECS or len(recent_cmds) > 80): recent_cmds.pop(0)
+
+def reply_for_student(data):
+    """התשובה לתלמיד שדיווח: הפקודה האחרונה שמיועדת לו, ובשדה more – הפקודות שלפניה (סוכן ישן מתעלם מ-more)."""
+    try: comp = json.loads(data).get("computer") if data and data.lstrip().startswith("{") else None
+    except Exception: comp = None
+    if not comp: return last_cmd_json
+    now = time.time()
+    with recent_cmds_lock: items = [p for t, p in recent_cmds if now - t <= RECENT_CMD_SECS]
+    mine = []
+    for p in items:
+        tg = p.get("targets")
+        if isinstance(tg, list) and comp not in tg and "ALL" not in tg: continue
+        mine.append(p)
+    if not mine: return last_cmd_json
+    mine = mine[-25:]
+    # למעלה: הפקודה האחרונה שנשלחה למחשב הזה בשמו (לסוכן ישן שקורא רק אותה); ב-more: כולן לפי הסדר (לסוכן חדש, כפילויות מסוננות)
+    named = [p for p in mine if isinstance(p.get("targets"), list) and comp in p.get("targets")]
+    top = dict(named[-1] if named else mine[-1])
+    if len(mine) > 1: top["more"] = mine
+    return json.dumps(top, ensure_ascii=False)
+
+# שיוכים שנשלחו ועוד לא אושרו ע"י התלמיד: מוצגים כבר עכשיו, ונשלחים שוב עד שהתלמיד מאשר (עד 3 דקות).
+pending_cls = {}           # מחשב -> {מפתח כיתה: [פעולה, שם, זמן שליחה ראשון, זמן שליחה אחרון]}
+pending_lock = threading.Lock()
+PENDING_CLS_SECS = 180
+CLS_CMDS = {"ASSIGN_CLASS": "add", "UNASSIGN_CLASS": "del", "CLEAR_CLASSES": "clear"}
+
+def note_pending_cls(payload):
+    op = CLS_CMDS.get(payload.get("command")); tg = payload.get("targets")
+    if not op or not isinstance(tg, list): return
+    name = str(payload.get("class_name") or ""); now = time.time()
+    with pending_lock:
+        for c in tg:
+            d = pending_cls.setdefault(c, {})
+            if op == "clear": d.clear(); d["*"] = [op, "", now, now]
+            elif name:
+                if op == "add": d.pop("*", None)
+                d[norm_class(name)] = [op, name, now, now]
+
+def apply_pending_cls(comp, classes):
+    """מתאים את רשימת הכיתות שהתלמיד דיווח לשינויים שעוד בדרך – כדי שהשיוך לא "ייעלם" עד שהתלמיד יאשר."""
+    classes = [str(x) for x in (classes or [])]
+    now = time.time()
+    with pending_lock:
+        d = pending_cls.get(comp)
+        if not d: return classes
+        for k, (op, name, t0, _t) in list(d.items()):
+            has = any(norm_class(x) == k for x in classes)
+            done = (op == "add" and has) or (op == "del" and not has) or (op == "clear" and not classes)
+            if done or now - t0 > PENDING_CLS_SECS:
+                d.pop(k, None); continue
+            if op == "add": classes.append(name)
+            elif op == "del": classes = [x for x in classes if norm_class(x) != k]
+            else: classes = []
+        if not d: pending_cls.pop(comp, None)
+    return classes
+
+def pending_resend_loop():
+    """שליחה חוזרת (רק ברשת המקומית) של שיוכים שלא אושרו – כל 8 שניות."""
+    while True:
+        time.sleep(4)
+        now = time.time(); out = []
+        with pending_lock:
+            for comp, d in list(pending_cls.items()):
+                for k, rec in list(d.items()):
+                    op, name, t0, t1 = rec
+                    if now - t0 > PENDING_CLS_SECS: d.pop(k, None); continue
+                    if now - t1 < 8: continue
+                    rec[3] = now
+                    cmd = {"add": "ASSIGN_CLASS", "del": "UNASSIGN_CLASS", "clear": "CLEAR_CLASSES"}[op]
+                    p = {"command": cmd, "targets": [comp]}
+                    if name: p["class_name"] = name
+                    out.append(p)
+                if not d: pending_cls.pop(comp, None)
+        for p in out:
+            p.update({"cmd_id": f"cmd-{int(time.time()*1000)}-{random.randint(0, 99999)}", "ts": time.time(), "school_symbol": SCHOOL_SYMBOL,
+                      "school_name": SCHOOL_NAME, "teacher_ip": MY_TEACHER_IP, "teacher_host": TEACHER_COMP, "_lan_only": True})
+            try: cmd_tx_queue.put_nowait(p)
+            except Exception: pass
 host_ok, host_fail = {}, {}
 scan_info = {"msg": "מתחיל סריקה…", "targets": 0, "cursor": 0}
 discover_now = threading.Event()
@@ -698,7 +859,7 @@ def start_teacher_tcp_server():
                 if isinstance(req, dict) and req.get("command") == "FETCH_UPDATE":
                     serve_fetch_update(c_sock, req); return
             if data: handle_incoming(data, c_ip)
-            c_sock.sendall(last_cmd_json.encode("utf-8"))
+            c_sock.sendall(reply_for_student(data).encode("utf-8"))
         except Exception: pass
         finally:
             try: c_sock.close()
@@ -720,10 +881,12 @@ def command_tx_worker():
     global last_cmd_json
     while True:
         payload = cmd_tx_queue.get()
+        lan_only = bool(payload.pop("_lan_only", False))
         raw_str = json.dumps(payload, ensure_ascii=False)
         is_frame = payload.get("command") == "TEACHER_SCREEN_FRAME"
         if not is_frame:
             last_cmd_json = raw_str
+            _remember_cmd(payload)
         raw_bytes = raw_str.encode("utf-8")
         if len(raw_bytes) < 60000:
             for dst in (broadcast_targets() | set(known_student_hosts)):
@@ -731,7 +894,7 @@ def command_tx_worker():
                 except Exception: pass
         for shost in list(known_student_hosts):
             push_pool.submit(_push_tcp, shost, raw_bytes)
-        if not is_frame:
+        if not is_frame and not lan_only:
             push_pool.submit(cloud_post, "commands", payload)
 
 def broadcast_cmd(payload, bypass_license=False):
@@ -758,6 +921,7 @@ def broadcast_cmd(payload, bypass_license=False):
     payload["school_name"] = SCHOOL_NAME
     payload["teacher_ip"] = MY_TEACHER_IP
     payload["teacher_host"] = TEACHER_COMP
+    note_pending_cls(payload)
     try: cmd_tx_queue.put_nowait(payload)
     except Exception: pass
     return True
@@ -967,7 +1131,7 @@ def teacher_heartbeat_loop():
             pkt["tstate"] = teacher_state()
             pkt.update({"st_locked": sum(1 for i in _on if i.get("is_locked")), "st_exam": sum(1 for i in _on if i.get("exam_mode")),
                         "st_help": sum(1 for i in _on if i.get("help_requested")), "cur_class": str(CURRENT_CLASS[0] or "")[:30],
-                        "classes": sorted({str(c)[:24] for c in list(school_classes_seen) + list(classes_list or []) if str(c).strip()})[:60]})
+                        "classes": sorted({str(c)[:24] for c in school_class_names() + list(classes_list or []) if str(c).strip()})[:60]})
             # הודעת ענן מעל 4KB הופכת לקובץ מצורף שלא נקרא: מקצרים (רשימת המושבים המלאה נשלחת גם בחבילות "seats")
             if cloud_too_big(pkt): pkt["classes"] = pkt["classes"][:15]
             if cloud_too_big(pkt):
@@ -978,6 +1142,22 @@ def teacher_heartbeat_loop():
             cloud_post("telemetry", pkt)
         except Exception: pass
         time.sleep(60.0)       # דיווח לאדמין פעם בדקה – העבודה בכיתה ברשת המקומית לא תלויה בזה
+
+def class_registry_share_loop():
+    """משתף את רישום הכיתות עם שאר המורים: ברשת המקומית כל דקה (ומיד אחרי שינוי), בענן אחרי שינוי ופעם ב-10 דקות."""
+    last_cloud = 0.0
+    while True:
+        changed = CLASS_REG_SHARE.wait(60); CLASS_REG_SHARE.clear()
+        try:
+            if not SCHOOL_SYMBOL or not class_registry: continue
+            pkt = class_registry_packet()
+            raw = json.dumps(pkt, ensure_ascii=False).encode("utf-8")
+            for dst in broadcast_targets():
+                try: udp_tx.sendto(raw, (dst, UDP_TEACHER_PORT))
+                except Exception: pass
+            if changed or time.time() - last_cloud > 600:
+                last_cloud = time.time(); cloud_post("telemetry", pkt)
+        except Exception: pass
 
 def capture_teacher_screen_b64():
     if not HAS_PIL: return ""
@@ -1015,6 +1195,11 @@ def handle_incoming(raw_str, sender_ip=None):
     if payload.get("school_symbol") and str(payload.get("school_symbol")) != str(SCHOOL_SYMBOL):
         return
 
+    if payload.get("type") == "class_registry":     # כיתות שמורה אחר בבית הספר פתח / מחק
+        if SCHOOL_SYMBOL and str(payload.get("school_symbol")) == str(SCHOOL_SYMBOL) and payload.get("computer") != TEACHER_COMP and isinstance(payload.get("creg"), dict):
+            merge_class_registry(payload["creg"])
+        return
+
     ptype, comp = payload.get("type"), payload.get("computer")
     if not comp or payload.get("role") == "teacher": return
 
@@ -1037,7 +1222,7 @@ def handle_incoming(raw_str, sender_ip=None):
         prev = active_students.get(comp, {})
         new_thumb = payload.get("thumb_b64", "") or prev.get("thumb_b64", "")
         active_students[comp] = {
-            "version": payload.get("version", "0"), "classes": payload.get("classes", []),
+            "version": payload.get("version", "0"), "classes": apply_pending_cls(comp, payload.get("classes", [])),
             "net_type": payload.get("net_type", "קווי"),
             "lan_ip": payload.get("lan_ip") or sender_ip or prev.get("lan_ip", ""),
             "student_name": st_nm,
@@ -1502,7 +1687,7 @@ ep = tk.Entry(login_f, show="*", font=("Segoe UI", 13), justify="center", width=
 def build_dashboard():
     app.configure(bg=C["bg"])
     load_school_classes()
-    class_var = tk.StringVar(value=(classes_list[0] if classes_list else (sorted(school_classes_seen)[0] if school_classes_seen else "")))
+    class_var = tk.StringVar(value=(classes_list[0] if classes_list else (sorted(school_class_names())[0] if school_class_names() else "")))
     CURRENT_CLASS[0] = class_var.get()
     class_var.trace_add("write", lambda *a: CURRENT_CLASS.__setitem__(0, class_var.get()))
     show_unassigned_var = tk.BooleanVar(value=True)
@@ -1593,13 +1778,14 @@ def build_dashboard():
 
     def all_class_choices():
         update_school_classes()
-        others = sorted(c for c in school_classes_seen if c not in classes_list)
+        others = sorted(c for c in school_class_names() if c not in classes_list)
         return list(classes_list) + others
 
     def refresh_class_choices():
         cb.config(values=all_class_choices())
 
     def join_school_class(name):
+        if name: reg_touch(name)            # הכיתה מופיעה גם אצל שאר המורים בבית הספר
         if name and name not in classes_list:
             classes_list.append(name); save_classes_list()
         refresh_class_choices(); class_var.set(name)
@@ -1871,6 +2057,7 @@ def build_dashboard():
         if not cl:
             messagebox.showinfo("בחר כיתה", "בחר כיתה מהרשימה או צור כיתה חדשה (➕ כיתה) קודם."); return
         if not broadcast_cmd({"command": "ASSIGN_CLASS", "targets": [comp], "class_name": cl}): return
+        reg_touch(cl)
         lst = active_students.get(comp, {}).setdefault("classes", []) if comp in active_students else None
         if lst is not None and cl not in lst: lst.append(cl)
 
@@ -1907,6 +2094,7 @@ def build_dashboard():
         if not ok:
             messagebox.showwarning("אין מושב", "לאף אחד מהמחשבים שנבחרו אין מושב ברישיון – לא ניתן לשייך אותם."); return 0
         for cl in cls:
+            reg_touch(cl)
             broadcast_cmd({"command": "ASSIGN_CLASS", "targets": list(ok), "class_name": cl})
             for c in ok:
                 lst = active_students.get(c, {}).setdefault("classes", []) if c in active_students else None
@@ -1957,7 +2145,7 @@ def build_dashboard():
         def _fill_classes():
             sel = set(cls_lb.get(i) for i in cls_lb.curselection())
             update_school_classes()
-            names = list(classes_list) + sorted(c for c in school_classes_seen if c not in classes_list)
+            names = list(classes_list) + sorted(c for c in school_class_names() if c not in classes_list)
             for inf in list(active_students.values()):
                 for x in (inf.get("classes") or []):
                     if x and x not in names: names.append(x)
@@ -2088,6 +2276,7 @@ def build_dashboard():
             cls = _need_cls()
             if not cls: return
             for c in cls:
+                reg_touch(c)
                 if c not in classes_list: classes_list.append(c)
             save_classes_list(); refresh_class_choices(); _refresh_all(f"⭐ נוספו לכיתות שלי: {', '.join(cls)}")
         def act_select_class_members():
@@ -2296,7 +2485,7 @@ def build_dashboard():
         for cl in classes_list:
             if cl in cur: ctx_assign_menu.add_command(label=f"✔ {cl}", state="disabled")
             else: ctx_assign_menu.add_command(label=cl, command=lambda x=cl: assign_student_class(comp, x))
-        others = sorted(c for c in school_classes_seen if c not in classes_list)
+        others = sorted(c for c in school_class_names() if c not in classes_list)
         if others:
             ctx_assign_menu.add_separator()
             ctx_assign_menu.add_command(label="כיתות אחרות בבית הספר:", state="disabled")
@@ -2517,11 +2706,18 @@ def do_login(e=None):
         try: open(os.path.join(TDATA_DIR, "last_school.json"), "w", encoding="utf-8").write(json.dumps({"name": SCHOOL_NAME, "symbol": SCHOOL_SYMBOL, "teacher": TEACHER_NAME}, ensure_ascii=False))
         except Exception: pass
         load_seats(); ensure_teacher_seat()
+        load_class_registry()
+        _seed = [c for c in classes_list if c not in class_registry]       # הכיתות שכבר פתחתי – משותפות מעכשיו עם שאר המורים
+        for c in _seed: class_registry[c] = [time.time(), 0]
+        if _seed: save_class_registry()
+        CLASS_REG_SHARE.set()
         threading.Thread(target=lic_poll_loop, daemon=True).start()
         threading.Thread(target=update_loop, daemon=True).start()
         threading.Thread(target=teacher_heartbeat_loop, daemon=True).start()
         threading.Thread(target=veyon_mesh_discovery_loop, daemon=True).start()
         threading.Thread(target=cloud_telemetry_poll_loop, daemon=True).start()
+        threading.Thread(target=class_registry_share_loop, daemon=True).start()
+        threading.Thread(target=pending_resend_loop, daemon=True).start()
         login_f.destroy(); build_dashboard()
     else: messagebox.showerror("שגיאה", "סיסמה שגויה")
 

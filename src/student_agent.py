@@ -532,6 +532,24 @@ def _norm_cls(n):
     if t.startswith("כיתה"): t = t[4:]
     return "".join(ch for ch in t if ch not in " \t'\"׳״-_").lower()
 
+_cls_cmd_ts = {}     # (מורה, כיתה) -> זמן הפקודה האחרונה שבוצעה. פקודה ישנה מאותו מורה שמגיעה באיחור (מהענן) לא דורסת חדשה
+
+def _cls_cmd_fresh(payload):
+    try: t = float(payload.get("ts") or 0)
+    except Exception: t = 0.0
+    if not t: return True
+    th = str(payload.get("teacher_host") or payload.get("teacher_ip") or "")
+    mine = {k: v for k, v in _cls_cmd_ts.items() if k[0] == th}
+    if payload.get("command") == "CLEAR_CLASSES":
+        if mine and t < max(mine.values()): return False
+        for k in mine: _cls_cmd_ts.pop(k, None)
+        _cls_cmd_ts[(th, "*")] = t; return True
+    k = (th, _norm_cls(payload.get("class_name")))
+    if t < max(mine.get(k, 0.0), mine.get((th, "*"), 0.0)): return False
+    _cls_cmd_ts[k] = t
+    if len(_cls_cmd_ts) > 500: _cls_cmd_ts.clear()
+    return True
+
 def _remove_classes(name=None):
     """name=None מסיר את כל השיוכים. השוואה סלחנית (רווחים, 'כיתה', גרשיים)."""
     if name is None: keep = []
@@ -617,6 +635,15 @@ def handle_incoming(raw_str, sender_ip=None):
     try: payload = json.loads(raw_str)
     except Exception: return
     if not isinstance(payload, dict): return
+
+    # תשובת המורה יכולה להכיל כמה פקודות (more = הפקודות שלפני האחרונה) – מבצעים לפי הסדר, כפילויות מסוננות לפי cmd_id
+    more = payload.pop("more", None)
+    if isinstance(more, list):
+        for it in more[:40]:
+            if isinstance(it, dict) and it.get("command"):
+                it.pop("more", None)
+                try: handle_incoming(json.dumps(it, ensure_ascii=False), sender_ip)
+                except Exception: pass
 
     # מורים נלמדים רק מהודעות שנראות כמו הודעת מורה (לא מכל מי שנוקש על הפורט)
     if payload.get("teacher_ip") or payload.get("command"):
@@ -704,7 +731,9 @@ def handle_incoming(raw_str, sender_ip=None):
 
     cid = payload.get("cmd_id")
     # מניעת "הפעלה חוזרת" של פקודה ישנה (למשל LOCK שנשארה בתשובת המורה)
-    if cid and payload.get("ts") and abs(time.time() - float(payload.get("ts"))) > 300:
+    # שיוך/הסרה מכיתה בטוחים גם באיחור (מגיעים מהענן אחרי עד 15 דקות) – מקבלים עד שעה
+    max_age = 3600 if payload.get("command") in ("ASSIGN_CLASS", "UNASSIGN_CLASS", "CLEAR_CLASSES") else 300
+    if cid and payload.get("ts") and abs(time.time() - float(payload.get("ts"))) > max_age:
         return
     if cid and payload.get("command") != "TEACHER_SCREEN_FRAME":
         with cmd_lock:
@@ -718,7 +747,8 @@ def handle_incoming(raw_str, sender_ip=None):
 
     # הסרת שיוך לכיתה לא דורשת רישיון/מושב – כדי שתמיד אפשר יהיה לנקות כיתות ישנות או של מורים אחרים
     if cmd in ("UNASSIGN_CLASS", "CLEAR_CLASSES"):
-        _remove_classes(None if cmd == "CLEAR_CLASSES" else payload.get("class_name"))
+        if _cls_cmd_fresh(payload): _remove_classes(None if cmd == "CLEAR_CLASSES" else payload.get("class_name"))
+        else: send_instant_status_ping()
         return
 
     if not is_license_valid():
@@ -756,6 +786,7 @@ def handle_incoming(raw_str, sender_ip=None):
     elif cmd == "DISMISS_PAIRING": cmd_queue.put(("DISMISS_PAIRING", None))
     elif cmd == "ASSIGN_CLASS":
         nc = payload.get("class_name")
+        if not _cls_cmd_fresh(payload): nc = None
         if nc and nc not in assigned_classes:
             assigned_classes.append(nc)
             open(CLASSES_FILE, "w", encoding="utf-8").write(json.dumps(assigned_classes, ensure_ascii=False))
