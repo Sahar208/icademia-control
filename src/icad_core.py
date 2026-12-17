@@ -466,7 +466,10 @@ if not errorlevel 1 goto done
 set /a TRIES+=1
 taskkill /f /im "%~nx2" >nul 2>&1
 if %TRIES% lss 45 goto retry
-echo [%date% %time%] FAILED to replace target after %TRIES% tries >> "%LOG%"
+echo [%date% %time%] FAILED to replace target after %TRIES% tries - starting the existing exe again >> "%LOG%"
+rem never leave the app dead: the loop above killed it, so bring back whatever exe is there
+start "" /d "%~dp2" "%TARGET%"
+del /f /q "%~f0" >nul 2>&1
 exit /b 1
 :done
 echo [%date% %time%] replaced OK, waiting for old temp dir cleanup >> "%LOG%"

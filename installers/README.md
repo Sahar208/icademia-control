@@ -1,0 +1,54 @@
+# Installers
+
+`install_silent.bat` and `install_teacher.bat` run an embedded PowerShell script (`-EncodedCommand`, UTF-16LE base64) so quoting survives cmd. Readable copies are below. To change one, edit it here, then re-encode:
+
+```
+python3 -c "import sys,base64;print(base64.b64encode(open(sys.argv[1]).read().encode('utf-16-le')).decode())" script.ps1
+```
+
+Reinstalling over a running copy works like uninstall.bat followed by a fresh install: the watchdog task goes first, leftover `icad_upd_*.bat` update scripts are stopped (they keep killing the app for minutes), the app is killed until it is really gone, and the student data folder is emptied except the student's name and classes. The new exe is copied with retries and checked byte-for-byte; if it can't be replaced, or the agent doesn't start, the installer says so instead of finishing silently.
+
+## Student (install_silent.bat)
+
+```powershell
+$ErrorActionPreference='SilentlyContinue'
+$dir = Join-Path $env:PUBLIC 'iCademiaAgent'
+# 1) watchdog first, so it cannot bring the old agent back while we work
+Get-ScheduledTask | Where-Object { $_.TaskName -match 'iCademia|StudentAgent' } | Unregister-ScheduledTask -Confirm:$false
+schtasks /delete /tn iCademiaWatchdog /f 2>&1 | Out-Null
+# 2) leftover update scripts (they keep killing StudentAgent.exe for minutes), watchdog scripts, then the agent itself until it is really gone
+for($i=0; $i -lt 20; $i++){
+  Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(cmd|wscript|cscript)\.exe$' -and $_.CommandLine -match 'icad_upd_|iCademiaAgent\\watchdog' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+  $p = Get-Process | Where-Object { $_.Name -match '^(StudentAgent|iCademia)' }
+  if(-not $p){ break }
+  $p | Stop-Process -Force
+  Start-Sleep -Milliseconds 500
+}
+# 3) startup entries of every user
+$runKeys = @('HKLM:\Software\Microsoft\Windows\CurrentVersion\Run','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run')
+foreach($h in Get-ChildItem Registry::HKEY_USERS){ $runKeys += ('Registry::' + $h.Name + '\Software\Microsoft\Windows\CurrentVersion\Run') }
+foreach($k in $runKeys){ if(Test-Path $k){ $p = Get-ItemProperty $k; foreach($n in $p.PSObject.Properties.Name){ if($n -match 'iCademia|StudentAgent|icad'){ Remove-ItemProperty -Path $k -Name $n } } } }
+$su = @("$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup")
+foreach($u in Get-ChildItem 'C:\Users'){ $su += (Join-Path $u.FullName 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup') }
+foreach($d in $su){ if(Test-Path $d){ Get-ChildItem $d | Where-Object { $_.Name -match 'iCademia|StudentAgent' } | Remove-Item -Force } }
+# 4) same clean slate as uninstall.bat, but keep the student's name and classes
+$keep = @('assigned_classes.json','student_name.txt','name_locked.txt','teacher_ip.txt','pill_hidden.txt','pill_collapsed.txt')
+if(Test-Path $dir){ Get-ChildItem $dir -Force | Where-Object { $keep -notcontains $_.Name } | Remove-Item -Recurse -Force }
+```
+
+## Teacher (install_teacher.bat)
+
+```powershell
+$ErrorActionPreference='SilentlyContinue'
+Get-ScheduledTask | Where-Object { $_.TaskName -match 'iCademiaTeacher|TeacherApp' } | Unregister-ScheduledTask -Confirm:$false
+for($i=0; $i -lt 20; $i++){
+  Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^cmd\.exe$' -and $_.CommandLine -match 'icad_upd_' -and $_.CommandLine -match 'TeacherApp' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+  $p = Get-Process | Where-Object { $_.Name -match '^TeacherApp' }
+  if(-not $p){ break }
+  $p | Stop-Process -Force
+  Start-Sleep -Milliseconds 500
+}
+$runKeys = @('HKLM:\Software\Microsoft\Windows\CurrentVersion\Run','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run')
+foreach($h in Get-ChildItem Registry::HKEY_USERS){ $runKeys += ('Registry::' + $h.Name + '\Software\Microsoft\Windows\CurrentVersion\Run') }
+foreach($k in $runKeys){ if(Test-Path $k){ $p = Get-ItemProperty $k; foreach($n in $p.PSObject.Properties.Name){ if($n -match 'iCademiaTeacher|TeacherApp'){ Remove-ItemProperty -Path $k -Name $n } } } }
+```
