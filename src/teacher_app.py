@@ -45,6 +45,22 @@ def mkbtn(parent, text, bg, fg, cmd, font=("Segoe UI", 9, "bold"), padx=8, pady=
     b.bind("<Leave>", lambda e: b.config(bg=bg))
     return b
 
+_TEXT_INPUT_CLASSES = ("Entry", "TEntry", "Text", "TCombobox", "Spinbox", "TSpinbox")
+
+def _is_ctrl_a(e):
+    # גם במקלדת עברית: Ctrl+ש. ב-Windows keycode 65 = המקש A בכל שפה
+    return e.keysym in ("a", "A", "hebrew_shin") or (sys.platform == "win32" and getattr(e, "keycode", 0) == 65)
+
+def bind_select_all(win, fn):
+    """Ctrl+A בחלון = סימון הכל. בשדה טקסט Ctrl+A נשאר 'בחר את כל הטקסט'. fn(widget) מחזיר False כדי לוותר."""
+    def _h(e):
+        if not _is_ctrl_a(e): return None
+        w = e.widget
+        if isinstance(w, str) or w.winfo_class() in _TEXT_INPUT_CLASSES: return None
+        if fn(w) is False: return None
+        return "break"
+    win.bind("<Control-KeyPress>", _h, add="+")
+
 def chip(parent, text, bg=None, fg="#e2e8f0"):
     return tk.Label(parent, text=text, bg=bg or C["dark2"], fg=fg, font=("Segoe UI", 9, "bold"), padx=9, pady=3)
 
@@ -1785,7 +1801,8 @@ def build_dashboard():
     class_var = tk.StringVar(value=(classes_list[0] if classes_list else (sorted(school_class_names())[0] if school_class_names() else "")))
     CURRENT_CLASS[0] = class_var.get()
     class_var.trace_add("write", lambda *a: CURRENT_CLASS.__setitem__(0, class_var.get()))
-    show_unassigned_var = tk.BooleanVar(value=True)
+    VIEW_ALL, VIEW_CLASS_FREE, VIEW_CLASS, VIEW_FREE = "🏫 כל המחשבים", "👥 הכיתה + לא משויכים", "🎯 רק תלמידי הכיתה", "❔ רק לא משויכים"
+    view_var = tk.StringVar(value=VIEW_ALL)
 
     # ----- כותרת כהה עם צ'יפים חיים -----
     hdr = tk.Frame(app, bg=C["dark"], padx=12, pady=7); hdr.pack(fill=tk.X)
@@ -1861,8 +1878,17 @@ def build_dashboard():
                 floating_help_win[0] = None; floating_help_lbl[0] = None
 
     def get_vis():
-        ch = class_var.get(); su = show_unassigned_var.get()
-        return {c: i for c, i in active_students.items() if ch in i.get("classes", []) or su or len(i.get("classes", [])) == 0}
+        v = view_var.get()
+        if v == VIEW_ALL: return dict(active_students)
+        k = norm_class(class_var.get())
+        out = {}
+        for c, i in active_students.items():
+            cl = i.get("classes") or []
+            in_cls = bool(k) and any(norm_class(x) == k for x in cl)
+            free = len(cl) == 0
+            if (v == VIEW_CLASS and in_cls) or (v == VIEW_FREE and free) or (v == VIEW_CLASS_FREE and (in_cls or free)):
+                out[c] = i
+        return out
 
     def get_targets(ov=None):
         lic = licensed_set()
@@ -2111,7 +2137,8 @@ def build_dashboard():
             q = search_var.get().strip().lower()
             for c, (row, hay) in rows.items():
                 if (not q or q in hay.lower()) and (not val or c in lic_now): vars_map[c].set(val)
-        mkbtn(sel_f, "☑️ בחר הכל (בתצוגה)", "#e0f2fe", "#0369a1", lambda: _select_visible(True), font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=3)
+        bind_select_all(dlg, lambda _w: _select_visible(True))
+        mkbtn(sel_f, "☑️ בחר הכל (Ctrl+A)", "#e0f2fe", "#0369a1", lambda: _select_visible(True), font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=3)
         mkbtn(sel_f, "⬜ נקה הכל (בתצוגה)", "#f1f5f9", "#475569", lambda: _select_visible(False), font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=3)
         def _save_pair():
             for c, v in vars_map.items():
@@ -2286,11 +2313,12 @@ def build_dashboard():
         status_lbl = tk.Label(left, text="", bg="#ffffff", fg="#0f766e", font=("Segoe UI", 9, "bold"), anchor="e"); status_lbl.pack(fill=tk.X, pady=(4, 0))
 
         def _filter_options():
-            return ["כל המחשבים", "לא משויכים לאף כיתה", "עם כיתות שאינן שלי"] + [f"בכיתה: {c}" for c in cls_names]
+            return ["כל המחשבים", "משויכים לכיתה כלשהי", "לא משויכים לאף כיתה", "עם כיתות שאינן שלי"] + [f"בכיתה: {c}" for c in cls_names]
 
         def _match(c, inf):
             f = flt_var.get(); cl = inf.get("classes") or []
             if f == "לא משויכים לאף כיתה" and cl: return False
+            if f == "משויכים לכיתה כלשהי" and not cl: return False
             if f == "עם כיתות שאינן שלי" and not any(x not in classes_list for x in cl): return False
             if f.startswith("בכיתה: ") and f[7:] not in cl: return False
             q = search_var.get().strip().lower()
@@ -2320,7 +2348,12 @@ def build_dashboard():
 
         def _sel_all(): tv.selection_set(tv.get_children())
         def _sel_none(): tv.selection_remove(tv.selection())
-        mkbtn(sel_bar, "☑️ בחר הכל בתצוגה", "#e0f2fe", "#0369a1", _sel_all, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=3)
+        def _ctrl_a(wdg):
+            if wdg is cls_lb:                      # ברשימת הכיתות: בוחר את כל הכיתות
+                cls_lb.selection_set(0, tk.END); return
+            _sel_all(); tv.focus_set()
+        bind_select_all(w, _ctrl_a)
+        mkbtn(sel_bar, "☑️ בחר הכל (Ctrl+A)", "#e0f2fe", "#0369a1", _sel_all, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=3)
         mkbtn(sel_bar, "⬜ נקה בחירה", "#f1f5f9", "#475569", _sel_none, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=3)
         mkbtn(sel_bar, "✔ סמן את המסומנים בלוח הראשי", "#f1f5f9", "#475569", lambda: tv.selection_set([c for c in checked_computers if tv.exists(c)]), font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=3)
 
@@ -2458,7 +2491,16 @@ def build_dashboard():
     mkbtn(top, "➕ כיתה", "#d1fae5", "#065f46", add_new_class_btn, font=("Segoe UI", 8, "bold"), padx=7, pady=2).pack(side=tk.RIGHT, padx=2)
     mkbtn(top, "🗑️", "#ffe4e6", "#9f1239", delete_class_btn, font=("Segoe UI", 8, "bold"), padx=6, pady=2).pack(side=tk.RIGHT, padx=1)
     mkbtn(top, "🏷️ ניהול שיוכים", "#ede9fe", "#5b21b6", open_assign_manager, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=2)
-    tk.Checkbutton(top, text="הצג הכל / לא משויכים", variable=show_unassigned_var, bg="#ffffff", fg="#475569", activebackground="#ffffff", font=("Segoe UI", 8, "bold")).pack(side=tk.RIGHT, padx=4)
+    tk.Label(top, text="הצג:", bg="#ffffff", fg="#475569", font=("Segoe UI", 8, "bold")).pack(side=tk.RIGHT, padx=(6, 1))
+    view_cb = ttk.Combobox(top, textvariable=view_var, values=[VIEW_ALL, VIEW_CLASS, VIEW_CLASS_FREE, VIEW_FREE], state="readonly", width=19, font=("Segoe UI", 9, "bold"))
+    view_cb.pack(side=tk.RIGHT, padx=1)
+    view_count_lbl = tk.Label(top, text="", bg="#ffffff", fg="#64748b", font=("Segoe UI", 8, "bold"))
+    view_count_lbl.pack(side=tk.RIGHT, padx=(1, 4))
+    def _view_changed(*_a):
+        try: _refresh_body()
+        except Exception: pass
+    view_cb.bind("<<ComboboxSelected>>", _view_changed)
+    class_var.trace_add("write", lambda *a: app.after_idle(_view_changed))
     mkbtn(top, "📋+🖥️ משולב", "#e0f2fe", "#0369a1", lambda: set_mode_ui("BOTH"), font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=2)
     mkbtn(top, "🔲 36 מסכים", "#e0e7ff", "#3730a3", lambda: set_mode_ui("MATRIX36"), font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=2)
 
@@ -2525,6 +2567,11 @@ def build_dashboard():
         else:
             for k in vis_keys: checked_computers.add(k)
     tr.heading("Check", text="☑", command=_toggle_all_checks)
+    def _check_all_visible(_w=None):
+        checked_computers.update(get_vis().keys())
+        try: _refresh_body()
+        except Exception: pass
+    bind_select_all(app, _check_all_visible)     # Ctrl+A = סמן את כל המחשבים שבתצוגה
 
     drag_check_target = [True]
     def _on_tree_click(e):
@@ -2662,6 +2709,7 @@ def build_dashboard():
             sn, cp, tx = incoming_chats.get()
             chat_lb.insert(0, f"[{time.strftime('%H:%M:%S')}] {sn} ({cp}): {tx}")
         vis = get_vis()
+        view_count_lbl.config(text=f"({len(vis)} מתוך {len(active_students)})")
         saved = tr.selection()
         ex = set(tr.get_children())
         for o in (ex - set(vis.keys())): tr.delete(o)
