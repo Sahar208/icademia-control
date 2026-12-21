@@ -1802,7 +1802,7 @@ def build_dashboard():
     CURRENT_CLASS[0] = class_var.get()
     class_var.trace_add("write", lambda *a: CURRENT_CLASS.__setitem__(0, class_var.get()))
     VIEW_ALL, VIEW_CLASS_FREE, VIEW_CLASS, VIEW_FREE = "🏫 כל המחשבים", "👥 הכיתה + לא משויכים", "🎯 רק תלמידי הכיתה", "❔ רק לא משויכים"
-    view_var = tk.StringVar(value=VIEW_ALL)
+    view_var = tk.StringVar(value=VIEW_CLASS)   # ברירת מחדל: רק תלמידי הכיתה הנבחרת
 
     # ----- כותרת כהה עם צ'יפים חיים -----
     hdr = tk.Frame(app, bg=C["dark"], padx=12, pady=7); hdr.pack(fill=tk.X)
@@ -1881,6 +1881,7 @@ def build_dashboard():
         v = view_var.get()
         if v == VIEW_ALL: return dict(active_students)
         k = norm_class(class_var.get())
+        if not k and v == VIEW_CLASS: return dict(active_students)   # אין כיתה עדיין: לא להשאיר לוח ריק
         out = {}
         for c, i in active_students.items():
             cl = i.get("classes") or []
