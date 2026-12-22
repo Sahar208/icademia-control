@@ -1069,9 +1069,36 @@ def _poll_rooms(rooms):
     url = core.cloud_poll_url(rooms, "100s")          # בקשה אחת לכל החדרים
     return core.cloud_urlopen(urllib.request.Request(url, headers=PLAIN_HEADERS), timeout=4.5, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines()
 
+def admin_backlog_poll():
+    """בכניסה: הודעות מהאדמין למורים מחצי השעה האחרונה, למקרה שהתוכנה הייתה סגורה כשנשלחו.
+    רק הודעות למורים – פקודה ישנה לתלמידים (כמו שחרור נעילה) לא מבוצעת באיחור."""
+    K = CK.key(); w = int(time.time() // 600)
+    sec = [core.secret_room(K, SCHOOL_SYMBOL, "telemetry", w - b) for b in range(4)] if K else []
+    rooms = sec + [current_cloud_room("telemetry", b) for b in range(4)]
+    body = core.cloud_urlopen(urllib.request.Request(core.cloud_poll_url(rooms, "30m"), headers=PLAIN_HEADERS), timeout=10, context=_ssl_ctx).read()
+    for ln in body.decode("utf-8", errors="ignore").splitlines():
+        if '"ADMIN_CMD"' not in ln and "ICAD_ENC:" not in ln: continue
+        try: ev = json.loads(ln)
+        except Exception: continue
+        msg, room = ev.get("message", "") or "", ev.get("topic", "")
+        if room in sec:
+            if not msg.startswith("ICAD_ENC:"): continue
+            pt, _n = core.open_sealed(K, msg, room)
+            m = pt.decode("utf-8", errors="ignore") if pt else None
+        else:
+            if K: continue                                   # יש מפתח: מהאדמין מתקבל רק מוצפן
+            m = unwrap_cloud_msg(msg)
+        if not m or '"ADMIN_CMD"' not in m: continue
+        try:
+            p = json.loads(m)
+            if p.get("role") == "teachers": handle_admin_cmd(p)
+        except Exception: pass
+
 def cloud_telemetry_poll_loop():
     """תלמידים שמדווחים לענן (למשל כשאינם ברשת של המורה). פעם בדקה, בבקשה אחת – כדי לא לחרוג ממכסת הענן."""
     seen_ids = set()
+    try: admin_backlog_poll()
+    except Exception as e: cloud_state["err"] = str(e)[:90]
     while True:
         K = CK.key()
         sec = secret_rooms("telemetry")
@@ -1105,7 +1132,16 @@ def cloud_telemetry_poll_loop():
         time.sleep(60)
 
 # ---------- פקודות מהאדמין: מגיעות בענן (כל דקה) ומועברות לתלמידים ברשת המקומית ----------
-_admin_seen = set()
+# הודעות שכבר הוצגו נשמרות בקובץ, כדי שהודעה לא תקפוץ שוב אחרי פתיחה מחדש של התוכנה
+ADMIN_SEEN_FILE = os.path.join(TDATA_DIR, "admin_seen.json")
+_admin_seen = set(str(x) for x in (_load_json(ADMIN_SEEN_FILE, []) or [])[-500:] if isinstance(x, (str, int)))
+
+def save_admin_seen():
+    try:
+        tmp = ADMIN_SEEN_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f: json.dump(list(_admin_seen)[-500:], f)
+        os.replace(tmp, ADMIN_SEEN_FILE)
+    except Exception: pass
 
 def show_admin_msg(text):
     try:
@@ -1118,6 +1154,7 @@ def show_admin_msg(text):
 
 def handle_admin_cmd(p):
     if p.get("command") != "ADMIN_CMD" or not core.admin_cmd_ok(p, _admin_seen, SCHOOL_SYMBOL): return
+    save_admin_seen()
     role, act, scope = p.get("role"), p.get("action"), p.get("scope") or {}
     text = str(p.get("text") or "").strip()[:500]
     if role == "teachers":
