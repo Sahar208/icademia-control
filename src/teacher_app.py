@@ -142,7 +142,7 @@ PLAIN_HEADERS = {
 cloud_state = {"rx": 0, "tx_ok": 0.0, "poll_ok": 0.0, "err": ""}
 
 def current_cloud_room(suffix, back=0):
-    return f"ic274_{SCHOOL_SYMBOL}_{suffix}_{int(time.time() // 600) - back}"
+    return f"ic274_{SCHOOL_SYMBOL}_{suffix}_{int(core.cloud_time() // 600) - back}"
 
 def cloud_rooms(suffix):
     return [current_cloud_room(suffix, 0), current_cloud_room(suffix, 1)]
@@ -164,7 +164,7 @@ def unwrap_cloud_msg(txt):
 def secret_rooms(suffix):
     """חדרים סודיים (רק עם מפתח הענן של בית הספר, אחרי אישור המורה באדמין)."""
     K = CK.key()
-    w = int(time.time() // 600)
+    w = int(core.cloud_time() // 600)
     return [core.secret_room(K, SCHOOL_SYMBOL, suffix, w - b) for b in (0, 1)] if K else []
 
 def students_without_key():
@@ -180,7 +180,7 @@ def cloud_post(suffix, payload, public=None):
     try:
         K = CK.key()
         if K:
-            room = core.secret_room(K, SCHOOL_SYMBOL, suffix, int(time.time() // 600))
+            room = core.secret_room(K, SCHOOL_SYMBOL, suffix, int(core.cloud_time() // 600))
             _ntfy_post(room, core.seal(K, json.dumps(payload, ensure_ascii=False).encode("utf-8"), room).encode("ascii"))
         if not K or (public if public is not None else (suffix == "commands" and students_without_key())):
             _ntfy_post(current_cloud_room(suffix), wrap_cloud_msg(payload))

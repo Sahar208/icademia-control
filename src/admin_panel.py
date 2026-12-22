@@ -19,7 +19,7 @@ PLAIN_HEADERS = {
 }
 
 def cloud_room(sym, suffix, back=0):
-    return f"ic274_{sym}_{suffix}_{int(time.time() // 600) - back}"
+    return f"ic274_{sym}_{suffix}_{int(core.cloud_time() // 600) - back}"
 
 def wrap_cloud_msg(payload_dict):
     return ("ICAD_PKT:" + json.dumps(payload_dict, ensure_ascii=False)).encode("utf-8")
