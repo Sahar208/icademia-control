@@ -154,7 +154,7 @@ PLAIN_HEADERS = {
 }
 
 def cloud_room(suffix, back=0):
-    return f"ic274_{SCHOOL_SYMBOL}_{suffix}_{int(time.time() // 600) - back}"
+    return f"ic274_{SCHOOL_SYMBOL}_{suffix}_{int(core.cloud_time() // 600) - back}"
 
 def cloud_rooms(suffix):
     # חלון נוכחי + קודם, כדי שהודעות לא יאבדו בגבול 10 הדקות
@@ -389,7 +389,7 @@ def tx_worker_loop():
             try:
                 K = CK.key()
                 if K:
-                    room = core.secret_room(K, SCHOOL_SYMBOL, "telemetry", int(time.time() // 600))
+                    room = core.secret_room(K, SCHOOL_SYMBOL, "telemetry", int(core.cloud_time() // 600))
                     body = core.seal(K, cloud_body(pkt)[9:], room).encode("ascii")     # cloud_body = "ICAD_PKT:" + JSON, קטן מ-3,900
                 else:
                     room, body = cloud_room("telemetry"), cloud_body(pkt)
@@ -406,7 +406,7 @@ def cloud_command_poll_loop():
     time.sleep(random.random() * 30)       # פיזור: לא כל הכיתה פונה לענן באותה שנייה
     while True:
         K = CK.key()
-        w = int(time.time() // 600)
+        w = int(core.cloud_time() // 600)
         sec = [core.secret_room(K, SCHOOL_SYMBOL, "commands", w - b) for b in (0, 1)] if K else []
         try:
             for ln in _poll_cmd_rooms(sec + cloud_rooms("commands")):

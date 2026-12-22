@@ -5,7 +5,7 @@ icad_core – ליבה משותפת למורה / תלמיד / אדמין
   2. רישיונות חתומים (ICAD1 token) + LicenseManager עם "רישיון ניסיון" מובנה
   3. עדכון אוטומטי: manifest חתום, הורדה עם אימות SHA-256, החלפת exe וחזרה לפעולה
 """
-import base64, datetime, hashlib, json, os, re, secrets, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.request
+import base64, datetime, email.utils, hashlib, json, os, re, secrets, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.request
 
 # =====================================================================
 #  1.  Ed25519
@@ -380,10 +380,31 @@ def vtuple(v):
 def is_url(base):
     return str(base).lower().startswith(("http://", "https://"))
 
+# ----- שעון הענן -----
+# שמות חדרי הענן נגזרים מהשעה. במחשב עם שעון שגוי הדיווחים הגיעו לחדר של שעה אחרת, ולכן האדמין לא ראה אותו.
+# לומדים את השעה הנכונה מכותרת Date של כל תשובה מהרשת, בלי בקשה נוספת ובלי לגעת בשעון של Windows.
+_clock = {"off": 0.0}
+
+def note_server_date(headers):
+    try:
+        dt = email.utils.parsedate_to_datetime(headers.get("Date"))
+        srv = dt.timestamp() + max(0, int(headers.get("Age") or 0))
+        if srv < 1767225600: return                     # לפני 2026: כותרת לא הגיונית
+        off = srv - time.time()
+        _clock["off"] = off if abs(off) > 30 else 0.0   # הפרש קטן הוא רק עיכוב ברשת
+    except Exception:
+        pass
+
+def cloud_time():
+    """השעה הנכונה לחדרי הענן, גם כשהשעון של המחשב שגוי."""
+    return time.time() + _clock["off"]
+
 def read_source(base, name, timeout=15, max_bytes=8 * 1024 * 1024):
     if is_url(base):
         url = base.rstrip("/") + "/" + name + "?_=" + str(int(time.time()))
-        return urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout, context=_ssl).read(max_bytes)
+        with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout, context=_ssl) as r:
+            note_server_date(r.headers)
+            return r.read(max_bytes)
     return open(os.path.join(base, name), "rb").read(max_bytes)
 
 def fetch_manifest(base, pub_hex):
@@ -1040,9 +1061,11 @@ def cloud_urlopen(req, timeout=5, context=None):
     for b in bases:
         try:
             r2 = urllib.request.Request(b + path, data=data, method=method, headers=headers)
-            body = urllib.request.urlopen(r2, timeout=timeout, context=context or _ssl).read()
+            with urllib.request.urlopen(r2, timeout=timeout, context=context or _ssl) as r:
+                body, hdrs = r.read(), r.headers
             if body.lstrip()[:1] == b"<":
                 raise IOError("blocked by network filter")              # דף חסימה של מסנן תוכן
+            note_server_date(hdrs)
             _relay["bad"].pop(b, None)
             return _Body(body)
         except urllib.error.HTTPError as e:
@@ -1105,7 +1128,7 @@ def admin_cmd_ok(p, seen, sym):
     """פקודה טרייה (עד ttl, לכל היותר 30 דקות), של בית הספר הזה, ולא שהתקבלה כבר."""
     i = str(p.get("id") or "")
     if not i or i in seen: return False
-    try: age = time.time() - float(p.get("ts") or 0)
+    try: age = cloud_time() - float(p.get("ts") or 0)
     except Exception: return False
     try: ttl = min(float(p.get("ttl") or 900), 1800)
     except Exception: ttl = 900
