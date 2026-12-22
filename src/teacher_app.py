@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 import tkinter as tk
-from tkinter import ttk, messagebox, simpledialog
+from tkinter import ttk, messagebox, simpledialog, font as tkfont
 import socket, json, threading, time, os, sys, queue, subprocess, base64, io, datetime, ssl, urllib.request, re, ipaddress, errno
 import concurrent.futures
 import random
@@ -60,6 +60,52 @@ def bind_select_all(win, fn):
         if fn(w) is False: return None
         return "break"
     win.bind("<Control-KeyPress>", _h, add="+")
+
+# ---------- פריסת כרטיסי המסכים ----------
+CARD_EXTRA_W = 22      # מה שנוסף לרוחב התמונה בכל כרטיס: מסגרת 3+3, שוליים פנימיים 4+4, רווח בטבלה 4+4
+THUMB_W = 128          # רוחב התמונה שהתלמיד שולח
+MIN_THUMB_W = 100 if HAS_PIL else THUMB_W      # עד כמה מותר להקטין תמונה כדי שכולן ייכנסו (הקטנה דורשת PIL)
+
+def card_layout(mode, n, view_w, view_h, chrome_h, compact):
+    """(עמודות, רוחב תמונה, גובה תמונה) כך שהכרטיסים לא יוצאים מרוחב האזור. chrome_h = גובה הכרטיס בלי התמונה."""
+    if mode != "MATRIX36":
+        w, h = (185, 100) if compact else (215, 118)
+        w = max(60, min(w, view_w - CARD_EXTRA_W))
+        return max(1, min(8, view_w // (w + CARD_EXTRA_W))), w, h
+    def size(cols):
+        w = max(60, view_w // cols - CARD_EXTRA_W)
+        return cols, w, max(56, int(w * 0.5625))
+    most = max(1, view_w // (MIN_THUMB_W + CARD_EXTRA_W))
+    # מתחילים מ-6 עמודות ומוסיפים עד שכל המסכים נכנסים גם לגובה; אם אי אפשר – גוללים למטה
+    for cols in range(min(6, most), most + 1):
+        lay = size(cols)
+        if -(-n // cols) * (lay[2] + chrome_h) <= view_h: return lay
+    return size(max(1, view_w // (THUMB_W + CARD_EXTRA_W)))
+
+def thumb_photo(b64, w, h):
+    """תמונת התלמיד; מוקטנת רק אם הכרטיס קטן ממנה, אחרת מוצגת כמו שהיא."""
+    if HAS_PIL and w < THUMB_W:
+        img = Image.open(io.BytesIO(base64.b64decode(b64)))
+        img.thumbnail((w, h), Image.Resampling.BILINEAR)
+        buf = io.BytesIO(); img.save(buf, format="PNG"); b64 = base64.b64encode(buf.getvalue())
+    return tk.PhotoImage(data=b64)
+
+_fit_cache = {}
+def fit_text(text, font, max_w):
+    """מקצר טקסט עם … כדי ששם ארוך לא ירחיב את הכרטיס."""
+    key = (text, str(font), max_w)
+    if key not in _fit_cache:
+        if len(_fit_cache) > 2000: _fit_cache.clear()
+        out = text
+        if font.measure(text) > max_w:
+            lo, hi = 0, len(text)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if font.measure(text[:mid].rstrip() + "…") <= max_w: lo = mid
+                else: hi = mid - 1
+            out = text[:lo].rstrip() + "…"
+        _fit_cache[key] = out
+    return _fit_cache[key]
 
 def chip(parent, text, bg=None, fg="#e2e8f0"):
     return tk.Label(parent, text=text, bg=bg or C["dark2"], fg=fg, font=("Segoe UI", 9, "bold"), padx=9, pady=3)
@@ -2663,8 +2709,21 @@ def build_dashboard():
     sg_scroll.pack(side=tk.LEFT, fill=tk.Y)
     sg_canvas.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
 
-    sg.bind("<Configure>", lambda e: sg_canvas.configure(scrollregion=sg_canvas.bbox("all")))
-    sg_canvas.bind("<Configure>", lambda e: sg_canvas.itemconfig(sg_win_id, width=e.width))
+    card_fonts = {m: tkfont.Font(root=app, family="Segoe UI", size=sz, weight=wt) for m, sz, wt in (("MATRIX36", 8, "bold"), ("BOTH", 9, "bold"), ("foot", 8, "normal"))}
+    relayout_job = [None]
+    def _sg_region(_e=None):
+        # האזור הנגלל לפחות בגובה החלון, אחרת הגלגלת מזיזה את הכרטיסים אל מחוץ לתצוגה
+        sg_canvas.configure(scrollregion=(0, 0, sg_canvas.winfo_width(), max(sg.winfo_reqheight(), sg_canvas.winfo_height())))
+    def _relayout():
+        relayout_job[0] = None
+        try: _refresh_body()
+        except Exception: pass
+    def _sg_resized(e):
+        sg_canvas.itemconfig(sg_win_id, width=e.width); _sg_region()
+        if relayout_job[0]: app.after_cancel(relayout_job[0])
+        relayout_job[0] = app.after(120, _relayout)      # שינוי גודל חלון: מסדרים מחדש מיד, בלי לחכות לרענון
+    sg.bind("<Configure>", _sg_region)
+    sg_canvas.bind("<Configure>", _sg_resized)
     sg_canvas.bind_all("<MouseWheel>", lambda e: sg_canvas.yview_scroll(int(-1*(e.delta/120)), "units"))
 
     def _toggle_card_check(comp_name):
@@ -2744,24 +2803,21 @@ def build_dashboard():
             except Exception: pass
             del card_widgets[stale_c]
 
-        avail_w = max(640, sg_canvas.winfo_width() - 25)
-        if display_mode == "MATRIX36":
-            cols = 6
-            card_w = max(135, int(avail_w / cols) - 12)
-            card_h = max(68, int(card_w * 0.54))
-        else:
-            card_w = 185 if IS_COMPACT_14 else 215
-            card_h = 100 if IS_COMPACT_14 else 118
-            cols = max(3, min(8, avail_w // (card_w + 14)))
+        lt_font = card_fonts["MATRIX36" if display_mode == "MATRIX36" else "BOTH"]; lf_font = card_fonts["foot"]
+        view_w, view_h = sg_canvas.winfo_width(), sg_canvas.winfo_height()
+        if view_w < 50: view_w, view_h = app.winfo_width() - 60, app.winfo_height() // 2      # לפני שהחלון צויר
+        # גובה כרטיס בלי התמונה: שתי שורות טקסט + פס צבע, שוליים ומסגרת
+        chrome_h = lt_font.metrics("linespace") + lf_font.metrics("linespace") + 37
+        cols, card_w, card_h = card_layout(display_mode, len(vis), view_w, view_h, chrome_h, IS_COMPACT_14)
 
         idx = 0
         for c, inf in sorted(vis.items()):
             if c not in card_widgets:
                 f = tk.Frame(sg, bg="#ffffff", highlightbackground="#cbd5e1", highlightthickness=2, padx=0, pady=0)
                 strip = tk.Frame(f, height=5, bg=C["wired"]); strip.pack(fill=tk.X)
-                lt = tk.Label(f, text="", bg="#ffffff", fg="#1e293b", font=("Segoe UI", 8 if display_mode == "MATRIX36" else 9, "bold")); lt.pack(padx=3, pady=(3, 0))
+                lt = tk.Label(f, text="", bg="#ffffff", fg="#1e293b", font=lt_font); lt.pack(padx=3, pady=(3, 0))
                 cv = tk.Canvas(f, width=card_w, height=card_h, bg="#0f172a", highlightthickness=0); cv.pack(padx=4, pady=2)
-                lf_ = tk.Label(f, text="", bg="#ffffff", fg=C["mute"], font=("Segoe UI", 8)); lf_.pack(padx=3, pady=(0, 3))
+                lf_ = tk.Label(f, text="", bg="#ffffff", fg=C["mute"], font=lf_font); lf_.pack(padx=3, pady=(0, 3))
                 card_widgets[c] = {"f": f, "strip": strip, "lt": lt, "cv": cv, "lf": lf_, "p": None, "key": None}
                 for w_el in (f, strip, lt, cv, lf_):
                     w_el.bind("<Button-1>", lambda e, x=c: _toggle_card_check(x))
@@ -2787,10 +2843,13 @@ def build_dashboard():
             else: strip_col = C["wifi"] if is_wifi else C["wired"]
             w["f"].config(bg=bg_col, highlightbackground=border_col, highlightthickness=3 if (is_hlp or is_chk) else 2)
             w["strip"].config(bg=strip_col)
-            w["lt"].config(text=f"{chk_mark}{hlp_s}{inf.get('student_name') or c}{lk_s}", bg=bg_col, fg="#9a3412" if is_hlp else "#1e293b")
+            w["lt"].config(text=fit_text(f"{chk_mark}{hlp_s}{inf.get('student_name') or c}{lk_s}", lt_font, card_w - 4), bg=bg_col, fg="#9a3412" if is_hlp else "#1e293b")
             bat_v = inf.get("battery", 100)
             bat_col = C["bad"] if bat_v <= 20 else (C["warn"] if bat_v <= 40 else C["mute"])
-            w["lf"].config(text=f"{'📶' if is_wifi else '🔌'} {inf.get('lan_ip','') or net_v}  ·  🔋{bat_v}%" + ("" if is_on else "  ·  ⚫ לא מחובר"), bg=bg_col, fg=bat_col)
+            foot = f"{'📶' if is_wifi else '🔌'} {inf.get('lan_ip','') or net_v}  ·  🔋{bat_v}%" + ("" if is_on else "  ·  ⚫ לא מחובר")
+            if lf_font.measure(foot) > card_w - 4:      # אין מקום להכל – משאירים את העיקר: "לא מחובר" או כתובת מלאה
+                foot = (inf.get("lan_ip", "") or net_v) if is_on else "⚫ לא מחובר"
+            w["lf"].config(text=fit_text(foot, lf_font, card_w - 4), bg=bg_col, fg=bat_col)
             b64 = inf.get("thumb_b64", "")
             has_seat = c in lic_set
             key = (b64, inf.get("is_locked"), inf.get("exam_mode"), is_on, card_w, card_h, has_seat)
@@ -2800,7 +2859,7 @@ def build_dashboard():
                 drawn = False
                 if b64:
                     try:
-                        p = tk.PhotoImage(data=b64)
+                        p = thumb_photo(b64, card_w, card_h)
                         cvs.create_image(card_w//2, card_h//2, image=p); w["p"] = p; drawn = True
                     except Exception: pass
                 if not drawn:
