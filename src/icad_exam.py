@@ -90,6 +90,20 @@ def page_key(url):
             return h, "id:" + m.group(1)
     return h, (path.rstrip("/") or "/")
 
+def unwrap_link(url):
+    """קישורים בטפסים ובמסמכים של גוגל עוברים דרך google.com/url?q=<היעד>. מחזיר את היעד עצמו,
+    כדי שהאישור יחול עליו ולא על דף ההפניה (שממנו אפשר להגיע לכל אתר)."""
+    for _ in range(3):
+        p = urllib.parse.urlparse(url or "")
+        if not (_host(p) == "google.com" and p.path == "/url"):
+            break
+        q = urllib.parse.parse_qs(p.query)
+        dest = (q.get("q") or q.get("url") or [""])[0]
+        if not dest.lower().startswith(("http://", "https://")):
+            break
+        url = dest
+    return url
+
 def extra_domains(extra=""):
     out = set()
     for e in re.split(r"[,\s;]+", extra or ""):
@@ -110,7 +124,7 @@ class PageLock:
         self.anchors = set()
         self.extra = extra_domains(extra)
         self.login = set()
-        self.on_block = None                   # נקרא עם כתובת הקישור שנחסם
+        self.on_block = None                   # נקרא עם כתובת הקישור שנחסם; מחזיר True אם הקישור נפתח בלשונית נפרדת
         self.add_anchor(url)
 
     def add_anchor(self, url):
@@ -297,11 +311,12 @@ class TabLock:
             self._send("Fetch.continueRequest", {"requestId": rid})
         else:
             self.blocked += 1
-            if url.lower().startswith(("http://", "https://")):
-                if self.lock.on_block:
-                    self.lock.on_block(url)
+            opened = False
+            if self.lock.on_block and (p.get("request") or {}).get("method", "GET") == "GET" and url.lower().startswith(("http://", "https://")):
+                opened = self.lock.on_block(url)              # רק קישור; שליחת טופס (POST) לא נפתחת מחדש
             self._send("Fetch.fulfillRequest", {"requestId": rid, "responseCode": 204, "responseHeaders": [], "body": ""})
-            self._send("Runtime.evaluate", {"expression": _TOAST_JS})
+            if not opened:
+                self._send("Runtime.evaluate", {"expression": _TOAST_JS})
 
     def close(self):
         if self.ws:
@@ -548,6 +563,9 @@ class ExamGuard:
         self.tab_locks = {}
         self.main_tab = None
         self.approved = []                     # כתובות שהמורה אישר באמצע המבחן: [url, ...]
+        self.allow_links = False               # המורה בחר לפני השליחה: קישורים שבדף המבחן נפתחים (בלשונית נפרדת)
+        self.on_site = None                    # נקרא כשקישור מדף המבחן נפתח, כדי לעדכן את כפתורי התלמיד
+        self._left_site = 0.0                  # מתי התלמיד חזר מהאתר למבחן (0 = לא היה באתר)
         self.site_lock = None                  # נעילה נפרדת ללשונית של האתר שאושר (לשונית המבחן נשארת נעולה על המבחן)
         self.blocked_url = ""                  # הקישור האחרון שנחסם – מוצע לתלמיד בחלון "בקשת אתר"
         self.site_tab = None                   # הלשונית של האתר שאושר
@@ -570,10 +588,10 @@ class ExamGuard:
             self._restore_policies()
             self._clear_state()
             return False
-        self.start(st.get("url", ""), 0, st.get("allow_extra", ""), st.get("browser", ""), _resume_end=end, _approved=st.get("approved") or [])
+        self.start(st.get("url", ""), 0, st.get("allow_extra", ""), st.get("browser", ""), _resume_end=end, _approved=st.get("approved") or [], allow_links=bool(st.get("allow_links")))
         return True
 
-    def start(self, url, minutes=0, allow_extra="", browser="", _resume_end=None, _approved=()):
+    def start(self, url, minutes=0, allow_extra="", browser="", _resume_end=None, _approved=(), allow_links=False):
         if not url:
             return
         if self.active:
@@ -584,6 +602,8 @@ class ExamGuard:
         self.allow = build_allow(url, allow_extra)
         self.page_lock = PageLock(url, allow_extra)
         self.page_lock.on_block = self._on_block
+        self.allow_links = bool(allow_links)
+        self._left_site = 0.0
         self.blocked_url = ""
         self.approved = [str(u) for u in _approved]
         self.site_lock = None
@@ -646,7 +666,7 @@ class ExamGuard:
         try:
             os.makedirs(self.data_dir, exist_ok=True)
             open(self.state_file, "w", encoding="utf-8").write(json.dumps(
-                {"url": self.url, "end": self.end, "allow_extra": getattr(self, "allow_extra", ""), "browser": getattr(self, "browser", "edge"), "approved": self.approved, "prev": self.prev}, ensure_ascii=False))
+                {"url": self.url, "end": self.end, "allow_extra": getattr(self, "allow_extra", ""), "browser": getattr(self, "browser", "edge"), "approved": self.approved, "allow_links": self.allow_links, "prev": self.prev}, ensure_ascii=False))
         except Exception:
             pass
 
@@ -811,11 +831,18 @@ class ExamGuard:
         else:
             self.site_lock.add_anchor(url)
 
-    def _on_block(self, url):
+    def _on_block(self, url, from_exam=True):
+        """קישור מדף המבחן שלא נפתח במקום. True = הוא נפתח בלשונית נפרדת, והמבחן נשאר פתוח."""
+        url = unwrap_link(url)
         if self.site_lock and self.site_lock.allowed(url):
-            self._goto.put(url)                                      # קישור לאתר שאושר נפתח בלשונית שלו, והמבחן נשאר פתוח
-        else:
-            self.blocked_url = url
+            self._goto.put(url)
+            return True
+        if self.allow_links and from_exam and self.approve_site(url):   # רק הדף שהקישור מוביל אליו; קישורים הלאה ממנו חסומים
+            if self.on_site:
+                self.on_site()
+            return True
+        self.blocked_url = url
+        return False
 
     def approve_site(self, url):
         """מתיר את הדף שהמורה אישר (ואת מה שמתחתיו; כתובת ראשית = כל האתר) ופותח אותו בלשונית נפרדת, כדי שהתשובות במבחן יישארו."""
@@ -851,7 +878,10 @@ class ExamGuard:
                 self._http("/json/activate/" + self.main_tab)
             else:                                                     # לשונית המבחן נסגרה – פותחים אותה שוב
                 self.main_tab = self._open_tab(self.url, self.page_lock)
+            if self._left_site == float("inf"):
+                self._left_site = time.time()
             return
+        self._left_site = float("inf")                                # התלמיד נמצא באתר
         if self.site_tab and self.site_tab[0] in ids:
             if self.site_tab[1] == dest:
                 self._http("/json/activate/" + self.site_tab[0])
@@ -924,7 +954,8 @@ class ExamGuard:
                 pass
         for t in bad:
             if t.get("url", "").lower().startswith(("http://", "https://")) and t.get("id") != site_id:
-                self._on_block(t["url"])                              # קישור שנפתח בלשונית חדשה
+                # קישור שנפתח בלשונית חדשה. אם התלמיד באתר (או רק עכשיו חזר ממנו) – הקישור לא מדף המבחן
+                self._on_block(t["url"], from_exam=time.time() - self._left_site > 2)
             try:
                 urllib.request.urlopen(base + "/json/close/" + str(t.get("id")), timeout=1.0).read()
             except Exception:
