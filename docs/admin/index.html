@@ -648,8 +648,14 @@ async function adminSend(sym, o) {
 const normCls = n => { let t = String(n || "").trim(); if (t.startsWith("כיתה")) t = t.slice(4); return [...t].filter(c => !" \t'\"׳״-_".includes(c)).join("").toLowerCase(); };
 const gradeOf = n => (normCls(n).match(/^\D*/) || [""])[0];
 const schoolClasses = s => Object.keys(s.classes || {}).filter(c => Date.now() - s.classes[c] < 60 * 86400000).sort((a, b) => a.localeCompare(b, "he", { numeric: true }));
+// קישור להודעה: רק http/https. מחזיר "" אם ריק, null אם לא תקין
+function cleanLink(v) {
+  v = String(v || "").trim(); if (!v) return "";
+  const full = /^https?:\/\//i.test(v);
+  try { const u = new URL(full ? v : "https://" + v); return !u.username && (full || u.hostname.includes(".")) ? u.href : null; } catch (_) { return null; }
+}
 function remoteCard(sym) {
-  const s = ST.db.schools[sym], R = ST.rf.sym === sym ? ST.rf : (ST.rf = { sym, role: "students", level: "school", vals: [], text: "" });
+  const s = ST.db.schools[sym], R = ST.rf.sym === sym ? ST.rf : (ST.rf = { sym, role: "students", level: "school", vals: [], text: "", link: "" });
   const lv = R.role === "teachers" ? [["school", "כל המורים בבית הספר"], ["computer", "מורים מסוימים"]] : [["school", "כל התלמידים בבית הספר"], ["grade", "שכבה"], ["class", "כיתה"], ["computer", "תלמידים מסוימים"]];
   if (!lv.some(([k]) => k === R.level)) R.level = "school";
   const cls = schoolClasses(s), on = R.role === "teachers" ? alive(ST.live.t[sym]) : alive(ST.live.s[sym], 660000);
@@ -665,6 +671,8 @@ function remoteCard(sym) {
     <label>היקף<select id="rlevel">${lv.map(([k, t]) => `<option value="${k}" ${R.level === k ? "selected" : ""}>${t}</option>`).join("")}</select></label></div>
     ${chk}${free}
     <label>הודעה<textarea id="rtext" rows="3" maxlength="500" placeholder="ההודעה תקפוץ על המסך">${esc(R.text)}</textarea></label>
+    <label>קישור (לא חובה)<input id="rlink" dir="ltr" inputmode="url" autocomplete="off" maxlength="450" value="${esc(R.link || "")}" placeholder="https://"></label>
+    <p class="hint" style="margin-top:-6px">מופיע בהודעה ככפתור. האתר נפתח רק כשלוחצים עליו.</p>
     <div class="acts"><button type="submit" class="pri">שליחת הודעה</button>${R.role === "students" ? `<button type="button" class="warn" id="rUnlock">🔓 שחרור נעילת מסך</button>` : ""}</div>
     <p class="hint">מגיע תוך דקה דרך תוכנת המורה הפתוחה בבית הספר. אם אין מורה מחובר, התלמידים מקבלים ישירות תוך עד 5 דקות. כיתה ושכבה נבחרות לפי השיוך של התלמידים. דורש גרסה מעודכנת של התוכנות.</p></form>`;
 }
@@ -673,18 +681,24 @@ function bindRemote(sym) {
   $("#rrole").onchange = e => { R.role = e.target.value; R.vals = []; render(); };
   $("#rlevel").onchange = e => { R.level = e.target.value; R.vals = []; R.free = ""; render(); };
   $("#rtext").oninput = e => { R.text = e.target.value; };
+  $("#rlink").oninput = e => { R.link = e.target.value; };
   const fr = $("#rfree"); if (fr) fr.oninput = e => { R.free = e.target.value; };
   f.querySelectorAll("[data-rv]").forEach(c => c.onchange = () => { R.vals = c.checked ? [...new Set([...R.vals, c.dataset.rv])] : R.vals.filter(v => v !== c.dataset.rv); });
   const go = action => {
     const vals = [...new Set([...R.vals, ...String(R.free || "").split(/[,،]/).map(x => x.trim()).filter(Boolean)])];
     if (R.level !== "school" && !vals.length) { toast("בחר למי לשלוח"); return; }
-    const text = R.text.trim(); if (action === "MSG" && !text) { toast("כתוב קודם את ההודעה"); return; }
+    const body = R.text.trim(), link = action === "MSG" ? cleanLink(R.link) : "";
+    if (link === null) { toast("הקישור לא תקין. למשל: https://example.com"); $("#rlink").focus(); return; }
+    if (action === "MSG" && !body && !link) { toast("כתוב קודם את ההודעה"); return; }
+    // הקישור הוא השורה האחרונה של ההודעה (core.split_link). התוכנות חותכות ב-500 תווים, וקישור חתוך לא ייפתח
+    const text = [body, link].filter(Boolean).join("\n");
+    if (action === "MSG" && text.length > 500) { toast(`ההודעה עם הקישור ארוכה מדי (${text.length} תווים מתוך 500)`); return; }
     const who = (R.role === "teachers" ? "מורים" : "תלמידים") + " · " + (R.level === "school" ? "כל בית הספר" : vals.map(v => R.level === "computer" && R.role === "teachers" ? (s.tnames[v]?.n || v) : v).join(", "));
-    dialog(`<h3>${action === "UNLOCK" ? "שחרור נעילת מסך" : "שליחת הודעה"}</h3><p>${esc(s.name)}: ${esc(who)}</p>${action === "MSG" ? `<p style="white-space:pre-wrap;background:var(--bg);padding:10px;border-radius:10px">${esc(text)}</p>` : ""}
+    dialog(`<h3>${action === "UNLOCK" ? "שחרור נעילת מסך" : "שליחת הודעה"}</h3><p>${esc(s.name)}: ${esc(who)}</p>${action === "MSG" ? `<p style="white-space:pre-wrap;background:var(--bg);padding:10px;border-radius:10px">${esc(body || "(בלי טקסט)")}</p>${link ? `<p>🔗 כפתור לקישור: <a href="${esc(link)}" target="_blank" rel="noopener noreferrer" dir="ltr" style="overflow-wrap:anywhere">${esc(link)}</a></p>` : ""}` : ""}
       <div class="acts"><button class="${action === "UNLOCK" ? "warn" : "pri"}" value="ok">${action === "UNLOCK" ? "שחרור" : "שליחה"}</button><button value="cancel" formnovalidate>חזרה</button></div>`, async () => {
       const ok = await adminSend(sym, { role: R.role, action, text: action === "MSG" ? text : "", scope: { level: R.level, values: vals } });
-      s.history.push({ ts: Date.now(), action: "remote", text: (action === "UNLOCK" ? "שחרור נעילה" : "הודעה") + " ל" + who + (action === "MSG" ? ": " + text.slice(0, 80) : "") }); s.updated = Date.now(); markDirty();
-      if (action === "MSG" && ok) R.text = "";
+      s.history.push({ ts: Date.now(), action: "remote", text: (action === "UNLOCK" ? "שחרור נעילה" : "הודעה") + " ל" + who + (action === "MSG" ? ": " + body.slice(0, 80) + (link ? " 🔗 " + link.slice(0, 80) : "") : "") }); s.updated = Date.now(); markDirty();
+      if (action === "MSG" && ok) R.text = R.link = "";
       toast(ok ? "נשלח. יגיע תוך דקה עד 5 דקות" : "השליחה נכשלה. בדוק את החיבור לענן"); render(); });
   };
   f.onsubmit = e => { e.preventDefault(); go("MSG"); };
