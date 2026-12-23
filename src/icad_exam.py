@@ -120,8 +120,9 @@ def extra_domains(extra=""):
     return out
 
 class PageLock:
-    def __init__(self, url, extra=""):
+    def __init__(self, url, extra="", whole_site=False):
         self.anchors = set()
+        self.whole_site = whole_site           # כתובת ראשית: True = כל האתר (אתר שהמורה אישר), False = רק הדף הראשי (המבחן עצמו)
         self.extra = extra_domains(extra)
         self.login = set()
         self.on_block = None                   # נקרא עם כתובת הקישור שנחסם; מחזיר True אם הקישור נפתח בלשונית נפרדת
@@ -157,7 +158,8 @@ class PageLock:
                 continue
             if kp == ap:
                 return True
-            if not ap.startswith("id:") and not kp.startswith("id:") and kp.startswith(ap.rstrip("/") + "/"):
+            if not ap.startswith("id:") and not kp.startswith("id:") and kp.startswith(ap.rstrip("/") + "/") \
+                    and (ap != "/" or self.whole_site):
                 return True                                   # עמוד-בן של דף המבחן (מבחן בכמה עמודים)
         return False
 
@@ -251,8 +253,8 @@ clearTimeout(window.__icadT);window.__icadT=setTimeout(function(){d.style.displa
 
 # חלון בתוך דף המבחן כשהתלמיד לוחץ על קישור חסום: הסבר + כפתור "בקש מהמורה". הלחיצה חוזרת אלינו דרך icadAsk (Runtime.addBinding)
 _ASK_JS = r"""(function(link){try{var o=document.getElementById('icad-ask');if(o)o.remove();
-o=document.createElement('div');o.id='icad-ask';
-o.style.cssText='position:fixed;inset:0;z-index:2147483647;background:rgba(15,23,42,.55);display:flex;align-items:center;justify-content:center;direction:rtl;font-family:Segoe UI,Arial';
+o=document.createElement('dialog');o.id='icad-ask';o.onclose=function(){o.remove();};
+o.style.cssText='position:fixed;inset:0;width:100vw;height:100vh;max-width:none;max-height:none;margin:0;padding:0;border:0;z-index:2147483647;background:rgba(15,23,42,.55);display:flex;align-items:center;justify-content:center;direction:rtl;font-family:Segoe UI,Arial';
 function el(t,css,txt){var e=document.createElement(t);e.style.cssText=css;if(txt)e.textContent=txt;return e;}
 var b=el('div','background:#fff;color:#0f172a;border-radius:14px;padding:24px 28px;width:min(440px,86vw);text-align:center;box-shadow:0 12px 40px rgba(0,0,0,.35)');
 var h=el('div','font-size:20px;font-weight:700;margin-bottom:8px','🔒 הקישור הזה לא מותר במבחן');
@@ -266,7 +268,21 @@ c.onclick=function(){o.remove();};
 a.onclick=function(){try{window.icadAsk('ask');}catch(e){}
 h.textContent='✓ הבקשה נשלחה למורה';m.textContent='אפשר להמשיך במבחן. אם המורה יאשר, הקישור ייפתח מעצמו.';a.remove();c.textContent='חזרה למבחן';
 setTimeout(function(){o.remove();},4000);};
-(document.body||document.documentElement).append(o);a.focus();}catch(e){}})(%s)"""
+(document.body||document.documentElement).append(o);try{o.showModal();}catch(e){}a.focus();}catch(e){}})(%s)"""
+
+# תופס לחיצה על קישור לפני שהדף או הדפדפן מגיבים לה: בלי לשונית חדשה, בלי "לעזוב את האתר?" ובלי מעבר פנימי של הדף.
+# הקישור נשלח אלינו (icadLink); אם הוא מותר, __icadGo מבצע את אותה לחיצה שוב. בתוך מסגרת – רק קישורים שיוצאים ממנה.
+_LINK_JS = r"""(function(){if(window.__icadGo)return;var held=null,pass=false;
+window.__icadGo=function(){var a=held;held=null;if(a){pass=true;try{a.click();}finally{pass=false;}}};
+function on(e){if(pass||e.button>1||!window.icadLink)return;
+var a=e.composedPath().find(function(n){return n.tagName&&/^(a|area)$/i.test(n.tagName)&&n.href;});if(!a)return;
+var u;try{u=new URL(a.href.baseVal===undefined?a.href:a.href.baseVal,document.baseURI);}catch(x){return;}
+if(!/^https?:$/.test(u.protocol))return;
+var out=e.button===1||e.ctrlKey||e.shiftKey||e.metaKey||/^_(blank|top|parent)$/i.test(a.target||'');
+if(window!==window.top&&!out)return;
+if(window===window.top&&u.href.split('#')[0]===location.href.split('#')[0])return;
+e.preventDefault();e.stopImmediatePropagation();held=e.button===1?null:a;window.icadLink(u.href);}
+window.addEventListener('click',on,true);window.addEventListener('auxclick',on,true);})()"""
 
 class TabLock:
     """מחובר ללשונית אחת דרך DevTools ועוצר כל ניווט של הדף הראשי שיוצא מדף המבחן.
@@ -279,6 +295,9 @@ class TabLock:
         self.ws = None
         self.ready = threading.Event()
         self.blocked = 0
+        self.popup = False                     # לשונית שנפתחה מקישור: לא מציגים בה הודעה, היא נסגרת וההודעה עולה בדף המבחן
+        self.opened = ("", 0.0)                # הכתובת האחרונה שהדף הזה פתח בלשונית חדשה (window.open), ומתי
+        self.pending = ""                      # הקישור שנחסם בלשונית כזו
         self._ok_net = set()
         self._ok_req = set()
         self._id = 0
@@ -296,13 +315,26 @@ class TabLock:
         try:
             self.ws = _WS(self.ws_url)
             self._send("Fetch.enable", {"patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]})
+            self._send("Page.enable")
+            self._send("Runtime.enable")                              # בלי זה icadLink נעלם בטעינת הדף
+            self._send("Runtime.addBinding", {"name": "icadLink"})
+            self._send("Page.addScriptToEvaluateOnNewDocument", {"source": _LINK_JS})
+            self._send("Runtime.evaluate", {"expression": _LINK_JS})
             self.ready.set()
             while True:
                 m = self.ws.recv()
                 if m.get("method") == "Fetch.requestPaused":
                     self._paused(m.get("params") or {})
-                elif m.get("method") == "Runtime.bindingCalled" and self.lock.on_ask:
-                    self.lock.on_ask()
+                elif m.get("method") == "Page.windowOpen":
+                    u = str((m.get("params") or {}).get("url") or "")
+                    if u.lower().startswith(("http://", "https://")):
+                        self.opened = (u, time.time())
+                elif m.get("method") == "Runtime.bindingCalled":
+                    b = m.get("params") or {}
+                    if b.get("name") == "icadLink":
+                        self._clicked(str(b.get("payload") or ""), b.get("executionContextId"))
+                    elif self.lock.on_ask:
+                        self.lock.on_ask()
         except Exception:
             pass
         finally:
@@ -320,6 +352,24 @@ class TabLock:
     def navigate(self, url):
         if self.ws:
             self._send("Page.navigate", {"url": url})
+
+    def _clicked(self, url, ctx):
+        """התלמיד לחץ על קישור. מותר – הלחיצה מתבצעת; אחרת הדף לא זז ועולה חלון הבקשה."""
+        if self.lock.allowed(url):
+            self._send("Runtime.evaluate", {"expression": "window.__icadGo&&window.__icadGo()", "contextId": ctx, "userGesture": True})
+        elif url.lower().startswith(("http://", "https://")):
+            self.blocked += 1
+            self._refuse(url)
+
+    def _refuse(self, url):
+        if self.popup:
+            self.pending = url
+        elif self.lock.on_block and self.lock.on_block(url):
+            pass                                                      # נפתח בלשונית נפרדת
+        elif self.lock.on_ask:
+            self.show_ask(unwrap_link(url))
+        else:
+            self._send("Runtime.evaluate", {"expression": _TOAST_JS})
 
     def _paused(self, p):
         rid = p.get("requestId")
@@ -340,14 +390,10 @@ class TabLock:
             self._send("Fetch.continueRequest", {"requestId": rid})
         else:
             self.blocked += 1
-            opened = asked = False
-            if self.lock.on_block and (p.get("request") or {}).get("method", "GET") == "GET" and url.lower().startswith(("http://", "https://")):
-                opened = self.lock.on_block(url)              # רק קישור; שליחת טופס (POST) לא נפתחת מחדש
-                asked = not opened and bool(self.lock.on_ask)
             self._send("Fetch.fulfillRequest", {"requestId": rid, "responseCode": 204, "responseHeaders": [], "body": ""})
-            if asked:
-                self.show_ask(unwrap_link(url))
-            elif not opened:
+            if (p.get("request") or {}).get("method", "GET") == "GET" and url.lower().startswith(("http://", "https://")):
+                self._refuse(url)                                     # רק קישור; שליחת טופס (POST) לא נפתחת מחדש
+            else:
                 self._send("Runtime.evaluate", {"expression": _TOAST_JS})
 
     def close(self):
@@ -599,6 +645,7 @@ class ExamGuard:
         self.on_ask = None                     # התלמיד ביקש מהמורה את הקישור שנחסם: on_ask(url)
         self._blank = {}                       # לשוניות ריקות שנשארו אחרי קישור חסום: id -> מתי נראו
         self.on_site = None                    # נקרא כשקישור מדף המבחן נפתח, כדי לעדכן את כפתורי התלמיד
+        self._extra_win = {}                   # חלונות דפדפן נוספים: חלון -> מתי נראה
         self._left_site = 0.0                  # מתי התלמיד חזר מהאתר למבחן (0 = לא היה באתר)
         self.site_lock = None                  # נעילה נפרדת ללשונית של האתר שאושר (לשונית המבחן נשארת נעולה על המבחן)
         self.blocked_url = ""                  # הקישור האחרון שנחסם – מוצע לתלמיד בחלון "בקשת אתר"
@@ -638,6 +685,7 @@ class ExamGuard:
         self.page_lock.on_block = self._on_block
         self.page_lock.on_ask = self._ask
         self._blank = {}
+        self._extra_win = {}
         self.allow_links = bool(allow_links)
         self._left_site = 0.0
         self.blocked_url = ""
@@ -863,7 +911,7 @@ class ExamGuard:
     # ----- אתר נוסף שהמורה אישר באמצע המבחן -----
     def _add_site(self, url):
         if self.site_lock is None:
-            self.site_lock = PageLock(url, getattr(self, "allow_extra", ""))
+            self.site_lock = PageLock(url, getattr(self, "allow_extra", ""), whole_site=True)
             self.site_lock.on_block = lambda u: self._on_block(u, from_exam=False)
             self.site_lock.on_ask = self._ask
         else:
@@ -971,17 +1019,22 @@ class ExamGuard:
         for t in tabs:
             tid = t.get("id")
             url = t.get("url", "")
-            if self.main_tab is None and tid != site_id and url_allowed(url, self.allow):
+            web = url.lower().startswith(("http://", "https://"))
+            opening = time.time() - self._launch_ts < 25
+            if self.main_tab is None and tid != site_id and (url_allowed(url, self.allow) or (opening and web and len(tabs) == 1)):
                 self.main_tab = tid                                  # לשונית המבחן
             # בשניות הראשונות: הכתובת שאליה המבחן נפתח בפועל (אחרי הפניות, למשל forms.gle → docs.google.com) היא דף המבחן
-            if lock and tid == self.main_tab and time.time() - self._launch_ts < 25 and url_allowed(url, self.allow) \
-                    and not url.lower().startswith(("about:", "chrome-error:")):
+            # גם לאתר אחר: hourofcode.com → hourofai.org. לחיצות של התלמיד לא מגיעות לכאן, הן נעצרות קודם
+            if lock and tid == self.main_tab and opening and web:
                 lock.add_anchor(url)
+                self.allow |= build_allow(url)
             tl = self.tab_locks.get(tid)
             if lock and (tl is None or not tl.alive()):
                 ws = t.get("webSocketDebuggerUrl") or "ws://127.0.0.1:%d/devtools/page/%s" % (self.port, tid)
                 site = self.site_lock and tid != self.main_tab and (tid == site_id or (self.site_lock.allowed(url) and not lock.allowed(url)))
                 self.tab_locks[tid] = TabLock(ws, tid, self.site_lock if site else lock)
+            if tid in self.tab_locks:
+                self.tab_locks[tid].popup = tid not in (self.main_tab, site_id)
         for tid in [k for k in self.tab_locks if k not in ids]:
             self.tab_locks.pop(tid).close()
 
@@ -990,8 +1043,8 @@ class ExamGuard:
             if t.get("id") == self.main_tab:
                 # לשונית המבחן: ניווטים כבר נעצרים בזמן אמת; כאן רק רשת ביטחון ברמת האתר
                 # (שינוי כתובת פנימי של אפליקציית דף-יחיד לא ייחשב יציאה)
-                return url_allowed(u, self.allow)
-            if u.lower().startswith("chrome-error://"):
+                return url_allowed(u, self.allow) or (lock is not None and lock.allowed(u))
+            if not u or u.lower().startswith("chrome-error://"):     # כתובת ריקה: עוד נטענת. מטופלת למטה לפי זמן
                 return True
             if self.site_lock:
                 if self.site_lock.allowed(u):
@@ -999,14 +1052,26 @@ class ExamGuard:
                 if t.get("id") == site_id:                           # כמו בלשונית המבחן: רשת ביטחון ברמת האתר
                     return url_allowed(u, {registrable(h) for h, _ in self.site_lock.anchors} | self.site_lock.extra | self.site_lock.login)
             return lock.allowed(u) if lock else url_allowed(u, self.allow)   # לשונית נוספת – רק לדף המבחן / לאתרים שאושרו
-        bad = [t for t in tabs if not ok(t)]
-        # קישור שנחסם בלשונית חדשה משאיר אותה ריקה, ובמצב מבחן אין איך לסגור אותה – סוגרים אחרי 3 שניות
         now = time.time()
-        self._blank = {t["id"]: self._blank.get(t["id"], now) for t in tabs
-                       if t.get("id") not in (self.main_tab, site_id) and t.get("url", "").split("#")[0] in ("", "about:blank")}
-        bad += [t for t in tabs if now - self._blank.get(t.get("id"), now) > 3]
+        blank = [t["id"] for t in tabs if t.get("id") not in (self.main_tab, site_id) and t.get("url", "").split("#")[0] in ("", "about:blank")]
+        # הדף עצמו פתח את הלשונית (window.open): בזמן שהאתר עוד נטען היא ריקה, והכתובת ידועה רק מהדף שפתח אותה
+        opened = [tl.opened[0] for tl in (self.tab_locks.get(self.main_tab), self.tab_locks.get(site_id)) if tl and now - tl.opened[1] < 10]
+        out = [u for u in opened if not (lock and lock.allowed(u)) and not (self.site_lock and self.site_lock.allowed(u))]
+
+        def refused(t):
+            tl = self.tab_locks.get(t.get("id"))
+            if tl and tl.popup and tl.pending:
+                return tl.pending
+            return out[0] if out and t.get("id") in blank else ""
+        bad = [t for t in tabs if refused(t) or not ok(t)]
+        # לשונית שנשארה ריקה – במצב מבחן אין איך לסגור אותה, לכן סוגרים אותה כאן. אתר מותר מקבל יותר זמן להיטען
+        self._blank = {i: self._blank.get(i, now) for i in blank}
+        limit = 15 if opened and not out else 6
+        bad += [t for t in tabs if t not in bad and now - self._blank.get(t.get("id"), now) > limit]
         if not bad:
             return
+        for tl in self.tab_locks.values():
+            tl.opened = ("", 0.0)
         ask = ""
         if len(bad) == len(tabs):                                    # אין לשונית תקינה – פותחים את המבחן מחדש לפני שסוגרים
             self.main_tab = None
@@ -1015,9 +1080,10 @@ class ExamGuard:
             except Exception:
                 pass
         for t in bad:
-            if t.get("url", "").lower().startswith(("http://", "https://")) and t.get("id") != site_id:
+            link = refused(t) or t.get("url", "")
+            if link.lower().startswith(("http://", "https://")) and t.get("id") != site_id:
                 # קישור שנפתח בלשונית חדשה. אם התלמיד באתר (או רק עכשיו חזר ממנו) – הקישור לא מדף המבחן
-                if not self._on_block(t["url"], from_exam=time.time() - self._left_site > 2):
+                if not self._on_block(link, from_exam=time.time() - self._left_site > 2):
                     ask = self.blocked_url
             try:
                 urllib.request.urlopen(base + "/json/close/" + str(t.get("id")), timeout=1.0).read()
@@ -1059,7 +1125,8 @@ class ExamGuard:
                 if self._pid(h) == self.own_pid or self._cls(h) in SHELL_CLASSES or self._cloaked(h):
                     continue
                 if self._cls(h) == "Chrome_WidgetWin_1" and self._exe(self._pid(h)) in BROWSER_EXES:
-                    if self._big(h):
+                    # שנייה וחצי המתנה: _check_tabs קורא קודם את הקישור שפתח את החלון, וכך עולה בקשה למורה
+                    if self._big(h) and time.time() - self._extra_win.setdefault(h, time.time()) > 1.5:
                         U.PostMessageW(h, 0x0010, 0, 0)               # WM_CLOSE – חלון דפדפן נוסף
                     continue                                          # חלונות קטנים (תפריטים נפתחים) – לא נוגעים
                 if not U.IsIconic(h):

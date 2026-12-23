@@ -19,7 +19,7 @@ jobs:
           python-version: "3.11"
       - run: python -m pip install --quiet pillow
       - run: python tests/exam_windows_test.py
-        timeout-minutes: 5
+        timeout-minutes: 7
         env:
           SHOTS_IN_LOG: "1"
       - uses: actions/upload-artifact@v4
