@@ -15,11 +15,23 @@ function parseSince(v, now) {
   return now - n * ({ "": 1, s: 1, m: 60, h: 3600 })[m[2]];
 }
 
+// הגבלת עומס פשוטה לכל כתובת IP (בזיכרון של כל מופע, בלי הגדרות ובלי עלות): כדי שאף אחד לא יגמור לבד את המכסה החינמית.
+// בית ספר שלם יוצא מכתובת אחת ומשתמש בפחות מ-100 בקשות בדקה, אז 300 בדקה משאירים מרווח גדול.
+const RL_LIMIT = 300, RL_WINDOW = 60000, rl = new Map();
+function limited(req) {
+  const ip = req.headers.get("cf-connecting-ip") || "?", now = Date.now();
+  let e = rl.get(ip);
+  if (!e || now - e.t > RL_WINDOW) { e = { t: now, n: 0 }; rl.set(ip, e); }
+  if (rl.size > 20000) for (const [k, v] of rl) if (now - v.t > RL_WINDOW) rl.delete(k);
+  return ++e.n > RL_LIMIT;
+}
+
 export default {
   async fetch(req, env) {
     if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
     const url = new URL(req.url), path = url.pathname;
     if (path === "/v1/health" || path === "/") return txt('{"healthy":true}', 200, "application/json");
+    if (limited(req)) return new Response("too many requests", { status: 429, headers: { ...CORS, "Retry-After": "60" } });
     const hub = env.HUB.get(env.HUB.idFromName("hub"));
     if (req.method === "POST") {
       const topic = path.slice(1);

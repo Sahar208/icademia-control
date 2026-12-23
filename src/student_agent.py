@@ -5,7 +5,8 @@ import socket, json, threading, time, os, sys, queue, webbrowser, ctypes, subpro
 import random
 from concurrent.futures import ThreadPoolExecutor
 import icad_core as core
-from icad_exam import ExamGuard, KeyHook, lock_key_blocked
+import icad_ui as ui
+from icad_exam import ExamGuard, KeyHook, lock_key_blocked, open_url_in
 
 def _cfg(v, d):
     return d if str(v).startswith("__ICAD_") else v
@@ -61,6 +62,7 @@ os.makedirs(DATA_DIR, exist_ok=True)
 CLASSES_FILE = os.path.join(DATA_DIR, "assigned_classes.json")
 NAME_FILE = os.path.join(DATA_DIR, "student_name.txt")
 NAME_LOCK_FILE = os.path.join(DATA_DIR, "name_locked.txt")
+POWER_IDS_FILE = os.path.join(DATA_DIR, "power_cmd_ids.json")   # פקודות כיבוי/הפעלה מחדש שכבר בוצעו
 PILL_HIDE_FILE = os.path.join(DATA_DIR, "pill_hidden.txt")
 SCHOOL_NAME_FILE = os.path.join(DATA_DIR, "school_name.txt")
 SCHOOL_SYMBOL_FILE = os.path.join(DATA_DIR, "school_symbol.txt")
@@ -115,6 +117,7 @@ LIC = core.LicenseManager(os.path.join(DATA_DIR, "license_v2.json"), PUBKEY, lam
 # מפתח הענן של בית הספר: מגיע מהמורה רק ברשת המקומית, עם אישור חתום מהאדמין. איתו הענן מוצפן,
 # ופקודה מהחדר הפתוח מתקבלת רק אם היא חתומה בעצמה (רישיון) או לא מזיקה (בדיקת עדכון).
 CK = core.CloudKey(os.path.join(DATA_DIR, "cloud_keys.json"), PUBKEY, lambda: SCHOOL_SYMBOL)
+ADMIN_SEEN = set()
 PUBLIC_OK_WITH_KEY = ("LICENSE_TOKEN", "OTA_UPDATE", "PING_STUDENT")
 MARK_FILE = os.path.join(DATA_DIR, "license_mark.json")
 try: lic_mark = json.loads(open(MARK_FILE, "r", encoding="utf-8").read())
@@ -153,7 +156,7 @@ PLAIN_HEADERS = {
 }
 
 def cloud_room(suffix, back=0):
-    return f"ic274_{SCHOOL_SYMBOL}_{suffix}_{int(time.time() // 600) - back}"
+    return f"ic274_{SCHOOL_SYMBOL}_{suffix}_{int(core.cloud_time() // 600) - back}"
 
 def cloud_rooms(suffix):
     # חלון נוכחי + קודם, כדי שהודעות לא יאבדו בגבול 10 הדקות
@@ -216,6 +219,8 @@ help_seq = 0
 broadcast_active_flag = False
 sos_challenge = str(int(time.time()) % 8999 + 1000)
 used_sos, seen_cmd_ids = set(), set()
+teacher_clk = {}          # כתובת מורה -> הפרש השעון שלו מהשעון שלנו (שעון שגוי במחשב התלמיד לא יחסום יותר פקודות)
+rx_cids = []              # מזהי הפקודות האחרונות שהגיעו אלינו – המורה רואה מזה אם הפקודות שלו מגיעות
 cmd_lock = threading.Lock()
 last_msg_text = ""
 last_msg_time = 0.0
@@ -295,12 +300,19 @@ active_msg_win = None
 active_name_win = None
 minimized_hwnds = []
 
+exam_req = {}             # בקשה פתוחה של התלמיד לאתר נוסף במבחן: {"id", "url", "note"}. נשלחת בכל דיווח עד שהמורה עונה
+
 def _exam_ended(reason):
+    exam_req.clear()
+    cmd_queue.put(("CLOSE_SITE_DIALOG", None)); cmd_queue.put(("UPDATE_PILL", None))
     send_instant_status_ping()
 
 exam_guard = ExamGuard(DATA_DIR, on_end=_exam_ended)
+exam_guard.on_site = lambda: cmd_queue.put(("UPDATE_PILL", None))
 
 udp_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try: udp_tx.bind(("0.0.0.0", 0))       # פורט קבוע לחבילה הזו – המורה עונה אליו, וחומת האש מעבירה תשובה לחבילה שיצאה מאיתנו
+except Exception: pass
 try: udp_tx.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
 except Exception: pass
 
@@ -313,10 +325,10 @@ def build_status_dict(include_thumb=True):
         "help_requested": help_requested, "help_ticket_id": help_ticket_id, "help_seq": help_seq,
         "battery": get_battery_pct(), "classes": assigned_classes,
         "active_window": get_active_window_title(),
-        "is_locked": overlay_lock is not None, "exam_mode": exam_guard.active,
+        "is_locked": overlay_lock is not None, "exam_mode": exam_guard.active, "exam_req": dict(exam_req),
         "lic_mark": lic_mark, "lic_valid": is_license_valid(), "kid": CK.kid(),
         "thumb_b64": cached_thumb() if include_thumb else "",
-        "ts": time.time()
+        "ts": time.time(), "rx": rx_cids[-8:]
     }
 
 def start_student_tcp_server():
@@ -384,7 +396,7 @@ def tx_worker_loop():
             try:
                 K = CK.key()
                 if K:
-                    room = core.secret_room(K, SCHOOL_SYMBOL, "telemetry", int(time.time() // 600))
+                    room = core.secret_room(K, SCHOOL_SYMBOL, "telemetry", int(core.cloud_time() // 600))
                     body = core.seal(K, cloud_body(pkt)[9:], room).encode("ascii")     # cloud_body = "ICAD_PKT:" + JSON, קטן מ-3,900
                 else:
                     room, body = cloud_room("telemetry"), cloud_body(pkt)
@@ -401,7 +413,7 @@ def cloud_command_poll_loop():
     time.sleep(random.random() * 30)       # פיזור: לא כל הכיתה פונה לענן באותה שנייה
     while True:
         K = CK.key()
-        w = int(time.time() // 600)
+        w = int(core.cloud_time() // 600)
         sec = [core.secret_room(K, SCHOOL_SYMBOL, "commands", w - b) for b in (0, 1)] if K else []
         try:
             for ln in _poll_cmd_rooms(sec + cloud_rooms("commands")):
@@ -439,9 +451,11 @@ def send_to_teacher(payload, urgent=True):
 def send_instant_status_ping():
     send_to_teacher(build_status_dict(include_thumb=False), urgent=True)
 
-def start_strict_exam(url, minutes=90, allow_extra=""):
+def start_strict_exam(url, minutes=90, allow_extra="", browser="", allow_links=False):
     if not is_license_valid(): return
-    exam_guard.start(url, minutes, allow_extra)
+    exam_req.clear()
+    exam_guard.start(url, minutes, allow_extra, browser, allow_links=allow_links)
+    update_pill()
 
 def stop_strict_exam():
     if exam_guard.active:
@@ -531,6 +545,24 @@ def _norm_cls(n):
     if t.startswith("כיתה"): t = t[4:]
     return "".join(ch for ch in t if ch not in " \t'\"׳״-_").lower()
 
+_cls_cmd_ts = {}     # (מורה, כיתה) -> זמן הפקודה האחרונה שבוצעה. פקודה ישנה מאותו מורה שמגיעה באיחור (מהענן) לא דורסת חדשה
+
+def _cls_cmd_fresh(payload):
+    try: t = float(payload.get("ts") or 0)
+    except Exception: t = 0.0
+    if not t: return True
+    th = str(payload.get("teacher_host") or payload.get("teacher_ip") or "")
+    mine = {k: v for k, v in _cls_cmd_ts.items() if k[0] == th}
+    if payload.get("command") == "CLEAR_CLASSES":
+        if mine and t < max(mine.values()): return False
+        for k in mine: _cls_cmd_ts.pop(k, None)
+        _cls_cmd_ts[(th, "*")] = t; return True
+    k = (th, _norm_cls(payload.get("class_name")))
+    if t < max(mine.get(k, 0.0), mine.get((th, "*"), 0.0)): return False
+    _cls_cmd_ts[k] = t
+    if len(_cls_cmd_ts) > 500: _cls_cmd_ts.clear()
+    return True
+
 def _remove_classes(name=None):
     """name=None מסיר את כל השיוכים. השוואה סלחנית (רווחים, 'כיתה', גרשיים)."""
     if name is None: keep = []
@@ -576,7 +608,7 @@ def open_name_input_dialog(force=False):
         send_instant_status_ping()
     tk.Button(w, text="✅ שמור פרטים", bg="#0284c7", fg="white", font=("Arial", 11, "bold"), width=20, command=sv).pack(pady=10)
 
-def open_teacher_message_popup(text):
+def open_teacher_message_popup(text, from_admin=False):
     global active_msg_win, last_msg_text, last_msg_time
     if not is_license_valid(): return
     now = time.time()
@@ -591,7 +623,17 @@ def open_teacher_message_popup(text):
     w = tk.Toplevel(root); active_msg_win = w
     w.title("הודעה מהמורה"); w.attributes("-topmost", True); w.geometry("420x240+350+240"); w.configure(bg="#ffffff")
     tk.Label(w, text="📩 הודעה מהמורה:", fg="#0284c7", bg="#ffffff", font=("Arial", 13, "bold")).pack(pady=8)
-    tk.Label(w, text=text, fg="#0f172a", bg="#f1f5f9", font=("Arial", 12), wraplength=380, padx=12, pady=10).pack(pady=4, fill=tk.X, padx=15)
+    body, link = core.split_link(text) if from_admin else (text, "")      # קישור לחיץ רק בהודעות מהאדמין
+    tk.Label(w, text=body, fg="#0f172a", bg="#f1f5f9", font=("Arial", 12), wraplength=380, padx=12, pady=10).pack(pady=4, fill=tk.X, padx=15)
+    if link:
+        def open_link():
+            if exam_guard.active:                # הקישור לא יכול לשמש יציאה מהמבחן
+                lb.config(text="אפשר לפתוח את הקישור אחרי המבחן", bg="#64748b"); return
+            lb.config(text=core.link_label(link), bg="#0284c7")
+            open_url_in(link)
+        lb = tk.Button(w, text=core.link_label(link), bg="#0284c7", fg="white", activebackground="#0369a1", activeforeground="white",
+                       font=("Arial", 12, "bold"), bd=0, padx=20, pady=6, cursor="hand2", command=open_link)
+        lb.pack(pady=6)
     rep = tk.Entry(w, font=("Arial", 11), justify="right"); rep.pack(fill=tk.X, padx=20, pady=6)
     def send_rep():
         global active_msg_win
@@ -599,6 +641,62 @@ def open_teacher_message_popup(text):
             send_to_teacher({"type": "student_chat", "msg_id": f"{COMPUTER_NAME}-{int(time.time()*1000)}", "computer": COMPUTER_NAME, "student_name": student_name or COMPUTER_NAME, "text": rep.get().strip()}, urgent=True)
         active_msg_win = None; w.destroy()
     tk.Button(w, text="שלח תגובה למורה", bg="#10b981", fg="white", font=("Arial", 10, "bold"), command=send_rep).pack(pady=6)
+    if from_admin:                               # הודעה ארוכה + קישור: החלון גדל כדי שהכפתורים לא ייחתכו
+        w.update_idletasks()
+        h = max(240, w.winfo_reqheight())
+        w.geometry(f"420x{h}+350+{max(0, min(240, w.winfo_screenheight() - h - 80))}")
+
+# ---------- בקשה לאתר נוסף במבחן ----------
+site_win = None
+
+def close_site_dialog():
+    global site_win
+    if site_win is not None:
+        try: site_win.destroy()
+        except Exception: pass
+        site_win = None
+
+def open_site_request_dialog():
+    global site_win
+    if not exam_guard.active: return
+    close_site_dialog()
+    w = tk.Toplevel(root); site_win = w
+    w.title("בקשה לאתר נוסף"); w.attributes("-topmost", True); w.configure(bg="#ffffff")
+    w.geometry(f"460x270+{max(0, (sw_init - 460) // 2)}+{max(0, (sh_init - 270) // 3)}")
+    tk.Label(w, text="🌐 בקשה מהמורה לפתוח אתר נוסף", fg="#7e22ce", bg="#ffffff", font=("Segoe UI", 13, "bold")).pack(pady=(12, 6))
+    tk.Label(w, text="כתובת האתר:", fg="#475569", bg="#ffffff", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20)
+    uf = tk.Frame(w, bg="#ffffff"); uf.pack(fill=tk.X, padx=20, pady=3)
+    ue = tk.Entry(uf, font=("Segoe UI", 11), relief="solid", bd=1, justify="left")
+    tk.Button(uf, text="📋 הדבק", bg="#e0e7ff", fg="#3730a3", font=("Segoe UI", 9, "bold"), bd=0, padx=8, command=lambda: ui.paste_into(ue)).pack(side=tk.LEFT, padx=(0, 6))
+    ue.pack(side=tk.LEFT, fill=tk.X, expand=True); ue.insert(0, exam_guard.blocked_url[:500])
+    tk.Label(w, text="למה צריך אותו? (לא חובה)", fg="#475569", bg="#ffffff", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20, pady=(6, 0))
+    ne = tk.Entry(w, font=("Segoe UI", 11), relief="solid", bd=1, justify="right"); ne.pack(fill=tk.X, padx=20, pady=3)
+    err = tk.Label(w, text="המבחן נשאר פתוח, והתשובות לא נמחקות.", fg="#64748b", bg="#ffffff", font=("Segoe UI", 9)); err.pack()
+    def _send(*_):
+        u = ui.clean_url(ue.get())
+        if not ui.valid_url(u) or len(u) > 500:
+            err.config(text="הכתובת לא תקינה. לדוגמה: he.wikipedia.org", fg="#dc2626"); return
+        exam_req.clear()
+        exam_req.update({"id": f"SR-{COMPUTER_NAME}-{int(time.time()*1000)}", "url": u, "note": ne.get().strip()[:120]})
+        close_site_dialog(); update_pill(); send_instant_status_ping()
+    bf = tk.Frame(w, bg="#ffffff"); bf.pack(pady=8)
+    tk.Button(bf, text="שלח למורה", bg="#7e22ce", fg="white", font=("Segoe UI", 11, "bold"), bd=0, padx=20, pady=4, command=_send).pack(side=tk.RIGHT, padx=4)
+    tk.Button(bf, text="ביטול", bg="#e2e8f0", fg="#334155", font=("Segoe UI", 11, "bold"), bd=0, padx=14, pady=4, command=close_site_dialog).pack(side=tk.RIGHT, padx=4)
+    ue.bind("<Return>", _send); ne.bind("<Return>", _send)
+    w.lift(); w.focus_force(); ue.focus_set(); ue.select_range(0, tk.END)
+
+def site_btn_click():
+    if exam_req:                                   # לחיצה נוספת בזמן המתנה = ביטול הבקשה
+        exam_req.clear(); update_pill(); send_instant_status_ping()
+    else: open_site_request_dialog()
+
+def exam_site_answer(rid, ok):
+    """תשובת המורה. מתקבלת רק לבקשה שעדיין פתוחה; נפתחת הכתובת שהתלמיד ביקש, לא כתובת מההודעה."""
+    if not exam_req or exam_req.get("id") != rid: return
+    u = exam_req.get("url", ""); exam_req.clear()
+    if not (ok and exam_guard.approve_site(u)):
+        open_teacher_message_popup("הבקשה לפתוח אתר נוסף לא אושרה. ממשיכים במבחן.")
+    update_pill(); send_instant_status_ping()
 
 TEACHER_SEEN = [0.0]      # מתי המורה פנה אלינו לאחרונה ברשת המקומית
 def teacher_near():
@@ -611,11 +709,48 @@ def _remember_teacher(ip):
         try: open(TEACHER_HOSTS_FILE, "w", encoding="utf-8").write(json.dumps(list(known_teachers)))
         except Exception: pass
 
+def _power_cmd_once(cid):
+    """True רק בפעם הראשונה שפקודת כיבוי/הפעלה מחדש מגיעה. נשמר בדיסק לפני הביצוע:
+    אחרי העלייה seen_cmd_ids ריק, והמורה או הענן עלולים למסור שוב את אותה פקודה – בלי זה המחשב היה נכנס ללולאת הפעלות מחדש."""
+    if not cid: return True
+    with cmd_lock:
+        try: ids = [str(x) for x in json.load(open(POWER_IDS_FILE, encoding="utf-8"))]
+        except Exception: ids = []
+        if str(cid) in ids: return False
+        try:
+            tmp = POWER_IDS_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump((ids + [str(cid)])[-30:], f); f.flush(); os.fsync(f.fileno())
+            os.replace(tmp, POWER_IDS_FILE)
+        except Exception: return False      # לא נשמר = אי אפשר למנוע לולאה, עדיף לא לבצע
+    return True
+
 def handle_incoming(raw_str, sender_ip=None):
     global SCHOOL_NAME, SCHOOL_SYMBOL, student_name, name_locked, pill_hidden, help_requested, help_ticket_id, help_seq, broadcast_active_flag, lic_mark, last_url_opened, last_url_time
     try: payload = json.loads(raw_str)
     except Exception: return
     if not isinstance(payload, dict): return
+
+    # תשובת המורה יכולה להכיל כמה פקודות (more = הפקודות שלפני האחרונה) – מבצעים לפי הסדר, כפילויות מסוננות לפי cmd_id
+    # השעון של המורה ברגע התשובה / הסריקה – לחישוב הפרש שעונים
+    tnow = payload.pop("tnow", None)
+    if sender_ip:
+        try:
+            if tnow: teacher_clk[sender_ip] = float(tnow) - time.time()
+            elif payload.get("command") == "PING_STUDENT" and payload.get("ts"): teacher_clk[payload.get("teacher_ip") or sender_ip] = float(payload["ts"]) - time.time()
+        except Exception: pass
+    # רשימת המורות באותה רשת (מתשובת מורה) – מדווחים לכולן, כדי שכל מורה בכיתה תוכל לשלוט
+    tl = payload.pop("teachers", None)
+    if isinstance(tl, list) and sender_ip:
+        for ip in tl[:8]:
+            if isinstance(ip, str) and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ip): _remember_teacher(ip)
+    more = payload.pop("more", None)
+    if isinstance(more, list):
+        for it in more[:40]:
+            if isinstance(it, dict) and it.get("command"):
+                it.pop("more", None)
+                try: handle_incoming(json.dumps(it, ensure_ascii=False), sender_ip)
+                except Exception: pass
 
     # מורים נלמדים רק מהודעות שנראות כמו הודעת מורה (לא מכל מי שנוקש על הפורט)
     if payload.get("teacher_ip") or payload.get("command"):
@@ -671,6 +806,17 @@ def handle_incoming(raw_str, sender_ip=None):
             lic_mark = None; save_mark(); send_instant_status_ping()
         return
 
+    if c0 == "ADMIN_CMD":          # מהאדמין, רק דרך הענן (לא מהרשת המקומית). המורה מעביר את אותה פקודה גם ברשת
+        if sender_ip or not core.admin_cmd_ok(payload, ADMIN_SEEN, SCHOOL_SYMBOL): return
+        if payload.get("role") != "students" or not core.admin_match(payload.get("scope") or {}, COMPUTER_NAME, assigned_classes): return
+        cid = "adm_" + str(payload.get("id"))
+        with cmd_lock:
+            if cid in seen_cmd_ids: return
+            seen_cmd_ids.add(cid)
+        if payload.get("action") == "UNLOCK": cmd_queue.put(("UNLOCK", None))
+        elif payload.get("action") == "MSG" and payload.get("text"): cmd_queue.put(("ADMIN_MSG", "📢 הודעה מהנהלה: " + str(payload.get("text"))[:500]))
+        return
+
     if c0 == "UPDATE_AVAILABLE":   # הודעת עדכון חתומה; האימות נעשה מול המפתח הציבורי המוטבע
         threading.Thread(target=student_update_worker, args=(payload.get("manifest"), payload.get("relay") or sender_ip), daemon=True).start()
         return
@@ -692,8 +838,11 @@ def handle_incoming(raw_str, sender_ip=None):
 
     cid = payload.get("cmd_id")
     # מניעת "הפעלה חוזרת" של פקודה ישנה (למשל LOCK שנשארה בתשובת המורה)
-    if cid and payload.get("ts") and abs(time.time() - float(payload.get("ts"))) > 300:
-        return
+    # שיוך/הסרה מכיתה בטוחים גם באיחור (מגיעים מהענן אחרי עד 15 דקות) – מקבלים עד שעה
+    max_age = 3600 if payload.get("command") in ("ASSIGN_CLASS", "UNASSIGN_CLASS", "CLEAR_CLASSES") else 300
+    if cid and payload.get("ts"):
+        off = teacher_clk.get(payload.get("teacher_ip") or "", teacher_clk.get(sender_ip or "", 0.0))
+        if abs(time.time() + off - float(payload.get("ts"))) > max_age: return
     if cid and payload.get("command") != "TEACHER_SCREEN_FRAME":
         with cmd_lock:
             if cid in seen_cmd_ids:
@@ -703,14 +852,19 @@ def handle_incoming(raw_str, sender_ip=None):
     cmd = payload.get("command")
     targets = payload.get("targets")
     if isinstance(targets, list) and COMPUTER_NAME not in targets and "ALL" not in targets: return
+    if cid and cmd not in ("TEACHER_SCREEN_FRAME", "PING_STUDENT"):
+        rx_cids.append(str(cid)[-14:])
+        del rx_cids[:-8]
 
     # הסרת שיוך לכיתה לא דורשת רישיון/מושב – כדי שתמיד אפשר יהיה לנקות כיתות ישנות או של מורים אחרים
     if cmd in ("UNASSIGN_CLASS", "CLEAR_CLASSES"):
-        _remove_classes(None if cmd == "CLEAR_CLASSES" else payload.get("class_name"))
+        if _cls_cmd_fresh(payload): _remove_classes(None if cmd == "CLEAR_CLASSES" else payload.get("class_name"))
+        else: send_instant_status_ping()
         return
 
     if not is_license_valid():
         if cmd in ("UNLOCK", "EXIT_EXAM", "STOP_TEACHER_BROADCAST", "CLEAR_HELP"): cmd_queue.put(("UNLOCK", None))
+        elif cmd == "TEACHER_MSG" and payload.get("from_admin") and payload.get("text"): cmd_queue.put(("ADMIN_MSG", str(payload.get("text"))[:520]))
         return
 
     if cmd == "LOCK": cmd_queue.put(("LOCK", None))
@@ -743,6 +897,7 @@ def handle_incoming(raw_str, sender_ip=None):
     elif cmd == "DISMISS_PAIRING": cmd_queue.put(("DISMISS_PAIRING", None))
     elif cmd == "ASSIGN_CLASS":
         nc = payload.get("class_name")
+        if not _cls_cmd_fresh(payload): nc = None
         if nc and nc not in assigned_classes:
             assigned_classes.append(nc)
             open(CLASSES_FILE, "w", encoding="utf-8").write(json.dumps(assigned_classes, ensure_ascii=False))
@@ -766,18 +921,21 @@ def handle_incoming(raw_str, sender_ip=None):
                 return
             last_url_opened = u
             last_url_time = now_u
-        webbrowser.open(u)
+        open_url_in(u, str(payload.get("browser", "")))
     elif cmd == "START_EXAM" and payload.get("url"):
         try: mins = int(payload.get("minutes", 90))
         except Exception: mins = 90
-        cmd_queue.put(("START_EXAM", (payload.get("url"), mins, str(payload.get("allow", "")))))
+        cmd_queue.put(("START_EXAM", (payload.get("url"), mins, str(payload.get("allow", "")), str(payload.get("browser", "")), payload.get("links") is True)))
     elif cmd == "EXIT_EXAM": cmd_queue.put(("EXIT_EXAM", None))
-    elif cmd == "TEACHER_MSG" and payload.get("text"): cmd_queue.put(("TEACHER_MSG", payload.get("text")))
+    elif cmd in ("EXAM_SITE_OK", "EXAM_SITE_DENY"): cmd_queue.put((cmd, str(payload.get("req_id", ""))))
+    elif cmd == "TEACHER_MSG" and payload.get("text"): cmd_queue.put(("ADMIN_MSG", str(payload.get("text"))[:520]) if payload.get("from_admin") else ("TEACHER_MSG", payload.get("text")))
     elif cmd == "REQUEST_SCREEN":
         b64 = capture_screen_b64(480, 270)
         if b64: send_to_teacher({"type": "screen_frame", "computer": COMPUTER_NAME, "image_b64": b64}, urgent=True)
-    elif cmd == "SHUTDOWN": run_hidden("shutdown /s /t 3")
-    elif cmd == "RESTART": run_hidden("shutdown /r /t 3")
+    elif cmd == "SHUTDOWN":
+        if _power_cmd_once(cid): run_hidden("shutdown /s /t 3")
+    elif cmd == "RESTART":
+        if _power_cmd_once(cid): run_hidden("shutdown /r /t 3")
 
 # ---------------------------------------------------------------------
 #  עדכון אוטומטי של סוכן התלמיד
@@ -908,7 +1066,10 @@ def process_gui():
             elif act == "UPDATE_PILL": update_pill()
             elif act == "START_EXAM": start_strict_exam(*d)
             elif act == "EXIT_EXAM": stop_strict_exam()
+            elif act in ("EXAM_SITE_OK", "EXAM_SITE_DENY"): exam_site_answer(d, act == "EXAM_SITE_OK")
+            elif act == "CLOSE_SITE_DIALOG": close_site_dialog()
             elif act == "TEACHER_MSG": open_teacher_message_popup(d)
+            elif act == "ADMIN_MSG": open_teacher_message_popup(d, True)
         except Exception: pass
     root.after(150, process_gui)
 
@@ -921,6 +1082,16 @@ def udp_listener():
             try: handle_incoming(data.decode("utf-8"), addr[0])
             except Exception: pass
     except Exception: pass
+
+def udp_reply_listener():
+    """תשובות המורה לדיווח ה-UDP שלנו. עובר גם כשחומת האש חוסמת פניות נכנסות (זו תשובה לחבילה שיצאה מאיתנו),
+    וכך גם מחשב שעוד לא מכיר אף מורה לומד את כתובתה ומקבל את הפקודות שלה."""
+    while True:
+        try:
+            data, addr = udp_tx.recvfrom(65500)
+            handle_incoming(data.decode("utf-8", errors="ignore"), addr[0])
+        except Exception:
+            time.sleep(0.5)
 
 def toggle_help_btn():
     global help_requested, help_ticket_id, help_seq, pill_hidden
@@ -973,6 +1144,7 @@ def hotkey_watcher():
         time.sleep(0.18)
 
 root = tk.Tk(); root.withdraw()
+ui.enable_clipboard(root)
 sw_init, sh_init = root.winfo_screenwidth(), root.winfo_screenheight()
 PILL_W, PILL_H = 510, 32
 PILL_X, PILL_Y = max(10, sw_init - 525), max(10, sh_init - 82)
@@ -980,6 +1152,7 @@ pill = None
 pill_lbl = None
 help_btn = None
 mini_btn = None
+exam_btns = []
 MINI_W, MINI_H = 112, 28
 
 def destroy_pill_window():
@@ -1040,6 +1213,23 @@ def create_pill_window():
     pill_lbl.pack(side=tk.RIGHT, padx=6)
     fit_pill()
 
+def exam_buttons():
+    """בזמן מבחן נוספים לתגית: בקשת אתר, ואחרי אישור – מעבר בין המבחן לאתר."""
+    for b in list(exam_btns):
+        try: b.destroy()
+        except Exception: pass
+    exam_btns.clear()
+    if pill is None or not exam_guard.active: return
+    items = [("⏳ בטל בקשת אתר", "#dc2626", site_btn_click) if exam_req else ("🌐 בקש אתר", "#7e22ce", site_btn_click)]
+    if exam_guard.approved:
+        items += [("↩ למבחן", "#059669", exam_guard.show_exam), ("לאתר", "#0369a1", exam_guard.show_site)]
+    for t, bg, fn in items:
+        b = tk.Button(pill, text=t, bg=bg, fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=8, pady=3, cursor="hand2", command=fn)
+        b.pack(side=tk.LEFT, padx=2); exam_btns.append(b)
+    if pill_collapsed:
+        pill.update_idletasks()
+        pill.geometry(f"{pill.winfo_reqwidth()}x{pill.winfo_reqheight()}+{max(0, sw_init - pill.winfo_reqwidth() - 14)}+{PILL_Y}")
+
 def fit_pill():
     """גודל התגית נקבע לפי התוכן ונצמד לפינה הימנית-תחתונה; אף כפתור לא נחתך."""
     if pill is None or pill_collapsed: return
@@ -1056,6 +1246,10 @@ def update_pill():
         destroy_pill_window()
         return
     create_pill_window()
+    had_exam_btns = bool(exam_btns)
+    exam_buttons()
+    if pill_collapsed and had_exam_btns and not exam_btns:       # המבחן נגמר – התגית הקטנה חוזרת לגודלה
+        destroy_pill_window(); create_pill_window()
     disp = student_name if student_name else COMPUTER_NAME
     lk = " 🔒" if name_locked else ""
     dot = "🟢" if is_license_valid() else "🔴"
@@ -1072,6 +1266,7 @@ def update_pill():
 update_pill()
 start_student_tcp_server()
 threading.Thread(target=udp_listener, daemon=True).start()
+threading.Thread(target=udp_reply_listener, daemon=True).start()
 threading.Thread(target=tx_worker_loop, daemon=True).start()
 core.start_relay_updater(_update_base, os.path.join(DATA_DIR, "relay.json"))
 threading.Thread(target=cloud_command_poll_loop, daemon=True).start()
@@ -1080,7 +1275,8 @@ threading.Thread(target=update_poll_loop, daemon=True).start()
 lock_hook = KeyHook(lambda: overlay_lock is not None, blocker=lock_key_blocked)
 try: lock_hook.start()
 except Exception: pass
-try: exam_guard.resume_if_needed()
+try:
+    if exam_guard.resume_if_needed(): update_pill()
 except Exception: pass
 root.after(150, process_gui)
 root.mainloop()

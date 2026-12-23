@@ -3,6 +3,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog
 import json, time, threading, os, sys, random, socket, datetime, csv, ssl, urllib.request, shutil
 import icad_core as core
+import icad_ui as ui
 
 def _cfg(v, d):
     return d if str(v).startswith("__ICAD_") else v
@@ -19,7 +20,7 @@ PLAIN_HEADERS = {
 }
 
 def cloud_room(sym, suffix, back=0):
-    return f"ic274_{sym}_{suffix}_{int(time.time() // 600) - back}"
+    return f"ic274_{sym}_{suffix}_{int(core.cloud_time() // 600) - back}"
 
 def wrap_cloud_msg(payload_dict):
     return ("ICAD_PKT:" + json.dumps(payload_dict, ensure_ascii=False)).encode("utf-8")
@@ -259,6 +260,7 @@ def export_excel_csv():
     messagebox.showinfo("ייצוא הושלם", f"הדוח נשמר:\n{path}")
 
 app = tk.Tk(); app.title(f"iCademiA License Admin v{APP_VERSION}"); app.geometry("1240x700"); app.configure(bg="#eef2f7")
+ui.enable_clipboard(app)
 style = ttk.Style()
 try:
     style.theme_use("clam")

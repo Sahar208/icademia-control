@@ -5,7 +5,7 @@ icad_core – ליבה משותפת למורה / תלמיד / אדמין
   2. רישיונות חתומים (ICAD1 token) + LicenseManager עם "רישיון ניסיון" מובנה
   3. עדכון אוטומטי: manifest חתום, הורדה עם אימות SHA-256, החלפת exe וחזרה לפעולה
 """
-import base64, datetime, hashlib, json, os, re, secrets, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.request
+import base64, datetime, email.utils, hashlib, json, os, re, secrets, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.request
 
 # =====================================================================
 #  1.  Ed25519
@@ -380,10 +380,31 @@ def vtuple(v):
 def is_url(base):
     return str(base).lower().startswith(("http://", "https://"))
 
+# ----- שעון הענן -----
+# שמות חדרי הענן נגזרים מהשעה. במחשב עם שעון שגוי הדיווחים הגיעו לחדר של שעה אחרת, ולכן האדמין לא ראה אותו.
+# לומדים את השעה הנכונה מכותרת Date של כל תשובה מהרשת, בלי בקשה נוספת ובלי לגעת בשעון של Windows.
+_clock = {"off": 0.0}
+
+def note_server_date(headers):
+    try:
+        dt = email.utils.parsedate_to_datetime(headers.get("Date"))
+        srv = dt.timestamp() + max(0, int(headers.get("Age") or 0))
+        if srv < 1767225600: return                     # לפני 2026: כותרת לא הגיונית
+        off = srv - time.time()
+        _clock["off"] = off if abs(off) > 30 else 0.0   # הפרש קטן הוא רק עיכוב ברשת
+    except Exception:
+        pass
+
+def cloud_time():
+    """השעה הנכונה לחדרי הענן, גם כשהשעון של המחשב שגוי."""
+    return time.time() + _clock["off"]
+
 def read_source(base, name, timeout=15, max_bytes=8 * 1024 * 1024):
     if is_url(base):
         url = base.rstrip("/") + "/" + name + "?_=" + str(int(time.time()))
-        return urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout, context=_ssl).read(max_bytes)
+        with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout, context=_ssl) as r:
+            note_server_date(r.headers)
+            return r.read(max_bytes)
     return open(os.path.join(base, name), "rb").read(max_bytes)
 
 def fetch_manifest(base, pub_hex):
@@ -466,7 +487,10 @@ if not errorlevel 1 goto done
 set /a TRIES+=1
 taskkill /f /im "%~nx2" >nul 2>&1
 if %TRIES% lss 45 goto retry
-echo [%date% %time%] FAILED to replace target after %TRIES% tries >> "%LOG%"
+echo [%date% %time%] FAILED to replace target after %TRIES% tries - starting the existing exe again >> "%LOG%"
+rem never leave the app dead: the loop above killed it, so bring back whatever exe is there
+start "" /d "%~dp2" "%TARGET%"
+del /f /q "%~f0" >nul 2>&1
 exit /b 1
 :done
 echo [%date% %time%] replaced OK, waiting for old temp dir cleanup >> "%LOG%"
@@ -1037,9 +1061,11 @@ def cloud_urlopen(req, timeout=5, context=None):
     for b in bases:
         try:
             r2 = urllib.request.Request(b + path, data=data, method=method, headers=headers)
-            body = urllib.request.urlopen(r2, timeout=timeout, context=context or _ssl).read()
+            with urllib.request.urlopen(r2, timeout=timeout, context=context or _ssl) as r:
+                body, hdrs = r.read(), r.headers
             if body.lstrip()[:1] == b"<":
                 raise IOError("blocked by network filter")              # דף חסימה של מסנן תוכן
+            note_server_date(hdrs)
             _relay["bad"].pop(b, None)
             return _Body(body)
         except urllib.error.HTTPError as e:
@@ -1069,3 +1095,62 @@ def schools_from_licenses(base, pub_hex):
         except Exception:
             pass
     return out
+
+
+# =====================================================================
+# 11. פקודות מהאדמין (ADMIN_CMD): שחרור נעילה והודעות, לפי בית ספר / שכבה / כיתה / מחשב
+# =====================================================================
+def norm_cls(n):
+    t = str(n or "").strip()
+    if t.startswith("כיתה"): t = t[4:]
+    return "".join(ch for ch in t if ch not in " \t'\"׳״-_").lower()
+
+def grade_of(n):
+    """שכבה = האותיות שלפני המספר: ח1 → ח, י״א2 → יא."""
+    t = norm_cls(n); i = 0
+    while i < len(t) and not t[i].isdigit(): i += 1
+    return t[:i]
+
+def admin_match(scope, comp, classes):
+    lvl = (scope or {}).get("level")
+    vals = [str(v) for v in ((scope or {}).get("values") or [])]
+    if lvl == "school": return True
+    if lvl == "computer": return str(comp) in vals
+    if lvl == "class":
+        nv = {norm_cls(v) for v in vals}
+        return any(norm_cls(c) in nv for c in (classes or []))
+    if lvl == "grade":
+        gv = {norm_cls(v) for v in vals}
+        return any(grade_of(c) in gv for c in (classes or []))
+    return False
+
+_LINK_RE = re.compile(r"https?://[^\s<>\"]+", re.I)
+
+def split_link(text):
+    """קישור בהודעה מהאדמין → (הטקסט להצגה, הקישור או ""). האדמין שולח את הקישור כשורה האחרונה של ההודעה,
+    כך שגרסאות ישנות מציגות אותו כטקסט. שורה כזו מוסרת מהטקסט; קישור שנכתב בתוך המשפט נשאר בו."""
+    text = str(text or "").strip()
+    head, _, last = text.rpartition("\n")
+    if _LINK_RE.fullmatch(last.strip()): return head.strip(), last.strip()
+    m = _LINK_RE.search(text)
+    return text, (m.group(0).rstrip(".,;:!?)]}'") if m else "")
+
+def link_label(url):
+    """כיתוב הכפתור, עם שם האתר כדי שיהיה ברור לאן הוא מוביל."""
+    host = re.sub(r"^https?://([^/?#]*@)?", "", url, flags=re.I)
+    host = re.split(r"[/?#]", host)[0]
+    return "🔗 פתיחת הקישור" + (f"\n{host[:45]}" if host else "")
+
+def admin_cmd_ok(p, seen, sym):
+    """פקודה טרייה (עד ttl, לכל היותר 30 דקות), של בית הספר הזה, ולא שהתקבלה כבר."""
+    i = str(p.get("id") or "")
+    if not i or i in seen: return False
+    try: age = cloud_time() - float(p.get("ts") or 0)
+    except Exception: return False
+    try: ttl = min(float(p.get("ttl") or 900), 1800)
+    except Exception: ttl = 900
+    if age > ttl or age < -300: return False
+    if sym and str(p.get("school_symbol") or "") not in ("", str(sym)): return False
+    if len(seen) > 2000: seen.clear()
+    seen.add(i)
+    return True
