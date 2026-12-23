@@ -1242,14 +1242,19 @@ def create_pill_window():
 
 def exam_buttons():
     """בזמן מבחן נוספים לתגית: בקשת אתר, ואחרי אישור – מעבר בין המבחן לאתר."""
+    items = []
+    if pill is not None and exam_guard.active:
+        items.append(("⏳ בטל בקשת אתר", "#dc2626", site_btn_click) if exam_req else ("🌐 בקש אתר", "#7e22ce", site_btn_click))
+        if exam_guard.approved:
+            items += [("↩ למבחן", "#059669", exam_guard.show_exam), ("לאתר", "#0369a1", exam_guard.show_site)]
+    try: same = bool(items) and [b["text"] for b in exam_btns] == [t for t, _, _ in items]
+    except Exception: same = False                       # התגית נבנתה מחדש
+    if same: return                                      # לא בונים מחדש בלי צורך: לחיצה באמצע הבנייה הולכת לאיבוד
     for b in list(exam_btns):
         try: b.destroy()
         except Exception: pass
     exam_btns.clear()
-    if pill is None or not exam_guard.active: return
-    items = [("⏳ בטל בקשת אתר", "#dc2626", site_btn_click) if exam_req else ("🌐 בקש אתר", "#7e22ce", site_btn_click)]
-    if exam_guard.approved:
-        items += [("↩ למבחן", "#059669", exam_guard.show_exam), ("לאתר", "#0369a1", exam_guard.show_site)]
+    if not items: return
     for t, bg, fn in items:
         b = tk.Button(pill, text=t, bg=bg, fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=8, pady=3, cursor="hand2", command=fn)
         b.pack(side=tk.LEFT, padx=2); exam_btns.append(b)

@@ -1075,10 +1075,13 @@ class ExamGuard:
         if n % 15 == 0:
             self._taskbar(False)
         while (self.main_tab or self.site_tab) and not self._goto.empty():               # רק אחרי שלשונית המבחן זוהתה
-            try:
-                self._do_goto(self._goto.get_nowait())
-            except Exception:
-                pass
+            dest = self._goto.get_nowait()
+            for _ in range(3):                                       # הדפדפן עמוס לרגע – מנסים שוב, שלא תלך לאיבוד לחיצה
+                try:
+                    self._do_goto(dest)
+                    break
+                except Exception:
+                    time.sleep(0.2)
         if n % 3 == 0:
             self._check_tabs()
 
