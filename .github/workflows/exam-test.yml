@@ -27,3 +27,18 @@ jobs:
         with:
           name: shots
           path: shots
+
+  # מסך המורה על Windows: תפריטים, כפתורים ואייקונים צבעוניים, עם צילומי מסך בלוג
+  teacher-screen:
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install --quiet pillow
+      - run: python tests/teacher_screen_test.py
+        timeout-minutes: 3
+        env:
+          SHOTS_IN_LOG: "1"

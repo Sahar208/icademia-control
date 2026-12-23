@@ -7,6 +7,7 @@ import random
 from concurrent.futures import ThreadPoolExecutor
 import icad_core as core
 import icad_ui as ui
+from icad_menu import PopMenu, IconLabel, split_icon, icon, icon_px, rtl
 
 def _cfg(v, d):
     return d if str(v).startswith("__ICAD_") else v
@@ -49,7 +50,9 @@ def mkbtn(parent, text, bg, fg, cmd, font=("Segoe UI", 9, "bold"), padx=8, pady=
 def soft_btn(parent, text, cmd, font=("Segoe UI", 9, "bold"), padx=10, pady=3):
     """כפתור אחיד ללא צבע (הצבע שמור למצבים שדורשים תשומת לב). ממקמים את b.box, שמצייר את המסגרת."""
     box = tk.Frame(parent, bg="#cbd5e1")
-    b = tk.Button(box, text=text, disabledforeground="#94a3b8", relief="flat", bd=0, highlightthickness=0, font=font, padx=padx, pady=pady, cursor="hand2", command=cmd)
+    key, text = split_icon(text)
+    img = dict(image=icon(parent, key, icon_px(parent, font)), compound=tk.RIGHT) if key else {}
+    b = tk.Button(box, text=rtl(text), **img, disabledforeground="#94a3b8", relief="flat", bd=0, highlightthickness=0, font=font, padx=padx, pady=pady, cursor="hand2", command=cmd)
     b.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
     b.box = box
     b.bind("<Enter>", lambda e: b.config(bg=_shade(b.base, 0.95)) if str(b["state"]) != "disabled" else None)
@@ -67,9 +70,9 @@ def drop_btn(parent, text, items, before_open=None, **kw):
     """כפתור שפותח תפריט. items = [(כיתוב, פעולה)]; before_open(menu) נקרא לפני כל פתיחה."""
     def _open():
         if before_open: before_open(menu)
-        menu.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+        menu.tk_popup(b.winfo_rootx() + b.winfo_width(), b.winfo_rooty() + b.winfo_height() + 2, min_x=b.winfo_rootx())
     b = soft_btn(parent, text, _open, **kw)
-    menu = tk.Menu(b, tearoff=0, font=("Segoe UI", 10, "bold"))
+    menu = PopMenu(b)
     for label, cmd in items: menu.add_command(label=label, command=cmd)
     b.menu = menu
     return b
@@ -159,7 +162,7 @@ def fit_text(text, font, max_w):
     return _fit_cache[key]
 
 def chip(parent, text, bg=None, fg="#e2e8f0"):
-    return tk.Label(parent, text=text, bg=bg or C["dark2"], fg=fg, font=("Segoe UI", 9, "bold"), padx=9, pady=3)
+    return IconLabel(parent, text=text, bg=bg or C["dark2"], fg=fg, font=("Segoe UI", 9, "bold"), padx=9, pady=3)
 
 TEACHER_COMP = socket.gethostname()
 # פורט ייעודי – לא 11100 (Veyon). המורה יוזם חיבור TCP אל התלמידים בפורט הזה.
@@ -648,18 +651,27 @@ def check_updates(force_push=False):
         upd_state["msg"] = "לא הוגדר מקור עדכונים"; return
     if not UPD.try_begin(): return
     try:
-        raw = None
-        try: raw = json.loads(core.read_source(base, "manifest.json").decode("utf-8"))
-        except Exception: pass
-        man = core.open_blob(raw, PUBKEY) if raw else None
+        raw = man = None
+        # בלחיצה על "בדוק עכשיו" שואלים גם את GitHub ישירות, כדי לא לפספס גרסה שפורסמה בדקות האחרונות
+        for read in ([core.read_source, core.read_fresh] if force_push else [core.read_source]):
+            try:
+                r = json.loads(read(base, "manifest.json").decode("utf-8"))
+                m = core.open_blob(r, PUBKEY)
+                if m and (not man or core.vtuple(m["version"]) > core.vtuple(man["version"])): raw, man = r, m
+            except Exception: pass
         upd_state["last"] = time.time()
         if not man:
             upd_state["msg"] = "אין גישה למקור העדכונים (או חתימה לא תקינה)"; return
         upd_state["man"], upd_state["blob"] = man, raw
         newer_t, newer_s = UPD.newer(man, "teacher"), UPD.newer(man, "student")
-        if newer_t and UPD.stage_from_base(man, "teacher", base): upd_state["staged_teacher"] = man["version"]
-        if newer_s: UPD.stage_from_base(man, "student", base)
-        upd_state["msg"] = f"גרסה אחרונה בשרת: {man['version']}" + (" · עדכון מוכן" if (newer_t or newer_s) else " · אתה מעודכן")
+        found = f"גרסה אחרונה בשרת: {man['version']}"
+        if newer_t or newer_s: upd_state["msg"] = found + " · ⏳ מוריד את העדכון, זה יכול לקחת כמה דקות…"
+        ok_t = not newer_t or UPD.stage_from_base(man, "teacher", base)
+        if newer_t and ok_t: upd_state["staged_teacher"] = man["version"]
+        ok_s = not newer_s or UPD.stage_from_base(man, "student", base)
+        if not (newer_t or newer_s): upd_state["msg"] = found + " · אתה מעודכן"
+        elif ok_t and ok_s: upd_state["msg"] = found + " · עדכון מוכן"
+        else: upd_state["msg"] = found + " · ⚠️ ההורדה נכשלה. בדוק את החיבור לאינטרנט ולחץ שוב 'בדוק עכשיו'"
     except Exception as e:
         upd_state["msg"] = "שגיאת עדכון: " + str(e)[:60]
     finally:
@@ -1850,8 +1862,15 @@ def open_update_dialog():
             try: w.after(0, _fill)
             except Exception: pass
         threading.Thread(target=run, daemon=True).start()
+        w.after(1000, _follow)
+    def _follow():
+        """מציג את ההתקדמות כל עוד בדיקה או הורדה רצות (גם אם התחילו ברקע)."""
+        if not w.winfo_exists(): return
+        _fill()
+        if UPD.busy: w.after(1000, _follow)
     def _now():
-        if not UPD.best_staged("teacher"): messagebox.showinfo("עדכון", "אין עדכון מוכן להתקנה."); return
+        if not UPD.best_staged("teacher"):
+            messagebox.showinfo("עדכון", "העדכון עדיין יורד. נסה שוב בעוד דקה." if UPD.busy else "אין עדכון מוכן להתקנה. לחץ קודם 'בדוק עכשיו'.", parent=w); return
         if messagebox.askyesno("עדכון", "התוכנה תיסגר ותיפתח מחדש בגרסה החדשה. להמשיך?"): apply_teacher_update_now()
     def _folder():
         d = filedialog.askdirectory(title="בחר תיקייה שמכילה manifest.json והקבצים (release)")
@@ -1868,7 +1887,7 @@ def open_update_dialog():
     mkbtn(bf, "↩️ חזור למקור ברירת מחדל", "#f1f5f9", "#334155", _clear, padx=12, pady=5).pack(side=tk.RIGHT, padx=4)
     tk.Label(w, text="כל עדכון חתום דיגיטלית ע\"י היוצר ומאומת (חתימה + SHA-256) לפני התקנה – קובץ מזויף ייפסל.\nהמורה מוריד פעם אחת ומפיץ לכיתה ברשת המקומית (פורט 44557), בלי שכל תלמיד יצטרך אינטרנט.",
              bg=C["panel"], fg=C["mute"], font=("Segoe UI", 9), justify="right", wraplength=580).pack(padx=14, pady=10)
-    _fill()
+    _follow()
 
 # ---------- בחירת דפדפן אצל התלמיד ----------
 BROWSERS_OPEN = [("", "ללא בחירה (דפדפן ברירת המחדל)"), ("edge", "Microsoft Edge"), ("chrome", "Google Chrome"), ("firefox", "Firefox")]
@@ -2782,7 +2801,7 @@ def build_dashboard():
         if not ch:
             cls_info_lbl.config(text="⚠️ בחר או צור כיתה", fg=C["bad"]); join_btn.pack_forget()
         elif ch in classes_list:
-            cls_info_lbl.config(text=f"{n_on} תלמידים", fg="#475569"); join_btn.pack_forget()
+            cls_info_lbl.config(text=rtl(f"{n_on} תלמידים"), fg="#475569"); join_btn.pack_forget()
         else:
             cls_info_lbl.config(text=f"🏫 כיתה של בית הספר · {n_on} תלמידים", fg="#92400e")
             if not join_btn.winfo_ismapped(): join_btn.pack(side=tk.RIGHT, padx=2, after=cls_info_lbl)
@@ -2851,7 +2870,7 @@ def build_dashboard():
     status_lbl = tk.Label(status_bar, text="", bg=C["dark"], fg="#94a3b8", font=("Segoe UI", 8)); status_lbl.pack(side=tk.RIGHT)
     tk.Label(status_bar, text="Veyon נפרד · פורט בקרה TCP " + str(CTRL_PORT), bg=C["dark"], fg="#64748b", font=("Segoe UI", 8)).pack(side=tk.LEFT)
 
-    chat_f = tk.LabelFrame(app, text="💬 הודעות צ'אט מתלמידים", bg="#ffffff", fg="#475569", font=("Segoe UI", 8, "bold"), padx=6, pady=1)
+    chat_f = tk.LabelFrame(app, text="הודעות צ'אט מתלמידים", bg="#ffffff", fg="#475569", font=("Segoe UI", 8, "bold"), padx=6, pady=1)
     chat_f.pack(fill=tk.X, padx=8, pady=1, side=tk.BOTTOM)
     chat_lb = tk.Listbox(chat_f, height=2, font=("Segoe UI", 8), bd=0, bg="#f8fafc", highlightthickness=0); chat_lb.pack(fill=tk.X)
 
@@ -2943,9 +2962,9 @@ def build_dashboard():
     tr.bind("<ButtonRelease-1>", _tree_end)
     tr.bind("<Double-1>", _on_tree_double)
 
-    ctx_menu = tk.Menu(app, tearoff=0, font=("Segoe UI", 9, "bold"))
-    ctx_name_menu, ctx_cls_menu, ctx_pc_menu = (tk.Menu(ctx_menu, tearoff=0, font=("Segoe UI", 9, "bold")) for _ in range(3))
-    ctx_assign_menu, ctx_unassign_menu = (tk.Menu(ctx_cls_menu, tearoff=0, font=("Segoe UI", 9, "bold")) for _ in range(2))
+    ctx_menu = PopMenu(app)
+    ctx_name_menu, ctx_cls_menu, ctx_pc_menu = (PopMenu(app) for _ in range(3))
+    ctx_assign_menu, ctx_unassign_menu = (PopMenu(app) for _ in range(2))
     ctx_c = [None]
     ctx_menu.add_command(label="👁️ צפה במסך בגדול", command=lambda: watch_live(ctx_c[0]))
     ctx_menu.add_command(label="💬 שלח הודעה לתלמיד זה", command=lambda: (lambda m: broadcast_cmd({"command": "TEACHER_MSG", "text": m, "targets": [ctx_c[0]]}) if m else None)(simpledialog.askstring("הודעה אישית", "הקלד הודעה:")))
@@ -3010,7 +3029,7 @@ def build_dashboard():
         ctx_help_shown[0] = comp in sticky_help_active or bool(active_students.get(comp, {}).get("help_requested"))
         if ctx_help_shown[0]:       # רק כשהתלמיד ביקש עזרה, ואז ראשון בתפריט
             ctx_menu.insert_separator(0)
-            ctx_menu.insert_command(0, label="✅ סמן שהעזרה טופלה", command=lambda: clear_student_help_immediately([ctx_c[0]]))
+            ctx_menu.insert_command(0, label="✅ סמן שהעזרה טופלה", tone="help", command=lambda: clear_student_help_immediately([ctx_c[0]]))
         _rebuild_ctx_submenus()
         ctx_menu.tk_popup(e.x_root, e.y_root)
 
@@ -3018,7 +3037,7 @@ def build_dashboard():
 
     sg_outer = tk.LabelFrame(main_pane, bg="#ffffff", padx=4, pady=3)
     sg_head = tk.Frame(sg_outer, bg="#ffffff")
-    tk.Label(sg_head, text="🖥️ מסכי התלמידים (קליק או גרירה לסימון | דאבל-קליק להגדלה | קליק ימני לתפריט)", bg="#ffffff", fg="#334155", font=("Segoe UI", 9, "bold")).pack(side=tk.RIGHT, padx=(6, 2))
+    IconLabel(sg_head, text="🖥️ מסכי התלמידים (קליק או גרירה לסימון | דאבל-קליק להגדלה | קליק ימני לתפריט)", bg="#ffffff", fg="#334155", font=("Segoe UI", 9, "bold")).pack(side=tk.RIGHT, padx=(6, 2))
     sel_lbl = tk.Label(sg_head, text="", bg="#f1f5f9", fg="#475569", font=("Segoe UI", 9, "bold"), padx=8, pady=1); sel_lbl.pack(side=tk.RIGHT, padx=4)
     sel_clear_btn = mkbtn(sg_head, "✖ נקה סימון", "#f1f5f9", "#475569", lambda: _clear_checks(), font=("Segoe UI", 8, "bold"), padx=6, pady=0)
     sg_outer.config(labelwidget=sg_head)
@@ -3180,7 +3199,7 @@ def build_dashboard():
         chip_total.config(text=f"💻 {len(online)} מחוברים / {len(active_students)}")
         chip_wired.config(text=f"🔌 קווי {n_wired}")
         chip_wifi.config(text=f"📶 Wi-Fi {n_wifi}")
-        if cloud_state["poll_ok"] and now - cloud_state["poll_ok"] < 30:
+        if cloud_state["poll_ok"] and now - cloud_state["poll_ok"] < 150:        # הענן נבדק פעם בדקה; אדום רק אחרי שתי בדיקות שנכשלו
             chip_cloud.config(text="☁️ ענן 443: תקין", bg="#065f46", fg="#d1fae5")
         else:
             chip_cloud.config(text="☁️ ענן 443: לא זמין", bg="#7f1d1d", fg="#fecaca")
@@ -3211,7 +3230,7 @@ def build_dashboard():
             sn, cp, tx = incoming_chats.get()
             chat_lb.insert(0, f"[{time.strftime('%H:%M:%S')}] {sn} ({cp}): {tx}")
         vis = get_vis()
-        view_count_lbl.config(text=f"({len(vis)} מתוך {len(active_students)})")
+        view_count_lbl.config(text=rtl(f"({len(vis)} מתוך {len(active_students)})"))
         saved = tr.selection()
         ex = set(tr.get_children())
         for o in (ex - set(vis.keys())): tr.delete(o); row_look.pop(o, None); row_tag.pop(o, None)
@@ -3229,6 +3248,7 @@ def build_dashboard():
             elif inf.get("is_locked"): state_s = "🔒 נעול"
             elif inf.get("exam_mode"): state_s = "🛡️ מבחן"
             else: state_s = "🟢 פתוח"
+            state_s = state_s.replace("\ufe0f", "")        # Windows מצייר את הסימן הנלווה כרווח ריק
             vals = (f"{inf.get('student_name') or c}{lk_s}{hlp_s}", c, inf.get("lan_ip", ""), f"{net_ic} {net_v}", f"🔋 {bat_v}%", ",".join(inf.get("classes", [])), inf.get("active_window", ""), state_s)
             if is_hlp: row_tag[c] = "help_row"
             elif not is_on or c not in lic_set or student_issue(c, inf): row_tag[c] = "off_row"
@@ -3309,10 +3329,12 @@ def build_dashboard():
                 if inf.get("is_locked"):
                     cvs.create_rectangle(0, 0, card_w, card_h, fill="#0f172a", stipple="gray50", outline="")
                     cvs.create_rectangle(0, card_h-20, card_w, card_h, fill=C["locked"], outline="")
-                    cvs.create_text(card_w//2, card_h-10, text="🔒 נעול", fill="#ffffff", font=("Segoe UI", 8, "bold"))
+                    cvs.create_text(card_w//2, card_h-10, text="נעול", fill="#ffffff", font=("Segoe UI", 8, "bold"))
+                    cvs.create_image(card_w//2 + 28, card_h-10, image=icon(app, "🔒", 14))
                 elif inf.get("exam_mode"):
                     cvs.create_rectangle(0, card_h-20, card_w, card_h, fill="#7e22ce", outline="")
-                    cvs.create_text(card_w//2, card_h-10, text="🛡️ מצב מבחן", fill="#ffffff", font=("Segoe UI", 8, "bold"))
+                    cvs.create_text(card_w//2, card_h-10, text="מצב מבחן", fill="#ffffff", font=("Segoe UI", 8, "bold"))
+                    cvs.create_image(card_w//2 + 42, card_h-10, image=icon(app, "🛡️", 14))
                 if not has_seat:
                     cvs.create_rectangle(0, 0, card_w, card_h, fill="#0f172a", stipple="gray50", outline="")
                     cvs.create_text(card_w//2, card_h//2, text="⛔ אין מושב ברישיון", fill="#fecaca", font=("Segoe UI", 10, "bold"))
