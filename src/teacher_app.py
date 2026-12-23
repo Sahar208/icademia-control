@@ -2613,11 +2613,11 @@ def build_dashboard():
             for k in vis_keys: checked_computers.discard(k)
         else:
             for k in vis_keys: checked_computers.add(k)
+        _sync_checks()
     tr.heading("Check", text="☑", command=_toggle_all_checks)
     def _check_all_visible(_w=None):
         checked_computers.update(get_vis().keys())
-        try: _refresh_body()
-        except Exception: pass
+        _sync_checks()
     bind_select_all(app, _check_all_visible)     # Ctrl+A = סמן את כל המחשבים שבתצוגה
 
     drag_check_target = [True]
@@ -2629,11 +2629,13 @@ def build_dashboard():
                 checked_computers.discard(row_id); drag_check_target[0] = False
             else:
                 checked_computers.add(row_id); drag_check_target[0] = True
+            _sync_checks()
     def _on_tree_drag(e):
         row_id = tr.identify_row(e.y)
         if row_id:
             if drag_check_target[0]: checked_computers.add(row_id)
             else: checked_computers.discard(row_id)
+            _sync_checks()
     tr.bind("<Button-1>", _on_tree_click)
     tr.bind("<B1-Motion>", _on_tree_drag)
     tr.bind("<Double-1>", lambda e: watch_live())
@@ -2698,7 +2700,12 @@ def build_dashboard():
 
     tr.bind("<Button-3>", lambda e: (lambda r: (tr.selection_set(r), ctx_c.__setitem__(0, r), ctx_menu.tk_popup(e.x_root, e.y_root)) if r else None)(tr.identify_row(e.y)))
 
-    sg_outer = tk.LabelFrame(main_pane, text="🖥️ מסכי התלמידים בכיתה (קליק לסימון ☑ | דאבל-קליק להגדלה | קליק ימני לתפריט מלא)", bg="#ffffff", fg="#334155", font=("Segoe UI", 9, "bold"), padx=4, pady=3)
+    sg_outer = tk.LabelFrame(main_pane, bg="#ffffff", padx=4, pady=3)
+    sg_head = tk.Frame(sg_outer, bg="#ffffff")
+    tk.Label(sg_head, text="🖥️ מסכי התלמידים (קליק או גרירה לסימון | דאבל-קליק להגדלה | קליק ימני לתפריט)", bg="#ffffff", fg="#334155", font=("Segoe UI", 9, "bold")).pack(side=tk.RIGHT, padx=(6, 2))
+    sel_lbl = tk.Label(sg_head, text="", bg="#f1f5f9", fg="#475569", font=("Segoe UI", 9, "bold"), padx=8, pady=1); sel_lbl.pack(side=tk.RIGHT, padx=4)
+    sel_clear_btn = mkbtn(sg_head, "✖ נקה סימון", "#f1f5f9", "#475569", lambda: _clear_checks(), font=("Segoe UI", 8, "bold"), padx=6, pady=0)
+    sg_outer.config(labelwidget=sg_head)
     main_pane.add(sg_outer, weight=5)
 
     sg_canvas = tk.Canvas(sg_outer, bg=C["bg"], highlightthickness=0)
@@ -2726,9 +2733,122 @@ def build_dashboard():
     sg_canvas.bind("<Configure>", _sg_resized)
     sg_canvas.bind_all("<MouseWheel>", lambda e: sg_canvas.yview_scroll(int(-1*(e.delta/120)), "units"))
 
+    # ---------- סימון מחשבים: קליק, או גרירת מסגרת על כמה מסכים ----------
+    def _draw_checkbox(cb_, size, on):
+        cb_.delete("all"); cb_.config(width=size, height=size)
+        cb_.create_rectangle(1, 1, size - 2, size - 2, width=2, outline=C["brand"] if on else "#64748b", fill=C["brand"] if on else "#ffffff")
+        if on: cb_.create_line(size*0.24, size*0.52, size*0.43, size*0.71, size*0.77, size*0.29, width=3, fill="#ffffff")
+
+    def _paint_card(c):
+        """צבעי הכרטיס ותיבת הסימון, לפי מסומן / מבקש עזרה."""
+        w = card_widgets[c]; on = c in checked_computers; hlp = w["hlp"]
+        look = (on, hlp, w["box"])
+        if look == w["look"]: return
+        w["look"] = look
+        bg_col = "#fde68a" if hlp else ("#bfdbfe" if on else "#ffffff")
+        w["f"].config(bg=bg_col, highlightbackground=C["brand"] if on else (C["help"] if hlp else "#cbd5e1"))
+        for k in ("hd", "chk", "lf"): w[k].config(bg=bg_col)
+        w["lt"].config(bg=bg_col, fg="#9a3412" if hlp else ("#0c4a6e" if on else "#1e293b"))
+        _draw_checkbox(w["chk"], w["box"], on)
+
+    def _sync_checks():
+        """מציג מיד את הסימון בכרטיסים, בטבלה ובמונה, בלי לחכות לרענון."""
+        for c in card_widgets: _paint_card(c)
+        rows = tr.get_children(); n = 0
+        for c in rows:
+            on = c in checked_computers; n += on
+            mark = "☑" if on else "☐"
+            if tr.set(c, "Check") != mark: tr.set(c, "Check", mark)
+        if n:
+            sel_lbl.config(text=f"מסומנים {n} מתוך {len(rows)}", bg=C["brand"], fg="#ffffff")
+            if not sel_clear_btn.winfo_ismapped(): sel_clear_btn.pack(side=tk.RIGHT, padx=2)
+        else:
+            sel_lbl.config(text="אין מחשבים מסומנים · פעולות יחולו על כל המחשבים שבתצוגה", bg="#f1f5f9", fg="#475569")
+            sel_clear_btn.pack_forget()
+
+    def _clear_checks():
+        checked_computers.clear(); _sync_checks()
+
     def _toggle_card_check(comp_name):
         if comp_name in checked_computers: checked_computers.discard(comp_name)
         else: checked_computers.add(comp_name)
+        _sync_checks()
+
+    DRAG_MIN = 8            # תזוזה קטנה מזה (בפיקסלים) היא עדיין קליק
+    band = [tk.Frame(sg_canvas, bg=C["brand"]) for _ in range(4)]       # ארבע צלעות מסגרת הגרירה
+    drag = {}               # ריק = העכבר לא לחוץ
+    last_click = [None]
+
+    def _drag_pos():
+        """מיקום העכבר ביחס ללוח הכרטיסים (כולל מה שנגלל)."""
+        return app.winfo_pointerx() - sg.winfo_rootx(), app.winfo_pointery() - sg.winfo_rooty()
+
+    def _drag_press(e, comp=None):
+        _drag_end()
+        drag.update(x=e.x_root - sg.winfo_rootx(), y=e.y_root - sg.winfo_rooty(), comp=comp, src=e.widget, active=False, job=None)
+
+    def _drag_update():
+        x, y = _drag_pos()
+        x1, x2 = sorted((drag["x"], x)); y1, y2 = sorted((drag["y"], y))
+        hit = set()
+        for c, w in card_widgets.items():
+            f = w["f"]; fx, fy = f.winfo_x(), f.winfo_y()
+            if fx < x2 and fx + f.winfo_width() > x1 and fy < y2 and fy + f.winfo_height() > y1: hit.add(c)
+        # רק מה שהמסגרת נגעה בו משתנה; הקטנת המסגרת מחזירה את המצב הקודם
+        new = (drag["base"] | hit) if drag["mark"] else (drag["base"] - hit)
+        if new != checked_computers:
+            checked_computers.clear(); checked_computers.update(new); _sync_checks()
+        dx, dy = sg.winfo_rootx() - sg_canvas.winfo_rootx(), sg.winfo_rooty() - sg_canvas.winfo_rooty()
+        bx1, by1, bw, bh = x1 + dx, y1 + dy, max(2, x2 - x1), max(2, y2 - y1)
+        for b, (px, py, pw, ph) in zip(band, ((bx1, by1, bw, 2), (bx1, by1 + bh - 2, bw, 2), (bx1, by1, 2, bh), (bx1 + bw - 2, by1, 2, bh))):
+            b.place(x=px, y=py, width=pw, height=ph); tk.Misc.lift(b)
+
+    def _drag_motion(e):
+        if not drag: return
+        if not drag["active"]:
+            x, y = _drag_pos()
+            if max(abs(x - drag["x"]), abs(y - drag["y"])) < DRAG_MIN: return
+            # גרירה שמתחילה על מחשב מסומן מבטלת סימון, כמו בטבלה
+            drag.update(active=True, base=set(checked_computers), mark=drag["comp"] not in checked_computers)
+            drag["job"] = app.after(40, _drag_autoscroll)
+        _drag_update()
+
+    def _drag_autoscroll():
+        """גרירה אל מעבר לקצה העליון או התחתון גוללת את הלוח."""
+        if not drag: return
+        if not drag["src"].winfo_exists(): return _drag_end()       # המחשב נעלם מהלוח באמצע הגרירה
+        h = sg_canvas.winfo_height(); y = app.winfo_pointery() - sg_canvas.winfo_rooty()
+        step = -18 if y < 12 else (18 if y > h - 12 else 0)
+        total = max(sg.winfo_reqheight(), h)
+        if step and total > h:
+            top = min(max(0, sg_canvas.canvasy(0) + step), total - h)
+            sg_canvas.yview_moveto(top / total); sg_canvas.update_idletasks(); _drag_update()
+        drag["job"] = app.after(40, _drag_autoscroll)
+
+    def _drag_end():
+        if drag.get("job"): app.after_cancel(drag["job"])
+        drag.clear()
+        for b in band: b.place_forget()
+
+    def _drag_release(_e):
+        if not drag: return
+        comp, was_drag = drag["comp"], drag["active"]
+        _drag_end()
+        last_click[0] = None
+        if comp and not was_drag:
+            _toggle_card_check(comp); last_click[0] = comp
+
+    def _card_double(comp):
+        _drag_end()
+        if last_click[0] == comp: _toggle_card_check(comp)      # הקליק הראשון של הדאבל-קליק לא אמור לשנות סימון
+        last_click[0] = None
+        watch_live(comp)
+
+    def _bind_drag(w_el, comp=None):
+        w_el.bind("<Button-1>", lambda e: _drag_press(e, comp))
+        w_el.bind("<B1-Motion>", _drag_motion)
+        w_el.bind("<ButtonRelease-1>", _drag_release)
+    _bind_drag(sg_canvas); _bind_drag(sg)
 
     def _refresh_body():
         now = time.time()
@@ -2806,50 +2926,50 @@ def build_dashboard():
         lt_font = card_fonts["MATRIX36" if display_mode == "MATRIX36" else "BOTH"]; lf_font = card_fonts["foot"]
         view_w, view_h = sg_canvas.winfo_width(), sg_canvas.winfo_height()
         if view_w < 50: view_w, view_h = app.winfo_width() - 60, app.winfo_height() // 2      # לפני שהחלון צויר
-        # גובה כרטיס בלי התמונה: שתי שורות טקסט + פס צבע, שוליים ומסגרת
-        chrome_h = lt_font.metrics("linespace") + lf_font.metrics("linespace") + 37
+        box = 20 if display_mode == "MATRIX36" else 24       # גודל תיבת הסימון
+        # גובה כרטיס בלי התמונה: שורת השם עם תיבת הסימון + שורת הפרטים + פס צבע, שוליים ומסגרת
+        chrome_h = max(lt_font.metrics("linespace") + 2, box) + lf_font.metrics("linespace") + 35
         cols, card_w, card_h = card_layout(display_mode, len(vis), view_w, view_h, chrome_h, IS_COMPACT_14)
 
         idx = 0
         for c, inf in sorted(vis.items()):
             if c not in card_widgets:
-                f = tk.Frame(sg, bg="#ffffff", highlightbackground="#cbd5e1", highlightthickness=2, padx=0, pady=0)
+                f = tk.Frame(sg, bg="#ffffff", highlightbackground="#cbd5e1", highlightthickness=3, padx=0, pady=0)
                 strip = tk.Frame(f, height=5, bg=C["wired"]); strip.pack(fill=tk.X)
-                lt = tk.Label(f, text="", bg="#ffffff", fg="#1e293b", font=lt_font); lt.pack(padx=3, pady=(3, 0))
+                hd = tk.Frame(f, bg="#ffffff"); hd.pack(fill=tk.X, padx=4, pady=(3, 0))
+                chk = tk.Canvas(hd, width=box, height=box, bg="#ffffff", highlightthickness=0, cursor="hand2"); chk.pack(side=tk.RIGHT)
+                lt = tk.Label(hd, text="", bg="#ffffff", fg="#1e293b", font=lt_font); lt.pack(side=tk.RIGHT, fill=tk.X, expand=True)
                 cv = tk.Canvas(f, width=card_w, height=card_h, bg="#0f172a", highlightthickness=0); cv.pack(padx=4, pady=2)
                 lf_ = tk.Label(f, text="", bg="#ffffff", fg=C["mute"], font=lf_font); lf_.pack(padx=3, pady=(0, 3))
-                card_widgets[c] = {"f": f, "strip": strip, "lt": lt, "cv": cv, "lf": lf_, "p": None, "key": None}
-                for w_el in (f, strip, lt, cv, lf_):
-                    w_el.bind("<Button-1>", lambda e, x=c: _toggle_card_check(x))
-                    w_el.bind("<Double-1>", lambda e, x=c: watch_live(x))
+                card_widgets[c] = {"f": f, "strip": strip, "lt": lt, "cv": cv, "lf": lf_, "hd": hd, "chk": chk, "box": box, "hlp": False, "look": None, "p": None, "key": None}
+                for w_el in (f, strip, hd, chk, lt, cv, lf_):
+                    _bind_drag(w_el, c)
+                    if w_el is not chk: w_el.bind("<Double-1>", lambda e, x=c: _card_double(x))
                     w_el.bind("<Button-3>", lambda e, x=c: (ctx_c.__setitem__(0, x), ctx_menu.tk_popup(e.x_root, e.y_root)))
             w = card_widgets[c]
             w["cv"].config(width=card_w, height=card_h)
             w["f"].grid(row=idx//cols, column=idx%cols, padx=4, pady=4)
-            is_chk = c in checked_computers
             is_hlp = (c in sticky_help_active) or bool(inf.get("help_requested"))
             is_on = c in online
             net_v = inf.get("net_type", "קווי")
             is_wifi = "Wi-Fi" in net_v
-            chk_mark = "☑ " if is_chk else "☐ "
             lk_s = " 🔒" if inf.get("name_locked") else ""
             hlp_s = "✋ עזרה! " if is_hlp else ""
-            border_col = C["help"] if is_hlp else (C["brand"] if is_chk else "#cbd5e1")
-            bg_col = "#fde68a" if is_hlp else "#ffffff"
+            w["hlp"], w["box"] = is_hlp, box
+            _paint_card(c)
             if is_hlp: strip_col = C["help"]
             elif not is_on: strip_col = "#94a3b8"
             elif inf.get("is_locked"): strip_col = C["locked"]
             elif inf.get("exam_mode"): strip_col = C["exam"]
             else: strip_col = C["wifi"] if is_wifi else C["wired"]
-            w["f"].config(bg=bg_col, highlightbackground=border_col, highlightthickness=3 if (is_hlp or is_chk) else 2)
             w["strip"].config(bg=strip_col)
-            w["lt"].config(text=fit_text(f"{chk_mark}{hlp_s}{inf.get('student_name') or c}{lk_s}", lt_font, card_w - 4), bg=bg_col, fg="#9a3412" if is_hlp else "#1e293b")
+            w["lt"].config(text=fit_text(f"{hlp_s}{inf.get('student_name') or c}{lk_s}", lt_font, card_w - box - 6))
             bat_v = inf.get("battery", 100)
             bat_col = C["bad"] if bat_v <= 20 else (C["warn"] if bat_v <= 40 else C["mute"])
             foot = f"{'📶' if is_wifi else '🔌'} {inf.get('lan_ip','') or net_v}  ·  🔋{bat_v}%" + ("" if is_on else "  ·  ⚫ לא מחובר")
             if lf_font.measure(foot) > card_w - 4:      # אין מקום להכל – משאירים את העיקר: "לא מחובר" או כתובת מלאה
                 foot = (inf.get("lan_ip", "") or net_v) if is_on else "⚫ לא מחובר"
-            w["lf"].config(text=fit_text(foot, lf_font, card_w - 4), bg=bg_col, fg=bat_col)
+            w["lf"].config(text=fit_text(foot, lf_font, card_w - 4), fg=bat_col)
             b64 = inf.get("thumb_b64", "")
             has_seat = c in lic_set
             key = (b64, inf.get("is_locked"), inf.get("exam_mode"), is_on, card_w, card_h, has_seat)
@@ -2876,6 +2996,7 @@ def build_dashboard():
                 if not is_on:
                     cvs.create_rectangle(0, 0, card_w, card_h, fill="#0f172a", stipple="gray50", outline="")
             idx += 1
+        _sync_checks()
 
     def refresh():
         try: _refresh_body()
