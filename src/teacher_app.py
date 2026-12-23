@@ -90,6 +90,28 @@ def thumb_photo(b64, w, h):
         buf = io.BytesIO(); img.save(buf, format="PNG"); b64 = base64.b64encode(buf.getvalue())
     return tk.PhotoImage(data=b64)
 
+def checkbox_photo(size, on):
+    """תיבת סימון כתמונה, לשורות הרשימה (סימן ☑ בגופן של הטבלה קטן מדי)."""
+    def rgb(h): return [int(h[i:i+2], 16) for i in (1, 3, 5)]
+    edge, fill, tick = rgb(C["brand"] if on else "#64748b"), rgb(C["brand"] if on else "#ffffff"), rgb("#ffffff")
+    pts = [(size*0.24, size*0.52), (size*0.43, size*0.71), (size*0.77, size*0.29)]
+    def dist(x, y, a, b):
+        (ax, ay), (bx, by) = a, b
+        t = max(0, min(1, ((x-ax)*(bx-ax) + (y-ay)*(by-ay)) / ((bx-ax)**2 + (by-ay)**2)))
+        return ((x-ax-t*(bx-ax))**2 + (y-ay-t*(by-ay))**2) ** 0.5
+    rows = []
+    for y in range(size):
+        row = []
+        for x in range(size):
+            c = edge if min(x, y, size-1-x, size-1-y) < 2 else fill
+            if on:
+                k = max(0, min(1, 2.0 - min(dist(x+.5, y+.5, pts[0], pts[1]), dist(x+.5, y+.5, pts[1], pts[2]))))     # קצוות מוחלקים
+                c = [round(c[i] + (tick[i]-c[i])*k) for i in range(3)]
+            row.append("#%02x%02x%02x" % tuple(c))
+        rows.append("{" + " ".join(row) + "}")
+    img = tk.PhotoImage(width=size, height=size); img.put(" ".join(rows))
+    return img
+
 _fit_cache = {}
 def fit_text(text, font, max_w):
     """מקצר טקסט עם … כדי ששם ארוך לא ירחיב את הכרטיס."""
@@ -2615,13 +2637,20 @@ def build_dashboard():
     main_pane = ttk.PanedWindow(app, orient=tk.VERTICAL)
     main_pane.pack(fill=tk.BOTH, expand=True, padx=8, pady=2)
 
+    row_box = 20 if IS_COMPACT_14 else 22
+    style.configure("Board.Treeview", rowheight=row_box + 6)
+    style.map("Board.Treeview", background=[("selected", "#e2e8f0")], foreground=[("selected", "#0f172a")])     # אפור, כדי שלא ייראה כמו שורה מסומנת
+    style.layout("Board.Treeview.Item", [("Treeitem.padding", {"sticky": "nswe", "children": [("Treeitem.image", {"sticky": ""})]})])
+    row_imgs = {on: checkbox_photo(row_box, on) for on in (False, True)}
     top_table_frame = tk.Frame(main_pane, bg="#ffffff", highlightbackground=C["line"], highlightthickness=1)
     tr_scroll = ttk.Scrollbar(top_table_frame, orient="vertical")
-    tr = ttk.Treeview(top_table_frame, columns=("Check", "Name", "Comp", "IP", "Net", "Battery", "Classes", "Win", "State"), show="headings", height=3 if IS_COMPACT_14 else 4, yscrollcommand=tr_scroll.set)
+    tr = ttk.Treeview(top_table_frame, style="Board.Treeview", columns=("Name", "Comp", "IP", "Net", "Battery", "Classes", "Win", "State"), show="tree headings", selectmode="none", height=3 if IS_COMPACT_14 else 4, yscrollcommand=tr_scroll.set)
     tr_scroll.config(command=tr.yview)
     tr_scroll.pack(side=tk.LEFT, fill=tk.Y)
-    for col, txt_, w in [("Check","☑",36),("Name","שם תלמיד",160),("Comp","מחשב",110),("IP","כתובת IP",105),("Net","רשת",70),("Battery","סוללה",70),("Classes","כיתות",115),("Win","חלון פעיל",170),("State","מצב",95)]:
+    for col, txt_, w in [("Name","שם תלמיד",160),("Comp","מחשב",110),("IP","כתובת IP",105),("Net","רשת",70),("Battery","סוללה",70),("Classes","כיתות",115),("Win","חלון פעיל",170),("State","מצב",95)]:
         tr.heading(col, text=txt_); tr.column(col, width=w, anchor="center")
+    tr.column("#0", width=row_box + 24, minwidth=row_box + 24, stretch=False, anchor="center")
+    tr.tag_configure("marked_row", background="#bfdbfe", foreground="#0c4a6e")
     tr.tag_configure("help_row", background="#fef3c7", foreground="#92400e")
     tr.tag_configure("locked_row", background="#f1f5f9", foreground="#475569")
     tr.tag_configure("exam_row", background="#f3e8ff", foreground="#6b21a8")
@@ -2636,31 +2665,62 @@ def build_dashboard():
         else:
             for k in vis_keys: checked_computers.add(k)
         _sync_checks()
-    tr.heading("Check", text="☑", command=_toggle_all_checks)
+    tr.heading("#0", image=row_imgs[False], command=_toggle_all_checks)
     def _check_all_visible(_w=None):
         checked_computers.update(get_vis().keys())
         _sync_checks()
     bind_select_all(app, _check_all_visible)     # Ctrl+A = סמן את כל המחשבים שבתצוגה
 
-    drag_check_target = [True]
+    row_look = {}           # מה שמוצג כרגע בכל שורה (None = הכותרת)
+    row_tag = {}            # צבע השורה לפי מצב המחשב, לפני הסימון
+    tdrag = {}              # גרירה בטבלה; ריק = העכבר לא לחוץ על שורה
+
+    def _tree_drag_update():
+        """מסמן (או מבטל) את כל השורות מתחילת הגרירה ועד העכבר; חזרה אחורה מחזירה את המצב הקודם."""
+        rows = tr.get_children()
+        y = tr.winfo_pointery() - tr.winfo_rooty()
+        cur = tr.identify_row(min(max(y, tdrag["top"]), tr.winfo_height() - 4))
+        if tdrag["row"] not in rows: return
+        if not cur: cur = rows[-1]          # מתחת לשורה האחרונה
+        a, b = sorted((rows.index(tdrag["row"]), rows.index(cur)))
+        hit = set(rows[a:b + 1])
+        new = (tdrag["base"] | hit) if tdrag["mark"] else (tdrag["base"] - hit)
+        if new != checked_computers:
+            checked_computers.clear(); checked_computers.update(new); _sync_checks()
+
+    def _tree_autoscroll():
+        if not tdrag: return
+        y = tr.winfo_pointery() - tr.winfo_rooty()
+        step = -1 if y < tdrag["top"] else (1 if y > tr.winfo_height() else 0)
+        if step: tr.yview_scroll(step, "units"); _tree_drag_update()
+        tdrag["job"] = app.after(90, _tree_autoscroll)
+
+    def _tree_end(_e=None):
+        if tdrag.get("job"): app.after_cancel(tdrag["job"])
+        tdrag.clear()
+
     def _on_tree_click(e):
-        row_id = tr.identify_row(e.y)
-        col_id = tr.identify_column(e.x)
-        if row_id and col_id == "#1":
-            if row_id in checked_computers:
-                checked_computers.discard(row_id); drag_check_target[0] = False
-            else:
-                checked_computers.add(row_id); drag_check_target[0] = True
-            _sync_checks()
-    def _on_tree_drag(e):
+        _tree_end()
+        if tr.identify_region(e.x, e.y) in ("heading", "separator"): return None       # כותרת: סימון הכל או שינוי רוחב עמודה
+        tr.selection_set(())
         row_id = tr.identify_row(e.y)
         if row_id:
-            if drag_check_target[0]: checked_computers.add(row_id)
-            else: checked_computers.discard(row_id)
-            _sync_checks()
+            top = next((y for y in range(tr.winfo_height()) if tr.identify_row(y)), 0)      # תחילת השורות, מתחת לכותרת
+            tdrag.update(row=row_id, top=top, base=set(checked_computers), mark=row_id not in checked_computers, job=app.after(90, _tree_autoscroll))
+            _tree_drag_update()
+        return "break"
+
+    def _on_tree_double(e):
+        row_id = tr.identify_row(e.y)
+        if not row_id or tr.identify_region(e.x, e.y) in ("heading", "separator"): return None
+        if tr.identify_column(e.x) == "#0": return _on_tree_click(e)        # שני קליקים מהירים על התיבה = שני סימונים
+        _tree_end(); _toggle_card_check(row_id)         # מחזיר את מה שהקליק הראשון שינה
+        watch_live(row_id)
+        return "break"
     tr.bind("<Button-1>", _on_tree_click)
-    tr.bind("<B1-Motion>", _on_tree_drag)
-    tr.bind("<Double-1>", lambda e: watch_live())
+    tr.bind("<B1-Motion>", lambda e: (_tree_drag_update(), "break")[1] if tdrag else None)
+    tr.bind("<ButtonRelease-1>", _tree_end)
+    tr.bind("<Double-1>", _on_tree_double)
 
     ctx_menu = tk.Menu(app, tearoff=0, font=("Segoe UI", 9, "bold"))
     ctx_c = [None]
@@ -2779,8 +2839,13 @@ def build_dashboard():
         rows = tr.get_children(); n = 0
         for c in rows:
             on = c in checked_computers; n += on
-            mark = "☑" if on else "☐"
-            if tr.set(c, "Check") != mark: tr.set(c, "Check", mark)
+            base = row_tag.get(c, "")
+            look = (on, "marked_row" if on and base != "help_row" else base)       # בקשת עזרה נשארת צהובה גם כשמסומנת
+            if row_look.get(c) != look:
+                row_look[c] = look; tr.item(c, image=row_imgs[on], tags=(look[1],) if look[1] else ())
+        all_on = bool(rows) and n == len(rows)
+        if row_look.get(None) != all_on:
+            row_look[None] = all_on; tr.heading("#0", image=row_imgs[all_on])
         if n:
             sel_lbl.config(text=f"מסומנים {n} מתוך {len(rows)}", bg=C["brand"], fg="#ffffff")
             if not sel_clear_btn.winfo_ismapped(): sel_clear_btn.pack(side=tk.RIGHT, padx=2)
@@ -2914,7 +2979,7 @@ def build_dashboard():
         view_count_lbl.config(text=f"({len(vis)} מתוך {len(active_students)})")
         saved = tr.selection()
         ex = set(tr.get_children())
-        for o in (ex - set(vis.keys())): tr.delete(o)
+        for o in (ex - set(vis.keys())): tr.delete(o); row_look.pop(o, None); row_tag.pop(o, None)
         for c, inf in sorted(vis.items()):
             is_hlp = (c in sticky_help_active) or bool(inf.get("help_requested"))
             is_on = c in online
@@ -2929,14 +2994,14 @@ def build_dashboard():
             elif inf.get("is_locked"): state_s = "🔒 נעול"
             elif inf.get("exam_mode"): state_s = "🛡️ מבחן"
             else: state_s = "🟢 פתוח"
-            vals = ("☑" if c in checked_computers else "☐", f"{inf.get('student_name') or c}{lk_s}{hlp_s}", c, inf.get("lan_ip", ""), f"{net_ic} {net_v}", f"🔋 {bat_v}%", ",".join(inf.get("classes", [])), inf.get("active_window", ""), state_s)
-            if is_hlp: row_tags = ("help_row",)
-            elif not is_on or c not in lic_set or student_issue(c, inf): row_tags = ("off_row",)
-            elif inf.get("is_locked"): row_tags = ("locked_row",)
-            elif inf.get("exam_mode"): row_tags = ("exam_row",)
-            else: row_tags = ()
-            if c in ex: tr.item(c, values=vals, tags=row_tags)
-            else: tr.insert("", tk.END, iid=c, values=vals, tags=row_tags)
+            vals = (f"{inf.get('student_name') or c}{lk_s}{hlp_s}", c, inf.get("lan_ip", ""), f"{net_ic} {net_v}", f"🔋 {bat_v}%", ",".join(inf.get("classes", [])), inf.get("active_window", ""), state_s)
+            if is_hlp: row_tag[c] = "help_row"
+            elif not is_on or c not in lic_set or student_issue(c, inf): row_tag[c] = "off_row"
+            elif inf.get("is_locked"): row_tag[c] = "locked_row"
+            elif inf.get("exam_mode"): row_tag[c] = "exam_row"
+            else: row_tag[c] = ""
+            if c in ex: tr.item(c, values=vals)
+            else: tr.insert("", tk.END, iid=c, values=vals)
         for s in saved:
             if s in vis: tr.selection_add(s)
 
