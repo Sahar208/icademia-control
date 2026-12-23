@@ -296,7 +296,6 @@ class TabLock:
         try:
             self.ws = _WS(self.ws_url)
             self._send("Fetch.enable", {"patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]})
-            self._send("Runtime.addBinding", {"name": "icadAsk"})
             self.ready.set()
             while True:
                 m = self.ws.recv()
@@ -314,6 +313,8 @@ class TabLock:
     def show_ask(self, url):
         """מציג לתלמיד שהקישור חסום ושאפשר לבקש אותו מהמורה."""
         if self.ws:
+            self._send("Runtime.removeBinding", {"name": "icadAsk"})      # החיבור נעלם בכל טעינה של הדף, לכן מתקינים אותו מחדש בכל הצגה
+            self._send("Runtime.addBinding", {"name": "icadAsk"})
             self._send("Runtime.evaluate", {"expression": _ASK_JS % json.dumps(url[:500])})
 
     def navigate(self, url):

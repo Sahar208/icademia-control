@@ -91,8 +91,13 @@ def visible(tid): return ev(tid, "document.visibilityState") == "visible"
 def req(): return G["build_status_dict"](False)["exam_req"]
 
 def scenario():
+    # תגית רגילה: הכפתור מופיע בה, והסתרה באמצע המבחן משאירה תגית קטנה
+    teacher(command="START_EXAM", url="http://127.0.0.1:8099/exam", minutes=10)
+    ck("full bar shows the request button", wait(lambda: g.main_tab and g.hwnd and pill_btn("בקש אתר"), 40)); time.sleep(3); shot("0-full-bar")
+    p = pill_btn("הסתר"); click(*p); time.sleep(1.5)
+    ck("hiding the bar during the exam keeps the button", pill_btn("בקש אתר") and not pill_btn("הסתר"))
+    teacher(command="EXIT_EXAM"); wait(lambda: not g.active); time.sleep(2)
     # התגית הוסתרה לפני המבחן – המצב שבו התלמיד לא ראה את האפשרות
-    gui(lambda: G["hide_pill_manually"]()); time.sleep(.5)
     ck("bar is hidden before the exam", gui(lambda: G["pill"] is None))
     teacher(command="START_EXAM", url="http://127.0.0.1:8099/exam", minutes=10)
     ck("exam window opened", wait(lambda: g.main_tab and g.hwnd and any("/exam" in t["url"] for t in tabs()), 40), (g.main_tab, g.hwnd))
