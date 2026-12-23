@@ -41,8 +41,13 @@ def wait(fn, t=12):
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(s):
         host = s.headers["Host"].split(":")[0]
+        if s.path == "/go":                                    # כמו hourofcode.com שמפנה ל-hourofai.org
+            s.send_response(302); s.send_header("Location", "http://127.0.0.3:8099/exam"); s.end_headers(); return
+        if s.path == "/slow": time.sleep(3)
         b = f"""<!doctype html><meta charset=utf-8><title>{host}{s.path}</title><body style="font:22px Arial"><p>{host}{s.path}</p><input id=a>
-<p><a id=same href="http://127.0.0.2:8099/word">link</a></p><p><a id=blank target=_blank href="http://127.0.0.2:8099/other">new tab</a></p>""".encode()
+<p><a id=same href="http://127.0.0.2:8099/word">link</a></p><p><a id=blank target=_blank href="http://127.0.0.2:8099/other">new tab</a></p>
+<p><button id=pop onclick="window.open('http://127.0.0.2:8099/slow')">open</button> <button id=win onclick="window.open('http://127.0.0.2:8099/slow?w','','width=1000,height=740')">window</button>
+<a id=spa href="/list" onclick="event.preventDefault();history.pushState(0,'','/list')">inner</a></p>""".encode()
         s.send_response(200); s.send_header("Content-Type", "text/html"); s.send_header("Content-Length", str(len(b))); s.end_headers(); s.wfile.write(b)
     def log_message(s, *a): pass
 threading.Thread(target=http.server.ThreadingHTTPServer(("0.0.0.0", 8099), H).serve_forever, daemon=True).start()
@@ -135,6 +140,20 @@ def scenario():
     ck("allowed for everyone: nothing jumps", visible(M))
     click_el(M, "#blank")
     ck("allowed for everyone: the link now works", wait(lambda: any(t["url"].endswith("/other") and visible(t["id"]) for t in tabs()), 8), [t["url"] for t in tabs()])
+    teacher(command="EXIT_EXAM"); wait(lambda: not g.active); time.sleep(2)
+    # כתובת שמפנה לאתר אחר, וכל הדרכים שבהן דף פותח קישור
+    teacher(command="START_EXAM", url="http://127.0.0.1:8099/go", minutes=10)
+    ck("redirected exam opened", wait(lambda: g.main_tab and g.hwnd and any(t["url"].startswith("http://127.0.0.3") for t in tabs()), 40)); time.sleep(3); M = g.main_tab
+    time.sleep(2); ck("redirected exam stays in one tab", M and g.main_tab == M and len(tabs()) == 1, [t["url"] for t in tabs()])
+    ev(M, "document.getElementById('a').value='ANSWER';window.onbeforeunload=function(e){e.preventDefault();return 'x'}")
+    for sel, want in (("#same", "2:8099/word"), ("#blank", "2:8099/other"), ("#spa", "3:8099/list"), ("#pop", "2:8099/slow"), ("#win", "2:8099/slow?w")):
+        click_el(M, sel)
+        ck(f"{sel}: ask window appears", wait(lambda: visible(M) and ev(M, "!!document.querySelector('#icad-ask-yes')"), 8), [t["url"] for t in tabs()]); time.sleep(1.5); shot("8-" + sel[1:])
+        if ev(M, "!!document.querySelector('#icad-ask-yes')"): click_el(M, "#icad-ask-yes")
+        ck(f"{sel}: teacher gets this link", wait(lambda: req().get("url", "").endswith(want), 5), req())
+        ck(f"{sel}: only the exam tab, answers kept", wait(lambda: len(tabs()) == 1, 4) and ev(M, "document.getElementById('a').value") == "ANSWER", [t["url"] for t in tabs()]); time.sleep(4)
+    teacher(command="EXAM_SITE_OK", req_id=req().get("id"))
+    ck("approval moves the student to the link", wait(lambda: g.site_tab and visible(g.site_tab[0]) and "/slow" in ev(g.site_tab[0], "location.href"), 12), [t["url"] for t in tabs()]); shot("9-approved")
     teacher(command="EXIT_EXAM")
     ck("exam ended and the bar is hidden again", wait(lambda: not g.active and gui(lambda: G["pill"] is None), 10)); shot("7-after")
 
