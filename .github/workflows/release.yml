@@ -65,7 +65,7 @@ jobs:
           ICAD_KEYS_FILE: ${{ github.workspace }}/keys/keys.json
         run: |
           python prep.py
-          python -m py_compile student_agent.py teacher_app.py admin_panel.py icad_core.py icad_exam.py icad_menu.py icad_icons.py publish.py
+          python -m py_compile *.py      # every source file this version has: going back (source_ref) must not require newer files
 
       - name: Write version info (helps antivirus heuristics trust the file - a real publisher name/version beats an "unknown" binary)
         shell: python
