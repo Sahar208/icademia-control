@@ -7,6 +7,7 @@ import random
 from concurrent.futures import ThreadPoolExecutor
 import icad_core as core
 import icad_ui as ui
+from icad_menu import PopMenu, IconLabel, split_icon, icon, icon_px
 
 def _cfg(v, d):
     return d if str(v).startswith("__ICAD_") else v
@@ -49,7 +50,9 @@ def mkbtn(parent, text, bg, fg, cmd, font=("Segoe UI", 9, "bold"), padx=8, pady=
 def soft_btn(parent, text, cmd, font=("Segoe UI", 9, "bold"), padx=10, pady=3):
     """כפתור אחיד ללא צבע (הצבע שמור למצבים שדורשים תשומת לב). ממקמים את b.box, שמצייר את המסגרת."""
     box = tk.Frame(parent, bg="#cbd5e1")
-    b = tk.Button(box, text=text, disabledforeground="#94a3b8", relief="flat", bd=0, highlightthickness=0, font=font, padx=padx, pady=pady, cursor="hand2", command=cmd)
+    key, text = split_icon(text)
+    img = dict(image=icon(parent, key, icon_px(parent, font)), compound=tk.RIGHT) if key else {}
+    b = tk.Button(box, text=text, **img, disabledforeground="#94a3b8", relief="flat", bd=0, highlightthickness=0, font=font, padx=padx, pady=pady, cursor="hand2", command=cmd)
     b.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
     b.box = box
     b.bind("<Enter>", lambda e: b.config(bg=_shade(b.base, 0.95)) if str(b["state"]) != "disabled" else None)
@@ -67,9 +70,9 @@ def drop_btn(parent, text, items, before_open=None, **kw):
     """כפתור שפותח תפריט. items = [(כיתוב, פעולה)]; before_open(menu) נקרא לפני כל פתיחה."""
     def _open():
         if before_open: before_open(menu)
-        menu.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+        menu.tk_popup(b.winfo_rootx() + b.winfo_width(), b.winfo_rooty() + b.winfo_height() + 2, min_x=b.winfo_rootx())
     b = soft_btn(parent, text, _open, **kw)
-    menu = tk.Menu(b, tearoff=0, font=("Segoe UI", 10, "bold"))
+    menu = PopMenu(b)
     for label, cmd in items: menu.add_command(label=label, command=cmd)
     b.menu = menu
     return b
@@ -159,7 +162,7 @@ def fit_text(text, font, max_w):
     return _fit_cache[key]
 
 def chip(parent, text, bg=None, fg="#e2e8f0"):
-    return tk.Label(parent, text=text, bg=bg or C["dark2"], fg=fg, font=("Segoe UI", 9, "bold"), padx=9, pady=3)
+    return IconLabel(parent, text=text, bg=bg or C["dark2"], fg=fg, font=("Segoe UI", 9, "bold"), padx=9, pady=3)
 
 TEACHER_COMP = socket.gethostname()
 # פורט ייעודי – לא 11100 (Veyon). המורה יוזם חיבור TCP אל התלמידים בפורט הזה.
@@ -2959,9 +2962,9 @@ def build_dashboard():
     tr.bind("<ButtonRelease-1>", _tree_end)
     tr.bind("<Double-1>", _on_tree_double)
 
-    ctx_menu = tk.Menu(app, tearoff=0, font=("Segoe UI", 9, "bold"))
-    ctx_name_menu, ctx_cls_menu, ctx_pc_menu = (tk.Menu(ctx_menu, tearoff=0, font=("Segoe UI", 9, "bold")) for _ in range(3))
-    ctx_assign_menu, ctx_unassign_menu = (tk.Menu(ctx_cls_menu, tearoff=0, font=("Segoe UI", 9, "bold")) for _ in range(2))
+    ctx_menu = PopMenu(app)
+    ctx_name_menu, ctx_cls_menu, ctx_pc_menu = (PopMenu(app) for _ in range(3))
+    ctx_assign_menu, ctx_unassign_menu = (PopMenu(app) for _ in range(2))
     ctx_c = [None]
     ctx_menu.add_command(label="👁️ צפה במסך בגדול", command=lambda: watch_live(ctx_c[0]))
     ctx_menu.add_command(label="💬 שלח הודעה לתלמיד זה", command=lambda: (lambda m: broadcast_cmd({"command": "TEACHER_MSG", "text": m, "targets": [ctx_c[0]]}) if m else None)(simpledialog.askstring("הודעה אישית", "הקלד הודעה:")))
@@ -3026,7 +3029,7 @@ def build_dashboard():
         ctx_help_shown[0] = comp in sticky_help_active or bool(active_students.get(comp, {}).get("help_requested"))
         if ctx_help_shown[0]:       # רק כשהתלמיד ביקש עזרה, ואז ראשון בתפריט
             ctx_menu.insert_separator(0)
-            ctx_menu.insert_command(0, label="✅ סמן שהעזרה טופלה", command=lambda: clear_student_help_immediately([ctx_c[0]]))
+            ctx_menu.insert_command(0, label="✅ סמן שהעזרה טופלה", tone="help", command=lambda: clear_student_help_immediately([ctx_c[0]]))
         _rebuild_ctx_submenus()
         ctx_menu.tk_popup(e.x_root, e.y_root)
 
@@ -3196,7 +3199,7 @@ def build_dashboard():
         chip_total.config(text=f"💻 {len(online)} מחוברים / {len(active_students)}")
         chip_wired.config(text=f"🔌 קווי {n_wired}")
         chip_wifi.config(text=f"📶 Wi-Fi {n_wifi}")
-        if cloud_state["poll_ok"] and now - cloud_state["poll_ok"] < 30:
+        if cloud_state["poll_ok"] and now - cloud_state["poll_ok"] < 150:        # הענן נבדק פעם בדקה; אדום רק אחרי שתי בדיקות שנכשלו
             chip_cloud.config(text="☁️ ענן 443: תקין", bg="#065f46", fg="#d1fae5")
         else:
             chip_cloud.config(text="☁️ ענן 443: לא זמין", bg="#7f1d1d", fg="#fecaca")

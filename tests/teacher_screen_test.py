@@ -1,0 +1,137 @@
+# -*- coding: utf-8 -*-
+"""בדיקת מסך המורה האמיתי עם עכבר אמיתי: הכפתורים, התפריטים, תפריטי המשנה והאייקונים הצבעוניים.
+רץ ב-GitHub Actions על Windows (exam-test.yml). הפקודות לתלמידים לא נשלחות, רק נרשמות."""
+import ctypes, os, sys, tempfile, time, traceback
+import tkinter as tk
+sys.stdout.reconfigure(encoding="utf-8")
+HERE = os.path.dirname(os.path.abspath(__file__)); SRC = os.path.join(HERE, "..", "src"); sys.path.insert(0, SRC)
+OUT = os.path.join(HERE, "..", "shots"); os.makedirs(OUT, exist_ok=True)
+tmp = tempfile.mkdtemp()
+for k in ("LOCALAPPDATA", "APPDATA", "HOME"): os.environ[k] = tmp
+WIN = sys.platform == "win32"
+fails = []
+
+def ck(name, ok, extra=""):
+    print(f"::{'notice' if ok else 'error'} title={'PASS' if ok else 'FAIL'}::{name} {'' if ok else str(extra)[:600]}".replace("\n", " "), flush=True)
+    if not ok: fails.append(name)
+
+src = open(os.path.join(SRC, "teacher_app.py"), encoding="utf-8").read().rstrip()
+assert src.endswith("app.mainloop()")
+G = {"__name__": "teacher", "__file__": os.path.join(SRC, "teacher_app.py")}
+exec(compile(src[:-len("app.mainloop()")], "teacher_app.py", "exec"), G)
+app, sent = G["app"], []
+
+def pump(t=.5):
+    end = time.time() + t
+    while time.time() < end: app.update(); time.sleep(.01)
+def grab():
+    from PIL import ImageGrab
+    return ImageGrab.grab().convert("RGB")
+def shot(name):
+    pump(.3)
+    try:
+        im = grab(); im.save(os.path.join(OUT, name + ".png"))
+        if os.environ.get("SHOTS_IN_LOG"):
+            import base64, io
+            b = io.BytesIO(); im.save(b, "JPEG", quality=60)
+            print("SHOT", name, base64.b64encode(b.getvalue()).decode(), flush=True)
+    except Exception as e: print("shot", e)
+def move(x, y):
+    if WIN: ctypes.windll.user32.SetCursorPos(int(x), int(y))
+    else: os.system(f"xdotool mousemove {int(x)} {int(y)}")
+    pump(.15)
+def click(x, y, right=False):
+    move(x, y)
+    if WIN:
+        d, u = (8, 16) if right else (2, 4)
+        ctypes.windll.user32.mouse_event(d, 0, 0, 0, 0); pump(.05); ctypes.windll.user32.mouse_event(u, 0, 0, 0, 0)
+    else: os.system(f"xdotool click {3 if right else 1}")
+    pump(.4)
+def mid(w): return w.winfo_rootx() + w.winfo_width() // 2, w.winfo_rooty() + w.winfo_height() // 2
+def walk(w):
+    yield w
+    for c in w.winfo_children(): yield from walk(c)
+def button(text): return next(b for b in walk(app) if isinstance(b, tk.Button) and b.cget("text") == text)
+def labels(menu): return [i["label"] for i in menu.items if i]
+def row(menu, part): return menu.rows[next(n for n, i in enumerate(menu.items) if i and part in i["label"])][2]
+def colorful(w):
+    """יש בתוך הרכיב פיקסלים צבעוניים (ולא רק שחור/אפור/תכלת בהיר)."""
+    x, y = w.winfo_rootx(), w.winfo_rooty()
+    im = grab().crop((x, y, x + w.winfo_width(), y + w.winfo_height()))
+    return sum(max(p) - min(p) > 90 for p in im.getdata()) > 12
+
+try:
+    G["is_school_licensed"] = lambda *a, **k: True
+    G["licensed_set"] = lambda *a, **k: set(G["active_students"])
+    G["lic_usage"] = lambda *a, **k: (12, {"seats": 40, "expires": "2027-06-30", "valid": True, "reason": ""})
+    G["broadcast_cmd"] = lambda p, **k: sent.append((p.get("command"), p.get("targets")))
+    G["SCHOOL_NAME"], G["SCHOOL_SYMBOL"] = "בית ספר לדוגמה", "123456"
+    G["load_school_classes"] = lambda *a, **k: None
+    G["classes_list"][:] = ["ח1", "ח2"]
+    G["cloud_state"]["poll_ok"] = time.time() - 50            # נבדק לפני 50 שניות: תקין
+    for i in range(1, 13):
+        G["active_students"][f"PC-{i:02}"] = dict(version="29", classes=["ח1"], net_type="קווי", lan_ip=f"10.0.0.{i + 10}", student_name=f"תלמיד {i}",
+            help_requested=(i == 4), last_seen=time.time() + 9999, battery=100, is_locked=(i == 2), exam_mode=(i == 3), active_window="שולחן עבודה")
+    for w in app.winfo_children(): w.destroy()
+    app.state("normal"); app.geometry("1000x700+0+0" if app.winfo_screenwidth() < 1300 else "1300x700+0+0"); app.deiconify(); app.lift()
+    app.attributes("-topmost", True); G["build_dashboard"](); pump(2)
+    shot("screen")
+
+    clipped = [b.cget("text") for b in walk(app) if isinstance(b, tk.Button) and b.winfo_ismapped() and b.winfo_width() < b.winfo_reqwidth() - 1]
+    ck("no clipped buttons", not clipped, clipped)
+    for t in ("החשך", "שחרר", "צא ממבחן"): ck(f"button icon in colour: {t}", colorful(button(t)))
+    chips = [w.cget("text") for w in walk(app) if isinstance(w, tk.Label)]
+    ck("cloud chip is not red between polls", any("תקין" in t for t in chips), chips)
+
+    def card(name):
+        return next(w for w in walk(app) if isinstance(w, tk.Label) and w.winfo_ismapped() and str(w.cget("text")).endswith(name) and w.winfo_class() == "Label")
+    opened = []
+    PM = sys.modules["icad_menu"].PopMenu
+    orig = PM.tk_popup
+    PM.tk_popup = lambda self, *a, **k: (opened.append(self), orig(self, *a, **k))[1]
+
+    # תפריט הלחצן הימני
+    click(*mid(card("תלמיד 1")), right=True); m = opened[-1] if opened else None
+    ck("right click opens the menu", m and m.win)
+    ck("11 rows, no help row", len(labels(m)) == 11, labels(m))
+    move(*mid(row(m, "כיתות"))); pump(.6)
+    ck("submenu opens on hover", m.sub and len(labels(m.sub)) == 6, m.sub and labels(m.sub))
+    ck("submenu is next to the menu", m.sub and abs(m.win.winfo_rootx() - m.sub.win.winfo_rootx() - m.sub.win.winfo_width()) < 6
+       or m.sub and abs(m.sub.win.winfo_rootx() - m.win.winfo_rootx() - m.win.winfo_width()) < 6)
+    for t in ("נעל מחשב", "שחרר מחשב", "צא ממבחן"): ck(f"menu icon in colour: {t}", colorful(m.rows[next(n for n, i in enumerate(m.items) if i and t in i["label"])][1]))
+    shot("menu")
+    move(*mid(row(m.sub, "הסר שיוך מכיתה..."))); pump(.6)
+    ck("second level submenu", m.sub and m.sub.sub and labels(m.sub.sub) == ["ח1"], m.sub and m.sub.sub and labels(m.sub.sub))
+    sent.clear(); click(*mid(row(m.sub.sub, "ח1")))
+    ck("click in second level runs once", sent == [("UNASSIGN_CLASS", ["PC-01"])], sent)
+    ck("menu closed after click", not m.win and not m.sub)
+
+    click(*mid(card("תלמיד 4")), right=True)
+    ck("help row first when help is requested", labels(m)[0].endswith("סמן שהעזרה טופלה") and len(labels(m)) == 12, labels(m))
+    shot("menu_help")
+    click(*mid(card("תלמיד 5")), right=True)
+    ck("right click elsewhere moves the menu", m.win and len(labels(m)) == 11 and m.win.winfo_ismapped(), labels(m))
+    sent.clear(); click(*mid(row(m, "נעל מחשב")))
+    ck("lock goes to that student", sent == [("LOCK", ["PC-05"])], sent)
+
+    checked = set(G["checked_computers"])
+    click(*mid(card("תלמיד 7")), right=True); click(*mid(card("תלמיד 12")))
+    ck("click outside only closes", not m.win and set(G["checked_computers"]) == checked, (bool(m.win), checked, G["checked_computers"]))
+    click(*mid(card("תלמיד 12"))); ck("next click works normally", "PC-12" in G["checked_computers"])
+    click(*mid(card("תלמיד 7")), right=True); m.win.event_generate("<Key>", keysym="Escape"); pump(.3)
+    ck("Escape closes", not m.win)
+
+    # התפריטים שנפתחים מכפתורים
+    for text, n in (("כיתות ▾", 5), ("הגדרות ▾", 6), ("⋯ עוד ▾", 2)):
+        b = button(text); click(*mid(b)); d = opened[-1]
+        ck(f"drop menu {text}", d.win and len(labels(d)) == n, labels(d))
+        x, y, w, h = d.win.winfo_rootx(), d.win.winfo_rooty(), d.win.winfo_width(), d.win.winfo_height()
+        ck(f"drop menu {text} under its button", abs(y - b.winfo_rooty() - b.winfo_height()) < 8 and x < b.winfo_rootx() + b.winfo_width() and x + w > b.winfo_rootx() and x >= 0, (x, y, w, h))
+        shot("drop_%d" % n); click(*mid(b)); ck(f"second click closes {text}", not d.win)
+    click(*mid(button("⋯ עוד ▾"))); sent.clear(); click(*mid(row(opened[-1], "שמות")))
+    ck("names command", [c for c, _ in sent] == ["ASK_NAME"], sent)
+    click(*mid(button("36 מסכים"))); shot("matrix"); ck("36 screens view", G["display_mode"] == "MATRIX36")
+except Exception:
+    traceback.print_exc(); ck("no exception", False, traceback.format_exc()[-500:]); shot("error")
+print("failed:", fails)
+sys.stdout.flush(); os._exit(1 if fails else 0)
