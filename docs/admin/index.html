@@ -633,14 +633,15 @@ async function broadcast(sym) {
   return a && b;
 }
 // פקודה מהאדמין (שחרור נעילה / הודעה): נשלחת לחדר של המורים (מועברת לתלמידים ברשת תוך דקה) ולחדר הפקודות (לתלמידים ישירות, עד 5 דקות)
-// כשלבית הספר יש מפתח הצפנה: מוצפנת. עותק פתוח רק אם יש מורה שעוד לא קיבל את המפתח
+// כשלבית הספר יש מפתח הצפנה: מוצפנת בכל המפתחות (הנוכחי והקודם, כדי שגם מורה שעוד לא קיבל את המפתח החדש יקבל).
+// עותק פתוח רק אם יש מורה שעוד לא קיבל מפתח בכלל. הודעה למורים נשמרת 30 דקות (מורה שפותח את התוכנה באיחור עדיין מקבל).
 async function adminSend(sym, o) {
-  const s = ST.db.schools[sym], K = schoolKeys(s)[0], w = Math.floor(Date.now() / 600000);
-  const pkt = { command: "ADMIN_CMD", school_symbol: sym, id: I.b2hex(I.randBytes(8)), ts: Date.now() / 1000, ttl: 1200, ...o }, body = JSON.stringify(pkt);
+  const s = ST.db.schools[sym], keys = schoolKeys(s), K = keys[0], w = Math.floor(Date.now() / 600000);
+  const pkt = { command: "ADMIN_CMD", school_symbol: sym, id: I.b2hex(I.randBytes(8)), ts: Date.now() / 1000, ttl: o.role === "teachers" ? 1800 : 1200, ...o }, body = JSON.stringify(pkt);
   const needPublic = !K || s.reg_teachers.some(c => Date.now() - (s.seen[c] || 0) < 30 * 86400000 && !(s.approved[c] && s.approved[c] === s.tkeys[c]?.pub && s.tkeys[c]?.kid === s.ckeyKid));
   const posts = [];
   for (const suf of ["telemetry", "commands"]) {
-    if (K) { const room = await I.secretRoom(K, sym, suf, w); posts.push(ntfyPost(room, await I.seal(K, body, room))); }
+    for (const k of keys) { const room = await I.secretRoom(k, sym, suf, w); posts.push(ntfyPost(room, await I.seal(k, body, room))); }
     if (needPublic) posts.push(ntfyPost(I.cloudRoom(sym, suf), wrapPkt(pkt)));
   }
   return (await Promise.all(posts)).some(Boolean);
