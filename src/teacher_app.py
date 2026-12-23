@@ -1439,7 +1439,6 @@ def handle_incoming(raw_str, sender_ip=None):
 
     if ptype == "telemetry":
         note_site_request(comp, payload.get("exam_req") if payload.get("exam_mode") else None)
-        if comp not in active_students: checked_computers.add(comp)
         inc_tid = str(payload.get("help_ticket_id", ""))
         inc_hlp = bool(payload.get("help_requested", False))
 
