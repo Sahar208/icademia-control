@@ -932,9 +932,22 @@ class ExamGuard:
             self._http("/json/close/" + self.site_tab[0])            # אתר חדש אושר – הקודם נסגר
         self.site_tab = (self._open_tab(dest, self.site_lock), dest)
 
+    def _new_blank_tab(self):
+        """נפתחת מתוך דף המבחן, כדי שתהיה לשונית באותו חלון קיוסק. ב-Windows, /json/new פותח חלון נפרד, ושומר החלונות סוגר אותו מיד."""
+        tl = self.tab_locks.get(self.main_tab)
+        if tl and tl.alive() and tl.ws:
+            mark = "about:blank#icad-" + os.urandom(6).hex()
+            tl._send("Runtime.evaluate", {"expression": "window.open(%s,'_blank','noopener');0" % json.dumps(mark), "userGesture": True})
+            for _ in range(20):
+                time.sleep(0.1)
+                for t in json.loads(self._http("/json/list")):
+                    if t.get("type") == "page" and t.get("url") == mark:
+                        return t
+        return json.loads(self._http("/json/new?about:blank", "PUT"))
+
     def _open_tab(self, url, lock):
         """לשונית ריקה קודם, ורק אחרי שהנעילה מחוברת – ניווט. כך גם הפניה (redirect) של האתר עוברת דרך הנעילה."""
-        t = json.loads(self._http("/json/new?about:blank", "PUT"))
+        t = self._new_blank_tab()
         tl = TabLock(t.get("webSocketDebuggerUrl") or "ws://127.0.0.1:%d/devtools/page/%s" % (self.port, t["id"]), t["id"], lock)
         self.tab_locks[t["id"]] = tl
         tl.ready.wait(3)
@@ -990,7 +1003,7 @@ class ExamGuard:
         # קישור שנחסם בלשונית חדשה משאיר אותה ריקה, ובמצב מבחן אין איך לסגור אותה – סוגרים אחרי 3 שניות
         now = time.time()
         self._blank = {t["id"]: self._blank.get(t["id"], now) for t in tabs
-                       if t.get("id") not in (self.main_tab, site_id) and t.get("url", "") in ("", "about:blank")}
+                       if t.get("id") not in (self.main_tab, site_id) and t.get("url", "").split("#")[0] in ("", "about:blank")}
         bad += [t for t in tabs if now - self._blank.get(t.get("id"), now) > 3]
         if not bad:
             return
