@@ -6,7 +6,7 @@ import random
 from concurrent.futures import ThreadPoolExecutor
 import icad_core as core
 import icad_ui as ui
-from icad_exam import ExamGuard, KeyHook, lock_key_blocked, open_url_in
+from icad_exam import ExamGuard, KeyHook, lock_key_blocked, open_url_in, page_key
 
 def _cfg(v, d):
     return d if str(v).startswith("__ICAD_") else v
@@ -308,6 +308,7 @@ def _exam_ended(reason):
     send_instant_status_ping()
 
 exam_guard = ExamGuard(DATA_DIR, on_end=_exam_ended)
+exam_guard.on_ask = lambda u: cmd_queue.put(("ASK_SITE", u))        # "בקש מהמורה" בתוך דף המבחן
 exam_guard.on_site = lambda: cmd_queue.put(("UPDATE_PILL", None))
 
 udp_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -656,6 +657,21 @@ def close_site_dialog():
         except Exception: pass
         site_win = None
 
+def submit_site_request(u, note=""):
+    if not exam_guard.active or not ui.valid_url(u): return
+    if exam_req.get("url") == u[:500] and not note: return          # אותה בקשה כבר מחכה למורה
+    exam_req.clear()
+    exam_req.update({"id": f"SR-{COMPUTER_NAME}-{int(time.time()*1000)}", "url": u[:500], "note": str(note).strip()[:120]})
+    update_pill(); send_instant_status_ping()
+
+def exam_site_allow(u):
+    """המורה אישר אתר לכל הנבחנים. מי שביקש אותו – נפתח לו עכשיו; אצל השאר הקישור פשוט יעבוד."""
+    if not exam_guard.active or not ui.valid_url(u): return
+    mine = bool(exam_req) and page_key(exam_req.get("url", "")) == page_key(u)
+    if mine: exam_req.clear()
+    exam_guard.approve_site(u, show=mine)
+    update_pill(); send_instant_status_ping()
+
 def open_site_request_dialog():
     global site_win
     if not exam_guard.active: return
@@ -676,9 +692,7 @@ def open_site_request_dialog():
         u = ui.clean_url(ue.get())
         if not ui.valid_url(u) or len(u) > 500:
             err.config(text="הכתובת לא תקינה. לדוגמה: he.wikipedia.org", fg="#dc2626"); return
-        exam_req.clear()
-        exam_req.update({"id": f"SR-{COMPUTER_NAME}-{int(time.time()*1000)}", "url": u, "note": ne.get().strip()[:120]})
-        close_site_dialog(); update_pill(); send_instant_status_ping()
+        submit_site_request(u, ne.get()); close_site_dialog()
     bf = tk.Frame(w, bg="#ffffff"); bf.pack(pady=8)
     tk.Button(bf, text="שלח למורה", bg="#7e22ce", fg="white", font=("Segoe UI", 11, "bold"), bd=0, padx=20, pady=4, command=_send).pack(side=tk.RIGHT, padx=4)
     tk.Button(bf, text="ביטול", bg="#e2e8f0", fg="#334155", font=("Segoe UI", 11, "bold"), bd=0, padx=14, pady=4, command=close_site_dialog).pack(side=tk.RIGHT, padx=4)
@@ -692,7 +706,7 @@ def site_btn_click():
 
 def exam_site_answer(rid, ok):
     """תשובת המורה. מתקבלת רק לבקשה שעדיין פתוחה; נפתחת הכתובת שהתלמיד ביקש, לא כתובת מההודעה."""
-    if not exam_req or exam_req.get("id") != rid: return
+    if not exam_req or exam_req.get("id") not in rid: return
     u = exam_req.get("url", ""); exam_req.clear()
     if not (ok and exam_guard.approve_site(u)):
         open_teacher_message_popup("הבקשה לפתוח אתר נוסף לא אושרה. ממשיכים במבחן.")
@@ -927,7 +941,8 @@ def handle_incoming(raw_str, sender_ip=None):
         except Exception: mins = 90
         cmd_queue.put(("START_EXAM", (payload.get("url"), mins, str(payload.get("allow", "")), str(payload.get("browser", "")), payload.get("links") is True)))
     elif cmd == "EXIT_EXAM": cmd_queue.put(("EXIT_EXAM", None))
-    elif cmd in ("EXAM_SITE_OK", "EXAM_SITE_DENY"): cmd_queue.put((cmd, str(payload.get("req_id", ""))))
+    elif cmd in ("EXAM_SITE_OK", "EXAM_SITE_DENY"): cmd_queue.put((cmd, [str(x) for x in (payload.get("req_ids") or [payload.get("req_id", "")])]))
+    elif cmd == "EXAM_SITE_ALLOW": cmd_queue.put((cmd, str(payload.get("url", ""))))
     elif cmd == "TEACHER_MSG" and payload.get("text"): cmd_queue.put(("ADMIN_MSG", str(payload.get("text"))[:520]) if payload.get("from_admin") else ("TEACHER_MSG", payload.get("text")))
     elif cmd == "REQUEST_SCREEN":
         b64 = capture_screen_b64(480, 270)
@@ -1034,7 +1049,9 @@ _lock_tick = [0]
 def keep_pill_on_top():
     """בזמן מבחן/שידור – התגית (כולל כפתור העזרה) נשארת מעל חלון המבחן."""
     if pill is None or (not exam_guard.active and broadcast_win is None): return
-    try: pill.attributes("-topmost", True); pill.lift()
+    try:
+        pill.attributes("-topmost", True); pill.lift()
+        if site_win is not None: site_win.lift()
     except Exception: pass
 
 def keep_lock_on_top():
@@ -1067,6 +1084,8 @@ def process_gui():
             elif act == "START_EXAM": start_strict_exam(*d)
             elif act == "EXIT_EXAM": stop_strict_exam()
             elif act in ("EXAM_SITE_OK", "EXAM_SITE_DENY"): exam_site_answer(d, act == "EXAM_SITE_OK")
+            elif act == "EXAM_SITE_ALLOW": exam_site_allow(d)
+            elif act == "ASK_SITE": submit_site_request(d)
             elif act == "CLOSE_SITE_DIALOG": close_site_dialog()
             elif act == "TEACHER_MSG": open_teacher_message_popup(d)
             elif act == "ADMIN_MSG": open_teacher_message_popup(d, True)
@@ -1124,7 +1143,7 @@ def hide_pill_manually():
     pill_hidden = True
     try: open(PILL_HIDE_FILE, "w", encoding="utf-8").write("1")
     except Exception: pass
-    root.after(15, destroy_pill_window)
+    root.after(15, lambda: (destroy_pill_window(), update_pill()))
 
 def hotkey_watcher():
     global pill_hidden
@@ -1153,6 +1172,7 @@ pill_lbl = None
 help_btn = None
 mini_btn = None
 exam_btns = []
+pill_mode = None
 MINI_W, MINI_H = 112, 28
 
 def destroy_pill_window():
@@ -1172,27 +1192,34 @@ def destroy_pill_window():
             w_ref.destroy()
         except Exception: pass
 
+def pill_forced():
+    """התגית הוסתרה, אבל במבחן התלמיד חייב את הכפתורים (בקשת אתר, חזרה מהאתר למבחן) – מוצגת תגית קטנה עד סוף המבחן."""
+    return pill_hidden and exam_guard.active
+
+def pill_mini():
+    return pill_collapsed or pill_forced()
+
 def create_pill_window():
-    global pill, pill_lbl, help_btn, mini_btn
-    pw, ph = (MINI_W, MINI_H) if pill_collapsed else (PILL_W, PILL_H)
-    px = (sw_init - MINI_W - 14) if pill_collapsed else PILL_X
+    global pill, pill_lbl, help_btn, mini_btn, pill_mode
+    if pill is not None and pill_mode != (pill_mini(), pill_forced()): destroy_pill_window()
+    pill_mode = (pill_mini(), pill_forced())
     if pill is not None:
         try:
             if pill.winfo_exists():
                 pill.deiconify()
                 pill.attributes("-alpha", 0.96)
                 pill.attributes("-topmost", True)
-                if not pill_collapsed: fit_pill()
+                if not pill_mini(): fit_pill()
                 return
         except Exception: pass
-    if pill_collapsed:
+    if pill_mini():
         pill = tk.Toplevel(root)
         pill.overrideredirect(True); pill.attributes("-topmost", True); pill.attributes("-alpha", 0.96)
         pill.configure(bg="#ffffff", highlightbackground="#0284c7", highlightthickness=2)
         mini_help = tk.Button(pill, text="✋ עזרה", bg="#f59e0b", fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=10, pady=3, cursor="hand2", command=toggle_help_btn)
         mini_help.pack(side=tk.LEFT)
         mini_btn = tk.Button(pill, text="🟢 iC ⬆", bg="#ffffff", fg="#0f172a", font=("Segoe UI", 9, "bold"), bd=0, padx=10, pady=3, cursor="hand2", command=lambda: set_pill_collapsed(False))
-        mini_btn.pack(side=tk.LEFT)
+        if not pill_forced(): mini_btn.pack(side=tk.LEFT)
         globals()["mini_help"] = mini_help
         pill.update_idletasks()
         w_ = pill.winfo_reqwidth(); h_ = pill.winfo_reqheight()          # גודל לפי התוכן (גם במסכי DPI גבוה) – שני הכפתורים תמיד נראים
@@ -1226,13 +1253,13 @@ def exam_buttons():
     for t, bg, fn in items:
         b = tk.Button(pill, text=t, bg=bg, fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=8, pady=3, cursor="hand2", command=fn)
         b.pack(side=tk.LEFT, padx=2); exam_btns.append(b)
-    if pill_collapsed:
+    if pill_mini():
         pill.update_idletasks()
         pill.geometry(f"{pill.winfo_reqwidth()}x{pill.winfo_reqheight()}+{max(0, sw_init - pill.winfo_reqwidth() - 14)}+{PILL_Y}")
 
 def fit_pill():
     """גודל התגית נקבע לפי התוכן ונצמד לפינה הימנית-תחתונה; אף כפתור לא נחתך."""
-    if pill is None or pill_collapsed: return
+    if pill is None or pill_mini(): return
     try:
         pill.update_idletasks()
         w_ = min(pill.winfo_reqwidth(), sw_init - 20); h_ = max(pill.winfo_reqheight(), PILL_H)
@@ -1242,13 +1269,13 @@ def fit_pill():
 def update_pill():
     try: refresh_lock_help()
     except Exception: pass
-    if pill_hidden:
+    if pill_hidden and not pill_forced():
         destroy_pill_window()
         return
     create_pill_window()
     had_exam_btns = bool(exam_btns)
     exam_buttons()
-    if pill_collapsed and had_exam_btns and not exam_btns:       # המבחן נגמר – התגית הקטנה חוזרת לגודלה
+    if pill_mini() and had_exam_btns and not exam_btns:       # המבחן נגמר – התגית הקטנה חוזרת לגודלה
         destroy_pill_window(); create_pill_window()
     disp = student_name if student_name else COMPUTER_NAME
     lk = " 🔒" if name_locked else ""

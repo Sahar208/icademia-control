@@ -527,7 +527,7 @@ def apply_seat_release(blob):
 # ---------- מצב המורה שהאדמין קבע (חתום): פעיל / מוגבל / מושהה ----------
 _TSTATE_FILE = os.path.join(TDATA_DIR, "teacher_state.json")
 TSTATE = _load_json(_TSTATE_FILE, {}) or {}            # {"sym":..., "state":..., "ts":...}
-LIMITED_BLOCK = ("SHUTDOWN", "RESTART", "OPEN_URL", "START_EXAM", "EXAM_SITE_OK", "START_TEACHER_BROADCAST")
+LIMITED_BLOCK = ("SHUTDOWN", "RESTART", "OPEN_URL", "START_EXAM", "EXAM_SITE_OK", "EXAM_SITE_ALLOW", "START_TEACHER_BROADCAST")
 SUSPEND_ALLOW = ("UNLOCK", "EXIT_EXAM", "STOP_TEACHER_BROADCAST", "CLEAR_HELP")    # גם מורה מושהה יכול לשחרר
 
 def teacher_state():
@@ -737,6 +737,7 @@ active_students, checked_computers = {}, set()
 incoming_chats, seen_msg_ids, live_frames, card_widgets = queue.Queue(), set(), {}, {}
 sticky_help_active = {}
 exam_site_reqs = {}             # תלמיד במבחן -> {"id", "url", "note"}: בקשה פתוחה לאתר נוסף
+logged_site_reqs = set()        # בקשות שכבר נרשמו בהודעות
 answered_site_reqs = {}         # id -> זמן התשובה. אם התלמיד עדיין מדווח על הבקשה אחרי 15 שניות, הפקודה אבדה והיא מוצגת שוב
 dismissed_help_tickets = set()
 cmd_tx_queue = queue.Queue()
@@ -1092,14 +1093,33 @@ def note_site_request(comp, req):
     if not (isinstance(req, dict) and req.get("id") and ui.valid_url(str(req.get("url", "")))):
         exam_site_reqs.pop(comp, None); return
     if time.time() - answered_site_reqs.get(str(req["id"]), 0) < 15: return
+    if str(req["id"]) not in logged_site_reqs:
+        logged_site_reqs.add(str(req["id"]))
+        incoming_chats.put(((active_students.get(comp) or {}).get("student_name") or comp, comp, "🌐 מבקש/ת לפתוח קישור במבחן: " + str(req["url"])[:200]))
+    if (exam_site_reqs.get(comp) or {}).get("id") != str(req["id"]): exam_site_reqs.pop(comp, None)     # בקשה חדשה נכנסת לסוף הרשימה
     exam_site_reqs[comp] = {"id": str(req["id"]), "url": str(req["url"])[:500], "note": str(req.get("note", ""))[:120]}
 
-def answer_site_request(comp, ok):
+def answer_site_requests(comps, ok):
+    """תשובה לתלמיד אחד או לכמה יחד, בפקודה אחת."""
+    reqs = {c: exam_site_reqs[c] for c in comps if c in exam_site_reqs}
+    if not reqs: return
+    ids = [q["id"] for q in reqs.values()]
+    if broadcast_cmd({"command": "EXAM_SITE_OK" if ok else "EXAM_SITE_DENY", "req_id": ids[0], "req_ids": ids, "targets": list(reqs)}):
+        _site_answered(reqs)
+
+def allow_site_for_all(comp):
+    """האתר שהתלמיד ביקש נפתח לו, ומותר מעכשיו לכל מי שבמבחן (אצל השאר לא קופץ כלום – הקישור פשוט עובד)."""
     req = exam_site_reqs.get(comp)
     if not req: return
-    if broadcast_cmd({"command": "EXAM_SITE_OK" if ok else "EXAM_SITE_DENY", "req_id": req["id"], "targets": [comp]}):
-        answered_site_reqs[req["id"]] = time.time()
-        if exam_site_reqs.get(comp) == req: exam_site_reqs.pop(comp, None)
+    tg = [c for c, i in list(active_students.items()) if i.get("exam_mode") and time.time() - i.get("last_seen", 0) < 60]
+    if comp not in tg: tg.append(comp)
+    if broadcast_cmd({"command": "EXAM_SITE_ALLOW", "url": req["url"], "targets": tg}):
+        _site_answered({c: q for c, q in list(exam_site_reqs.items()) if q["url"] == req["url"]})
+
+def _site_answered(reqs):
+    for c, q in reqs.items():
+        answered_site_reqs[q["id"]] = time.time()
+        if (exam_site_reqs.get(c) or {}).get("id") == q["id"]: exam_site_reqs.pop(c, None)
 
 def clear_student_help_immediately(comp_list):
     for c in comp_list:
@@ -2023,33 +2043,63 @@ def build_dashboard():
                 floating_help_win[0] = None; floating_help_lbl[0] = None
 
     # ---------- בקשות של תלמידים במבחן לאתר נוסף ----------
-    site_win, site_shown = [None], [None]
-    def sync_site_requests_ui():
-        reqs = sorted(exam_site_reqs.items())
-        if reqs == site_shown[0] and (not reqs or (site_win[0] is not None and site_win[0].winfo_exists())): return
-        site_shown[0] = reqs
-        w = site_win[0]
-        if not reqs:
-            if w is not None and w.winfo_exists(): w.destroy()
-            site_win[0] = None; return
-        if w is None or not w.winfo_exists():
+    site_banner = tk.Frame(alerts_holder, bg=C["exam"], padx=14, pady=5)
+    site_banner_lbl = tk.Label(site_banner, text="", bg=C["exam"], fg="#ffffff", font=("Segoe UI", 11, "bold"))
+    site_banner_lbl.pack(side=tk.RIGHT, padx=6)
+    mkbtn(site_banner, "הצג ואשר", "#ffffff", C["exam"], lambda: _open_site_win(), padx=12, pady=2).pack(side=tk.LEFT, padx=3)
+    site_win, site_shown, site_known = [None], [None], set()
+    SITE_ROWS = 7
+
+    def _site_win_alive():
+        return site_win[0] is not None and bool(site_win[0].winfo_exists())
+
+    def _open_site_win():
+        if not _site_win_alive():
             w = tk.Toplevel(app); site_win[0] = w
-            w.title("🌐 בקשות לאתר נוסף במבחן"); w.attributes("-topmost", True); w.configure(bg=C["panel"], padx=12, pady=8)
-            w.geometry(f"+{max(20, (sw_screen - 640) // 2)}+70")
-            w.protocol("WM_DELETE_WINDOW", lambda: [answer_site_request(c, False) for c in list(exam_site_reqs)])
+            w.title("🌐 בקשות לפתוח קישור במבחן"); w.attributes("-topmost", True); w.configure(bg=C["panel"], padx=12, pady=8)
+            w.geometry(f"+{max(20, (sw_screen - 700) // 2)}+70")
+        _fill_site_win(list(exam_site_reqs.items()))
+
+    def _fill_site_win(reqs):
+        w = site_win[0]
         for ch in w.winfo_children(): ch.destroy()
-        tk.Label(w, text="🌐 תלמידים במבחן מבקשים אתר נוסף", bg=C["panel"], fg=C["exam"], font=("Segoe UI", 12, "bold")).pack(anchor="e", pady=(0, 4))
-        for c, q in reqs[:8]:
+        tk.Label(w, text="🌐 תלמידים במבחן מבקשים לפתוח קישור", bg=C["panel"], fg=C["exam"], font=("Segoe UI", 12, "bold")).pack(anchor="e", pady=(0, 4))
+        for c, q in reqs[:SITE_ROWS]:
             row = tk.Frame(w, bg="#f8fafc", highlightbackground=C["line"], highlightthickness=1, padx=8, pady=5); row.pack(fill=tk.X, pady=2)
-            mkbtn(row, "✕ דחה", "#fee2e2", "#991b1b", lambda c=c: answer_site_request(c, False), padx=10, pady=3).pack(side=tk.LEFT, padx=2)
-            mkbtn(row, "✓ אשר", C["ok"], "white", lambda c=c: answer_site_request(c, True), padx=12, pady=3).pack(side=tk.LEFT, padx=2)
+            mkbtn(row, "✕ דחה", "#fee2e2", "#991b1b", lambda c=c: _site_act(answer_site_requests, [c], False), padx=8, pady=3).pack(side=tk.LEFT, padx=2)
+            mkbtn(row, "אשר לכל הנבחנים", "#d1fae5", "#065f46", lambda c=c: _site_act(allow_site_for_all, c), padx=8, pady=3).pack(side=tk.LEFT, padx=2)
+            mkbtn(row, "✓ אשר", C["ok"], "white", lambda c=c: _site_act(answer_site_requests, [c], True), padx=12, pady=3).pack(side=tk.LEFT, padx=2)
             tx = tk.Frame(row, bg="#f8fafc"); tx.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=6)
             nm = (active_students.get(c) or {}).get("student_name") or c
             tk.Label(tx, text=nm + (f" ({c})" if nm != c else ""), bg="#f8fafc", fg=C["ink"], font=("Segoe UI", 10, "bold")).pack(anchor="e")
-            tk.Label(tx, text=q["url"], bg="#f8fafc", fg=C["brand"], font=("Segoe UI", 9), wraplength=400, justify="left").pack(anchor="e")
-            if q["note"]: tk.Label(tx, text=q["note"], bg="#f8fafc", fg=C["mute"], font=("Segoe UI", 9), wraplength=400, justify="right").pack(anchor="e")
-        if len(reqs) > 8: tk.Label(w, text=f"ועוד {len(reqs) - 8} בקשות", bg=C["panel"], fg=C["mute"], font=("Segoe UI", 9)).pack(anchor="e")
-        tk.Label(w, text="אישור פותח לתלמיד הזה רק את הדף שביקש (כתובת ראשית = כל האתר). סגירת החלון דוחה את הבקשות.", bg=C["panel"], fg=C["mute"], font=("Segoe UI", 8)).pack(anchor="e", pady=(4, 0))
+            url = q["url"] if len(q["url"]) <= 120 else q["url"][:117] + "..."
+            tk.Label(tx, text=url, bg="#f8fafc", fg=C["brand"], font=("Segoe UI", 9), wraplength=360, justify="left").pack(anchor="e")
+            if q["note"]: tk.Label(tx, text=q["note"], bg="#f8fafc", fg=C["mute"], font=("Segoe UI", 9), wraplength=360, justify="right").pack(anchor="e")
+        if len(reqs) > SITE_ROWS: tk.Label(w, text=f"ועוד {len(reqs) - SITE_ROWS} בקשות", bg=C["panel"], fg=C["mute"], font=("Segoe UI", 9, "bold")).pack(anchor="e")
+        if len(reqs) > 1:
+            cs = [c for c, _ in reqs]                                   # רק הבקשות שהיו בחלון כשהמורה לחץ, לא אחת שהגיעה באותו רגע
+            bf = tk.Frame(w, bg=C["panel"]); bf.pack(fill=tk.X, pady=(6, 0))
+            mkbtn(bf, f"✓ אשר את כל {len(cs)} הבקשות", C["ok"], "white", lambda: _site_act(answer_site_requests, cs, True), padx=14, pady=4).pack(side=tk.LEFT, padx=2)
+            mkbtn(bf, "✕ דחה את כולן", "#fee2e2", "#991b1b", lambda: _site_act(answer_site_requests, cs, False), padx=14, pady=4).pack(side=tk.LEFT, padx=2)
+        tk.Label(w, text="אישור פותח רק את הדף שהתבקש (כתובת ראשית = כל האתר). אם סוגרים את החלון, הבקשות מחכות בפס הסגול למעלה.", bg=C["panel"], fg=C["mute"], font=("Segoe UI", 8)).pack(anchor="e", pady=(4, 0))
+
+    def _site_act(fn, *a):
+        fn(*a); sync_site_requests_ui()
+
+    def sync_site_requests_ui():
+        reqs = list(exam_site_reqs.items())
+        if reqs == site_shown[0]: return
+        site_shown[0] = reqs
+        if not reqs:
+            if _site_win_alive(): site_win[0].destroy()
+            site_win[0] = None; site_banner.pack_forget(); return
+        site_banner_lbl.config(text="🌐 תלמיד במבחן מבקש לפתוח קישור" if len(reqs) == 1 else f"🌐 {len(reqs)} תלמידים במבחן מבקשים לפתוח קישור")
+        if not site_banner.winfo_ismapped(): site_banner.pack(fill=tk.X, pady=1)
+        new = {q["id"] for _, q in reqs} - site_known
+        site_known.update(new)
+        if new:
+            app.bell(); _open_site_win()                                # בקשה חדשה מקפיצה את החלון גם אם נסגר
+        elif _site_win_alive(): _fill_site_win(reqs)
 
     def get_vis():
         v = view_var.get()
