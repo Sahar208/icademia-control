@@ -42,3 +42,20 @@ jobs:
         timeout-minutes: 3
         env:
           SHOTS_IN_LOG: "1"
+
+  # TeacherApp.exe בנוי כמו בשחרור: האייקון בקובץ, בחלון ובקיצור הדרך
+  teacher-icon:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install --quiet pyinstaller pillow
+      - run: pyinstaller --noconsole --onefile --clean --noupx --icon teacher.ico --add-data "teacher.ico;." --distpath ../dist --name TeacherApp teacher_app.py
+        working-directory: src
+      - run: python tests/teacher_icon_test.py dist/TeacherApp.exe
+        timeout-minutes: 3
+        env:
+          SHOTS_IN_LOG: "1"

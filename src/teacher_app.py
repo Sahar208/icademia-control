@@ -748,7 +748,14 @@ try:
                 desk = desk or os.path.join(os.path.expanduser("~"), "Desktop")
                 pub = os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "Desktop")
                 names = ("iCademiA Teacher.lnk", "iCademiA Control - Teacher.lnk")
-                if any(os.path.exists(os.path.join(d, n)) for d in (desk, pub) for n in names): return
+                if any(os.path.exists(os.path.join(d, n)) for d in (desk, pub) for n in names):
+                    # Windows שומר בזיכרון את האייקון הישן של הקיצור גם אחרי עדכון. פעם אחת מבקשים ממנו לקרוא אותו מחדש
+                    mark = os.path.join(TDATA_DIR, "icon_v1.flag")
+                    if not os.path.exists(mark):
+                        import ctypes
+                        ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)      # SHCNE_ASSOCCHANGED
+                        open(mark, "w").close()
+                    return
                 exe = os.path.join(TDATA_DIR, "TeacherApp.exe")
                 if not os.path.exists(exe): exe = sys.executable
                 q = lambda v: v.replace("'", "''")
@@ -1583,6 +1590,9 @@ def udp_listener():
 
 # =====================  חלון ראשי  =====================
 app = tk.Tk(); app.title(f"iCademiA Control v{TEACHER_VERSION} - עמדת מורה")
+try:                                                    # אייקון הלוגו לחלון, לשורת המשימות ולכל החלונות שנפתחים מהתוכנה
+    app.iconbitmap(default=os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "teacher.ico"))
+except Exception: pass
 ui.enable_clipboard(app)
 sw_screen = app.winfo_screenwidth()
 sh_screen = app.winfo_screenheight()
