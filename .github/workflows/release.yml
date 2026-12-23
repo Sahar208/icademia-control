@@ -95,7 +95,9 @@ jobs:
           # --noupx: PyInstaller auto-compresses with UPX if it finds it on PATH; UPX packing is exactly the
           # kind of self-modifying-looking binary that triggers antivirus heuristics, so we disable it explicitly.
           pyinstaller --noconsole --onefile --clean --noupx --version-file StudentAgent_version.txt --distpath ../pkg/03_Student_Install --name StudentAgent student_agent.py
-          pyinstaller --noconsole --onefile --clean --noupx --version-file TeacherApp_version.txt --distpath ../pkg/01_Teacher_Station --name TeacherApp teacher_app.py
+          # Going back to a version from before the icon (source_ref) has no teacher.ico, so it is optional.
+          ICON=(); if [ -f teacher.ico ]; then ICON=(--icon teacher.ico --add-data "teacher.ico;."); fi
+          pyinstaller --noconsole --onefile --clean --noupx --version-file TeacherApp_version.txt --distpath ../pkg/01_Teacher_Station "${ICON[@]}" --name TeacherApp teacher_app.py
           pyinstaller --noconsole --onefile --clean --noupx --version-file AdminPanel_version.txt --distpath ../pkg/02_Admin_Station --name AdminPanel admin_panel.py
           cp ../installers/install_teacher.bat ../pkg/01_Teacher_Station/
           cp ../installers/install_silent.bat ../installers/uninstall.bat ../pkg/03_Student_Install/
