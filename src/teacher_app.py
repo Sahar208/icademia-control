@@ -721,6 +721,13 @@ last_cmd_json = "{}"
 recent_cmds = []
 recent_cmds_lock = threading.Lock()
 RECENT_CMD_SECS = 120
+# כיבוי / הפעלה מחדש נשארים בתשובות לתלמידים זמן קצר בלבד: מחשב בגרסה ישנה שכבר עלה מחדש היה מקבל אותם שוב ונכבה שוב
+POWER_CMDS = ("SHUTDOWN", "RESTART")
+POWER_CMD_SECS = 20
+
+def _stale_power(p, now):
+    try: return p.get("command") in POWER_CMDS and now - float(p.get("ts") or 0) > POWER_CMD_SECS
+    except Exception: return True
 
 def _remember_cmd(payload):
     now = time.time()
@@ -765,11 +772,13 @@ def reply_for_student(data):
     """התשובה לתלמיד שדיווח: הפקודה האחרונה שמיועדת לו, ובשדה more – הפקודות שלפניה (סוכן ישן מתעלם מ-more)."""
     try: comp = json.loads(data).get("computer") if data and data.lstrip().startswith("{") else None
     except Exception: comp = None
-    if not comp: return last_cmd_json
+    now = time.time()
     try: top = json.loads(last_cmd_json)
     except Exception: top = {}
-    now = time.time()
-    with recent_cmds_lock: items = [p for t, p in recent_cmds if now - t <= RECENT_CMD_SECS]
+    if not comp: return "{}" if _stale_power(top, now) else last_cmd_json
+    if _stale_power(top, now): top = {}
+    with recent_cmds_lock:
+        items = [p for t, p in recent_cmds if now - t <= (POWER_CMD_SECS if p.get("command") in POWER_CMDS else RECENT_CMD_SECS)]
     mine = []
     for p in items:
         tg = p.get("targets")
@@ -1944,6 +1953,18 @@ def build_dashboard():
         t = t if t else list(v.keys())
         return [c for c in t if c in lic]       # רק מחשבים עם מושב ברישיון
 
+    def restart_selected_cmd():
+        tgs = get_targets()
+        if not tgs:
+            messagebox.showinfo("הפעלה מחדש", "אין כרגע מחשבים מחוברים ברשימה."); return
+        n = len(tgs)
+        if any(c in checked_computers for c in tgs):
+            what = "המחשב המסומן" if n == 1 else f"{n} המחשבים המסומנים"
+        else:
+            what = "המחשב היחיד שמוצג" if n == 1 else f"כל {n} המחשבים שמוצגים"
+        if not messagebox.askyesno("הפעלה מחדש", f"להפעיל מחדש את {what} ({view_var.get()})?\n\nעבודה שלא נשמרה במחשבי התלמידים תאבד.", icon="warning", default="no"): return
+        broadcast_cmd({"command": "RESTART", "targets": tgs})
+
     def all_class_choices():
         update_school_classes()
         others = sorted(c for c in school_class_names() if c not in classes_list)
@@ -2558,9 +2579,9 @@ def build_dashboard():
     mkbtn(top, "🩺 אבחון", "#ede9fe", "#5b21b6", open_diag_window, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.LEFT, padx=2)
     mkbtn(top, "📖 הדרכה", "#e0f2fe", "#0369a1", open_guide_window, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.LEFT, padx=2)
 
-    # ----- 12 כפתורי פעולה -----
+    # ----- 13 כפתורי פעולה -----
     cf = tk.Frame(app, bg=C["bg"], padx=6, pady=4); cf.pack(fill=tk.X, padx=8, pady=2)
-    for i in range(12): cf.columnconfigure(i, weight=1, uniform="b")
+    for i in range(13): cf.columnconfigure(i, weight=1, uniform="b")
     btns = [
         ("🔒 החשך", "#ffe4e6", "#9f1239", lambda: broadcast_cmd({"command": "LOCK", "targets": get_targets()}), 0),
         ("🔓 שחרר", "#d1fae5", "#065f46", lambda: broadcast_cmd({"command": "UNLOCK", "targets": get_targets()}), 1),
@@ -2573,7 +2594,8 @@ def build_dashboard():
         ("🪪 שמות", "#fef3c7", "#92400e", lambda: broadcast_cmd({"command": "ASK_NAME", "targets": get_targets()}), 8),
         ("🆘 SOS", "#ffedd5", "#9a3412", lambda: (lambda ch: messagebox.showinfo("SOS", f"קוד שחרור: {compute_sos_pin(ch)}") if ch else None)(simpledialog.askstring("SOS", "קוד אתגר:")), 9),
         ("🔍 שיוך", "#ccfbf1", "#115e59", open_pairing_dialog, 10),
-        ("🚫 הסר שיוך", "#fae8ff", "#86198f", unassign_selected_cmd, 11)
+        ("🚫 הסר שיוך", "#fae8ff", "#86198f", unassign_selected_cmd, 11),
+        ("🔄 הפעל מחדש", "#fee2e2", "#991b1b", restart_selected_cmd, 12)
     ]
     btn_widgets = []
     for t, bg_c, fg_c, cm, col_i in btns:

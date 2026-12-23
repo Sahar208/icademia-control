@@ -61,6 +61,7 @@ os.makedirs(DATA_DIR, exist_ok=True)
 CLASSES_FILE = os.path.join(DATA_DIR, "assigned_classes.json")
 NAME_FILE = os.path.join(DATA_DIR, "student_name.txt")
 NAME_LOCK_FILE = os.path.join(DATA_DIR, "name_locked.txt")
+POWER_IDS_FILE = os.path.join(DATA_DIR, "power_cmd_ids.json")   # פקודות כיבוי/הפעלה מחדש שכבר בוצעו
 PILL_HIDE_FILE = os.path.join(DATA_DIR, "pill_hidden.txt")
 SCHOOL_NAME_FILE = os.path.join(DATA_DIR, "school_name.txt")
 SCHOOL_SYMBOL_FILE = os.path.join(DATA_DIR, "school_symbol.txt")
@@ -634,6 +635,22 @@ def _remember_teacher(ip):
         try: open(TEACHER_HOSTS_FILE, "w", encoding="utf-8").write(json.dumps(list(known_teachers)))
         except Exception: pass
 
+def _power_cmd_once(cid):
+    """True רק בפעם הראשונה שפקודת כיבוי/הפעלה מחדש מגיעה. נשמר בדיסק לפני הביצוע:
+    אחרי העלייה seen_cmd_ids ריק, והמורה או הענן עלולים למסור שוב את אותה פקודה – בלי זה המחשב היה נכנס ללולאת הפעלות מחדש."""
+    if not cid: return True
+    with cmd_lock:
+        try: ids = [str(x) for x in json.load(open(POWER_IDS_FILE, encoding="utf-8"))]
+        except Exception: ids = []
+        if str(cid) in ids: return False
+        try:
+            tmp = POWER_IDS_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump((ids + [str(cid)])[-30:], f); f.flush(); os.fsync(f.fileno())
+            os.replace(tmp, POWER_IDS_FILE)
+        except Exception: return False      # לא נשמר = אי אפשר למנוע לולאה, עדיף לא לבצע
+    return True
+
 def handle_incoming(raw_str, sender_ip=None):
     global SCHOOL_NAME, SCHOOL_SYMBOL, student_name, name_locked, pill_hidden, help_requested, help_ticket_id, help_seq, broadcast_active_flag, lic_mark, last_url_opened, last_url_time
     try: payload = json.loads(raw_str)
@@ -840,8 +857,10 @@ def handle_incoming(raw_str, sender_ip=None):
     elif cmd == "REQUEST_SCREEN":
         b64 = capture_screen_b64(480, 270)
         if b64: send_to_teacher({"type": "screen_frame", "computer": COMPUTER_NAME, "image_b64": b64}, urgent=True)
-    elif cmd == "SHUTDOWN": run_hidden("shutdown /s /t 3")
-    elif cmd == "RESTART": run_hidden("shutdown /r /t 3")
+    elif cmd == "SHUTDOWN":
+        if _power_cmd_once(cid): run_hidden("shutdown /s /t 3")
+    elif cmd == "RESTART":
+        if _power_cmd_once(cid): run_hidden("shutdown /r /t 3")
 
 # ---------------------------------------------------------------------
 #  עדכון אוטומטי של סוכן התלמיד
