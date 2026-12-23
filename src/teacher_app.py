@@ -30,7 +30,7 @@ NESHER_SCHOOLS = list(core.KNOWN_SCHOOLS)      # רשימה מובנית; נבח
 # ---------- פלטת צבעים אחידה ----------
 C = dict(bg="#eef2f7", panel="#ffffff", line="#dbe3ee", ink="#0f172a", mute="#64748b",
          brand="#0369a1", dark="#0b1220", dark2="#1e293b", ok="#059669", warn="#f59e0b", bad="#dc2626",
-         wifi="#0ea5e9", wired="#10b981", exam="#7e22ce", locked="#64748b", help="#ea580c")
+         wifi="#0ea5e9", wired="#10b981", exam="#7e22ce", locked="#dc2626", help="#ea580c")
 
 def _shade(hexcol, f):
     h = hexcol.lstrip("#")
@@ -44,6 +44,34 @@ def mkbtn(parent, text, bg, fg, cmd, font=("Segoe UI", 9, "bold"), padx=8, pady=
                   cursor="hand2", command=cmd, **kw)
     b.bind("<Enter>", lambda e: b.config(bg=_shade(bg, 0.93)) if str(b["state"]) != "disabled" else None)
     b.bind("<Leave>", lambda e: b.config(bg=bg))
+    return b
+
+def soft_btn(parent, text, cmd, font=("Segoe UI", 9, "bold"), padx=10, pady=3):
+    """כפתור אחיד ללא צבע (הצבע שמור למצבים שדורשים תשומת לב). ממקמים את b.box, שמצייר את המסגרת."""
+    box = tk.Frame(parent, bg="#cbd5e1")
+    b = tk.Button(box, text=text, disabledforeground="#94a3b8", relief="flat", bd=0, highlightthickness=0, font=font, padx=padx, pady=pady, cursor="hand2", command=cmd)
+    b.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
+    b.box = box
+    b.bind("<Enter>", lambda e: b.config(bg=_shade(b.base, 0.95)) if str(b["state"]) != "disabled" else None)
+    b.bind("<Leave>", lambda e: b.config(bg=b.base))
+    mark_soft_btn(b, False)
+    return b
+
+def mark_soft_btn(b, on):
+    """on = האפשרות הפעילה כרגע (למשל התצוגה הנבחרת)."""
+    b.base, fg = ("#e0f2fe", C["brand"]) if on else ("#ffffff", "#1e293b")
+    b.config(bg=b.base, fg=fg, activebackground=_shade(b.base, 0.9), activeforeground=fg)
+    b.box.config(bg=C["brand"] if on else "#cbd5e1")
+
+def drop_btn(parent, text, items, before_open=None, **kw):
+    """כפתור שפותח תפריט. items = [(כיתוב, פעולה)]; before_open(menu) נקרא לפני כל פתיחה."""
+    def _open():
+        if before_open: before_open(menu)
+        menu.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+    b = soft_btn(parent, text, _open, **kw)
+    menu = tk.Menu(b, tearoff=0, font=("Segoe UI", 10, "bold"))
+    for label, cmd in items: menu.add_command(label=label, command=cmd)
+    b.menu = menu
     return b
 
 _TEXT_INPUT_CLASSES = ("Entry", "TEntry", "Text", "TCombobox", "Spinbox", "TSpinbox")
@@ -1667,7 +1695,7 @@ def open_diag_window():
                 except Exception: res[h] = "TIMEOUT"
         own_pref = ".".join(MY_TEACHER_IP.split(".")[:3]) + "."
         stat = {"same": {"OPEN": 0, "REFUSED": 0, "TIMEOUT": 0}, "other": {"OPEN": 0, "REFUSED": 0, "TIMEOUT": 0}}
-        if not hosts: add("עדיין לא נמצא אף מחשב. הוסף טווח בכפתור 🌐 רשת ובדוק שה-StudentAgent רץ.", "warn")
+        if not hosts: add("עדיין לא נמצא אף מחשב. הוסף טווח דרך ⚙️ הגדרות > 🌐 רשת ובדוק שה-StudentAgent רץ.", "warn")
         for h in hosts:
             st = res.get(h, "TIMEOUT")
             stat["same" if h.startswith(own_pref) else "other"][st] += 1
@@ -2191,19 +2219,19 @@ def build_dashboard():
         gw = tk.Toplevel(app); gw.title("מדריך הפעלה מהיר - iCademiA Control"); gw.geometry("640x520"); gw.configure(bg="#ffffff")
         tk.Label(gw, text="📖 מדריך הפעלה מהיר למורה (v29)", bg="#ffffff", fg=C["brand"], font=("Segoe UI", 13, "bold")).pack(pady=10)
         lines = [
-            "1. שיוך עמדות ראשוני: בחר כיתה ולחץ '🔍 שיוך'. מספרי עמדה יופיעו אצל התלמידים.",
+            "1. שיוך עמדות ראשוני: בחר כיתה, ובתפריט '👥 כיתות' לחץ '🔍 שיוך'. מספרי עמדה יופיעו אצל התלמידים.",
             "   סמן/בטל סימון כדי לשייך או להסיר מחשבים מהכיתה.",
             "",
             "2. סימון תלמידים (☑): לחץ או גרור עם העכבר בעמודת ☑ בטבלה או על כרטיסי המסכים.",
             "   לחיצה על כותרת ☑ מסמנת/מבטלת סימון של כל הכיתה. קליק ימני פותח את כל הפעולות.",
             "",
-            "3. הסתרת שורת התלמיד: לחיצה על '✕ הסתר' אצל התלמיד או '👁️ הצג/הסתר תגית תלמיד' אצל",
-            "   המורה מעלימה לחלוטין את השורה ממסך התלמיד.",
+            "3. הסתרת שורת התלמיד: לחיצה על '✕ הסתר' אצל התלמיד או '⚙️ הגדרות > 👁️ הצג/הסתר תגית'",
+            "   אצל המורה מעלימה לחלוטין את השורה ממסך התלמיד.",
             "",
-            "4. מחשבים ברשת אחרת (קווי ↔ Wi-Fi): לחץ '🌐 רשת' והוסף את הטווח של הרשת השנייה",
+            "4. מחשבים ברשת אחרת (קווי ↔ Wi-Fi): לחץ '⚙️ הגדרות > 🌐 רשת' והוסף את הטווח של הרשת השנייה",
             "   (למשל 10.57.121.0/24). המורה סורק ישירות ומתחבר – בלי תלות ב-broadcast.",
             "",
-            "5. משהו לא מתחבר? לחץ '🩺 אבחון': OPEN = תקין | REFUSED = הסוכן לא רץ |",
+            "5. משהו לא מתחבר? לחץ '⚙️ הגדרות > 🩺 אבחון': OPEN = תקין | REFUSED = הסוכן לא רץ |",
             "   TIMEOUT = חומת אש או בידוד AP חוסמים את פורט " + str(CTRL_PORT) + " (בקש ממנהל הרשת לפתוח).",
             "",
             "6. Veyon ממשיך לעבוד במקביל – iCademiA משתמש בפורט נפרד."
@@ -2728,6 +2756,7 @@ def build_dashboard():
     def set_mode_ui(m):
         global display_mode
         display_mode = m
+        for mode, b in mode_btns.items(): mark_soft_btn(b, mode == m)
         for k in list(card_widgets.keys()):
             try: card_widgets[k]["f"].destroy()
             except Exception: pass
@@ -2753,15 +2782,23 @@ def build_dashboard():
         if not ch:
             cls_info_lbl.config(text="⚠️ בחר או צור כיתה", fg=C["bad"]); join_btn.pack_forget()
         elif ch in classes_list:
-            cls_info_lbl.config(text=f"⭐ הכיתה שלי · {n_on} תלמידים", fg="#065f46"); join_btn.pack_forget()
+            cls_info_lbl.config(text=f"{n_on} תלמידים", fg="#475569"); join_btn.pack_forget()
         else:
             cls_info_lbl.config(text=f"🏫 כיתה של בית הספר · {n_on} תלמידים", fg="#92400e")
             if not join_btn.winfo_ismapped(): join_btn.pack(side=tk.RIGHT, padx=2, after=cls_info_lbl)
     cls_info_lbl.pack(side=tk.RIGHT, padx=4)
-    mkbtn(top, "➕ כיתה", "#d1fae5", "#065f46", add_new_class_btn, font=("Segoe UI", 8, "bold"), padx=7, pady=2).pack(side=tk.RIGHT, padx=2)
-    mkbtn(top, "🗑️", "#ffe4e6", "#9f1239", delete_class_btn, font=("Segoe UI", 8, "bold"), padx=6, pady=2).pack(side=tk.RIGHT, padx=1)
-    mkbtn(top, "🏷️ ניהול שיוכים", "#ede9fe", "#5b21b6", open_assign_manager, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=2)
-    tk.Label(top, text="הצג:", bg="#ffffff", fg="#475569", font=("Segoe UI", 8, "bold")).pack(side=tk.RIGHT, padx=(6, 1))
+    def _classes_menu_state(m):
+        st = "normal" if is_school_licensed() else "disabled"
+        for label in ("🔍 שיוך", "🚫 הסר שיוך"): m.entryconfig(label, state=st)
+    classes_btn = drop_btn(top, "👥 כיתות ▾", [
+        ("➕ כיתה חדשה", add_new_class_btn),
+        ("🗑️ מחק כיתה", delete_class_btn),
+        ("🏷️ ניהול שיוכים", open_assign_manager),
+        ("🔍 שיוך", open_pairing_dialog),
+        ("🚫 הסר שיוך", unassign_selected_cmd)
+    ], before_open=_classes_menu_state)
+    classes_btn.box.pack(side=tk.RIGHT, padx=4)
+    tk.Label(top, text="הצג:", bg="#ffffff", fg="#475569", font=("Segoe UI", 8, "bold")).pack(side=tk.RIGHT, padx=(10, 1))
     view_cb = ttk.Combobox(top, textvariable=view_var, values=[VIEW_ALL, VIEW_CLASS, VIEW_CLASS_FREE, VIEW_FREE], state="readonly", width=19, font=("Segoe UI", 9, "bold"))
     view_cb.pack(side=tk.RIGHT, padx=1)
     view_count_lbl = tk.Label(top, text="", bg="#ffffff", fg="#64748b", font=("Segoe UI", 8, "bold"))
@@ -2771,39 +2808,43 @@ def build_dashboard():
         except Exception: pass
     view_cb.bind("<<ComboboxSelected>>", _view_changed)
     class_var.trace_add("write", lambda *a: app.after_idle(_view_changed))
-    mkbtn(top, "📋+🖥️ משולב", "#e0f2fe", "#0369a1", lambda: set_mode_ui("BOTH"), font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=2)
-    mkbtn(top, "🔲 36 מסכים", "#e0e7ff", "#3730a3", lambda: set_mode_ui("MATRIX36"), font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=2)
+    mode_btns = {"BOTH": soft_btn(top, "📋+🖥️ משולב", lambda: set_mode_ui("BOTH")),
+                 "MATRIX36": soft_btn(top, "🔲 36 מסכים", lambda: set_mode_ui("MATRIX36"))}
+    for mode, b in mode_btns.items():
+        b.box.pack(side=tk.RIGHT, padx=3); mark_soft_btn(b, mode == display_mode)
 
-    mkbtn(top, "🚀 עדכונים", "#d1fae5", "#065f46", open_update_dialog, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.LEFT, padx=2)
-    mkbtn(top, "🔑 רישיון", "#fef3c7", "#92400e", open_license_dialog, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.LEFT, padx=2)
-    mkbtn(top, "👁️ הצג/הסתר תגית תלמיד", "#f1f5f9", "#334155", toggle_students_pill_btn, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.LEFT, padx=2)
-    mkbtn(top, "🌐 רשת", "#e0e7ff", "#3730a3", open_network_dialog, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.LEFT, padx=2)
-    mkbtn(top, "🩺 אבחון", "#ede9fe", "#5b21b6", open_diag_window, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.LEFT, padx=2)
-    mkbtn(top, "📖 הדרכה", "#e0f2fe", "#0369a1", open_guide_window, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.LEFT, padx=2)
+    settings_btn = drop_btn(top, "⚙️ הגדרות ▾", [
+        ("🚀 עדכונים", open_update_dialog),
+        ("🔑 רישיון", open_license_dialog),
+        ("👁️ הצג/הסתר תגית תלמיד", toggle_students_pill_btn),
+        ("🌐 רשת", open_network_dialog),
+        ("🩺 אבחון", open_diag_window),
+        ("📖 הדרכה", open_guide_window)
+    ])
+    settings_btn.box.pack(side=tk.LEFT, padx=2)
 
-    # ----- 13 כפתורי פעולה -----
+    # ----- כפתורי הפעולה במהלך שיעור; השאר תחת "עוד" -----
     cf = tk.Frame(app, bg=C["bg"], padx=6, pady=4); cf.pack(fill=tk.X, padx=8, pady=2)
-    for i in range(13): cf.columnconfigure(i, weight=1, uniform="b")
+    act_font = ("Segoe UI", 8 if IS_COMPACT_14 else 9, "bold")
     btns = [
-        ("🔒 החשך", "#ffe4e6", "#9f1239", lambda: broadcast_cmd({"command": "LOCK", "targets": get_targets()}), 0),
-        ("🔓 שחרר", "#d1fae5", "#065f46", lambda: broadcast_cmd({"command": "UNLOCK", "targets": get_targets()}), 1),
-        ("📺 שדר מסך", "#dbeafe", "#1e40af", start_screen_broadcast, 2),
-        ("⏹️ עצור שידור", "#e2e8f0", "#334155", stop_screen_broadcast, 3),
-        ("💬 הודעה", "#e0f2fe", "#0369a1", lambda: (lambda m: broadcast_cmd({"command": "TEACHER_MSG", "text": m, "targets": get_targets()}) if m else None)(simpledialog.askstring("הודעה", "הקלד הודעה:")), 4),
-        ("🔗 אתרים", "#e0e7ff", "#3730a3", lambda: open_url_favorites_dialog(), 5),
-        ("🛡️ מבחן", "#f3e8ff", "#6b21a8", lambda: ask_exam(get_targets()), 6),
-        ("❌ צא ממבחן", "#e2e8f0", "#334155", lambda: broadcast_cmd({"command": "EXIT_EXAM", "targets": get_targets()}), 7),
-        ("🪪 שמות", "#fef3c7", "#92400e", lambda: broadcast_cmd({"command": "ASK_NAME", "targets": get_targets()}), 8),
-        ("🆘 SOS", "#ffedd5", "#9a3412", lambda: (lambda ch: messagebox.showinfo("SOS", f"קוד שחרור: {compute_sos_pin(ch)}") if ch else None)(simpledialog.askstring("SOS", "קוד אתגר:")), 9),
-        ("🔍 שיוך", "#ccfbf1", "#115e59", open_pairing_dialog, 10),
-        ("🚫 הסר שיוך", "#fae8ff", "#86198f", unassign_selected_cmd, 11),
-        ("🔄 הפעל מחדש", "#fee2e2", "#991b1b", restart_selected_cmd, 12)
+        ("🔒 החשך", lambda: broadcast_cmd({"command": "LOCK", "targets": get_targets()})),
+        ("🔓 שחרר", lambda: broadcast_cmd({"command": "UNLOCK", "targets": get_targets()})),
+        ("📺 שדר מסך", start_screen_broadcast),
+        ("⏹️ עצור שידור", stop_screen_broadcast),
+        ("💬 הודעה", lambda: (lambda m: broadcast_cmd({"command": "TEACHER_MSG", "text": m, "targets": get_targets()}) if m else None)(simpledialog.askstring("הודעה", "הקלד הודעה:"))),
+        ("🔗 אתרים", lambda: open_url_favorites_dialog()),
+        ("🛡️ מבחן", lambda: ask_exam(get_targets())),
+        ("❌ צא ממבחן", lambda: broadcast_cmd({"command": "EXIT_EXAM", "targets": get_targets()})),
+        ("🔄 הפעל מחדש", restart_selected_cmd)
     ]
-    btn_widgets = []
-    for t, bg_c, fg_c, cm, col_i in btns:
-        b = mkbtn(cf, t, bg_c, fg_c, cm, font=("Segoe UI", 8 if IS_COMPACT_14 else 9, "bold"), padx=3, pady=5)
-        b.grid(row=0, column=col_i, sticky="ew", padx=2, pady=1)
-        btn_widgets.append(b)
+    btn_widgets = [soft_btn(cf, t, cm, font=act_font, padx=3, pady=5) for t, cm in btns]
+    btn_widgets.append(drop_btn(cf, "⋯ עוד ▾", [
+        ("🪪 שמות", lambda: broadcast_cmd({"command": "ASK_NAME", "targets": get_targets()})),
+        ("🆘 SOS", lambda: (lambda ch: messagebox.showinfo("SOS", f"קוד שחרור: {compute_sos_pin(ch)}") if ch else None)(simpledialog.askstring("SOS", "קוד אתגר:")))
+    ], font=act_font, padx=3, pady=5))
+    for i, b in enumerate(btn_widgets):
+        cf.columnconfigure(i, weight=1, uniform="b")
+        b.box.grid(row=0, column=i, sticky="ew", padx=3, pady=1)
 
     # ----- שורת סטטוס תחתונה + צ'אט -----
     status_bar = tk.Frame(app, bg=C["dark"], padx=10, pady=3); status_bar.pack(fill=tk.X, side=tk.BOTTOM)
@@ -2832,7 +2873,7 @@ def build_dashboard():
     tr.column("#0", width=row_box + 24, minwidth=row_box + 24, stretch=False, anchor="center")
     tr.tag_configure("marked_row", background="#bfdbfe", foreground="#0c4a6e")
     tr.tag_configure("help_row", background="#fef3c7", foreground="#92400e")
-    tr.tag_configure("locked_row", background="#f1f5f9", foreground="#475569")
+    tr.tag_configure("locked_row", background="#fee2e2", foreground="#991b1b")
     tr.tag_configure("exam_row", background="#f3e8ff", foreground="#6b21a8")
     tr.tag_configure("off_row", background="#ffffff", foreground="#94a3b8")
     tr.pack(fill=tk.BOTH, expand=True)
@@ -2903,9 +2944,10 @@ def build_dashboard():
     tr.bind("<Double-1>", _on_tree_double)
 
     ctx_menu = tk.Menu(app, tearoff=0, font=("Segoe UI", 9, "bold"))
+    ctx_name_menu, ctx_cls_menu, ctx_pc_menu = (tk.Menu(ctx_menu, tearoff=0, font=("Segoe UI", 9, "bold")) for _ in range(3))
+    ctx_assign_menu, ctx_unassign_menu = (tk.Menu(ctx_cls_menu, tearoff=0, font=("Segoe UI", 9, "bold")) for _ in range(2))
     ctx_c = [None]
     ctx_menu.add_command(label="👁️ צפה במסך בגדול", command=lambda: watch_live(ctx_c[0]))
-    ctx_menu.add_command(label="✅ סמן שהעזרה טופלה", command=lambda: clear_student_help_immediately([ctx_c[0]]))
     ctx_menu.add_command(label="💬 שלח הודעה לתלמיד זה", command=lambda: (lambda m: broadcast_cmd({"command": "TEACHER_MSG", "text": m, "targets": [ctx_c[0]]}) if m else None)(simpledialog.askstring("הודעה אישית", "הקלד הודעה:")))
     ctx_menu.add_command(label="🔗 שלח קישור / מועדפים לתלמיד זה", command=lambda: open_url_favorites_dialog(ctx_c[0]))
     ctx_menu.add_separator()
@@ -2914,21 +2956,28 @@ def build_dashboard():
     ctx_menu.add_command(label="🛡️ נעל למבחן הרמטי", command=lambda: ask_exam(get_targets(ctx_c[0])))
     ctx_menu.add_command(label="❌ צא ממבחן", command=lambda: broadcast_cmd({"command": "EXIT_EXAM", "targets": [ctx_c[0]]}))
     ctx_menu.add_separator()
-    ctx_menu.add_command(label="✏️ ערוך שם תלמיד", command=lambda: edit_student_name_dialog(ctx_c[0]))
-    ctx_menu.add_command(label="🔒 נעל אפשרות שינוי שם אצל התלמיד", command=lambda: broadcast_cmd({"command": "SET_NAME", "targets": [ctx_c[0]], "name_locked": True}))
-    ctx_menu.add_command(label="🔓 אפשר לתלמיד לשנות שם", command=lambda: broadcast_cmd({"command": "SET_NAME", "targets": [ctx_c[0]], "name_locked": False}))
-    ctx_menu.add_command(label="🙈 הסתר תגית צפה אצל התלמיד", command=lambda: broadcast_cmd({"command": "HIDE_PILL", "targets": [ctx_c[0]]}, bypass_license=True))
-    ctx_menu.add_command(label="👁️ הצג תגית צפה אצל התלמיד", command=lambda: broadcast_cmd({"command": "SHOW_PILL", "targets": [ctx_c[0]]}, bypass_license=True))
-    ctx_menu.add_command(label="📌 שייך / הוסף לכיתה זו", command=lambda: assign_student_class(ctx_c[0], class_var.get()))
-    ctx_menu.add_command(label="🚫 הסר שיוך מכיתה זו", command=lambda: unassign_student_classes(ctx_c[0], [class_var.get()]))
-    ctx_assign_menu = tk.Menu(ctx_menu, tearoff=0, font=("Segoe UI", 9, "bold"))
-    ctx_unassign_menu = tk.Menu(ctx_menu, tearoff=0, font=("Segoe UI", 9, "bold"))
-    ctx_menu.add_cascade(label="➕ שייך לכיתה אחרת", menu=ctx_assign_menu)
-    ctx_menu.add_cascade(label="🧹 הסר שיוך מכיתה...", menu=ctx_unassign_menu)
-    ctx_menu.add_command(label="🧹 הסר שיוכים לכיתות שאינן שלי", command=lambda: unassign_student_classes(ctx_c[0], [x for x in _student_classes(ctx_c[0]) if x not in classes_list]))
-    ctx_menu.add_command(label="🗑️ הסר את כל השיוכים של התלמיד", command=lambda: (clear_student_classes(ctx_c[0]) if _student_classes(ctx_c[0]) and messagebox.askyesno("הסרת כל השיוכים", "להסיר את התלמיד מכל הכיתות (כולל כיתות של מורים אחרים)?") else None))
+    ctx_menu.add_cascade(label="🏷️ שם ותגית", menu=ctx_name_menu)
+    ctx_menu.add_cascade(label="👥 כיתות", menu=ctx_cls_menu)
+    ctx_menu.add_cascade(label="💻 מחשב", menu=ctx_pc_menu)
     ctx_menu.add_command(label="ℹ️ פרטי תלמיד ושיוכים", command=lambda: show_student_info(ctx_c[0]))
-    ctx_menu.add_command(label="📝 בקש מהתלמיד להזין שם וכיתה", command=lambda: broadcast_cmd({"command": "ASK_NAME", "targets": [ctx_c[0]]}))
+
+    ctx_name_menu.add_command(label="✏️ ערוך שם תלמיד", command=lambda: edit_student_name_dialog(ctx_c[0]))
+    ctx_name_menu.add_command(label="🔒 נעל אפשרות שינוי שם אצל התלמיד", command=lambda: broadcast_cmd({"command": "SET_NAME", "targets": [ctx_c[0]], "name_locked": True}))
+    ctx_name_menu.add_command(label="🔓 אפשר לתלמיד לשנות שם", command=lambda: broadcast_cmd({"command": "SET_NAME", "targets": [ctx_c[0]], "name_locked": False}))
+    ctx_name_menu.add_command(label="📝 בקש מהתלמיד להזין שם וכיתה", command=lambda: broadcast_cmd({"command": "ASK_NAME", "targets": [ctx_c[0]]}))
+    ctx_name_menu.add_command(label="🙈 הסתר תגית צפה אצל התלמיד", command=lambda: broadcast_cmd({"command": "HIDE_PILL", "targets": [ctx_c[0]]}, bypass_license=True))
+    ctx_name_menu.add_command(label="👁️ הצג תגית צפה אצל התלמיד", command=lambda: broadcast_cmd({"command": "SHOW_PILL", "targets": [ctx_c[0]]}, bypass_license=True))
+
+    ctx_cls_menu.add_command(label="📌 שייך / הוסף לכיתה זו", command=lambda: assign_student_class(ctx_c[0], class_var.get()))
+    ctx_cls_menu.add_command(label="🚫 הסר שיוך מכיתה זו", command=lambda: unassign_student_classes(ctx_c[0], [class_var.get()]))
+    ctx_cls_menu.add_cascade(label="➕ שייך לכיתה אחרת", menu=ctx_assign_menu)
+    ctx_cls_menu.add_cascade(label="🧹 הסר שיוך מכיתה...", menu=ctx_unassign_menu)
+    ctx_cls_menu.add_command(label="🧹 הסר שיוכים לכיתות שאינן שלי", command=lambda: unassign_student_classes(ctx_c[0], [x for x in _student_classes(ctx_c[0]) if x not in classes_list]))
+    ctx_cls_menu.add_command(label="🗑️ הסר את כל השיוכים של התלמיד", command=lambda: (clear_student_classes(ctx_c[0]) if _student_classes(ctx_c[0]) and messagebox.askyesno("הסרת כל השיוכים", "להסיר את התלמיד מכל הכיתות (כולל כיתות של מורים אחרים)?") else None))
+
+    ctx_pc_menu.add_command(label="🚀 עדכן גרסת סוכן לתלמיד זה", command=lambda: push_student_updates([ctx_c[0]], force=True))
+    ctx_pc_menu.add_command(label="🔄 הפעל מחדש מחשב זה", command=lambda: broadcast_cmd({"command": "RESTART", "targets": [ctx_c[0]]}))
+    ctx_pc_menu.add_command(label="⚡ כבה מחשב זה", command=lambda: broadcast_cmd({"command": "SHUTDOWN", "targets": [ctx_c[0]]}))
 
     def _rebuild_ctx_submenus():
         comp = ctx_c[0]
@@ -2952,15 +3001,20 @@ def build_dashboard():
             lbl = cl if cl in classes_list else f"{cl}  (לא שלי)"
             ctx_unassign_menu.add_command(label=lbl, command=lambda x=cl: unassign_student_classes(comp, [x]))
         n_foreign = sum(1 for x in cur if x not in classes_list)
-        ctx_menu.entryconfig("🧹 הסר שיוכים לכיתות שאינן שלי", state=("normal" if n_foreign else "disabled"))
-        ctx_menu.entryconfig("🗑️ הסר את כל השיוכים של התלמיד", state=("normal" if cur else "disabled"))
-    ctx_menu.config(postcommand=_rebuild_ctx_submenus)
-    ctx_menu.add_separator()
-    ctx_menu.add_command(label="🚀 עדכן גרסת סוכן לתלמיד זה", command=lambda: push_student_updates([ctx_c[0]], force=True))
-    ctx_menu.add_command(label="⚡ כבה מחשב זה", command=lambda: broadcast_cmd({"command": "SHUTDOWN", "targets": [ctx_c[0]]}))
-    ctx_menu.add_command(label="🔄 הפעל מחדש מחשב זה", command=lambda: broadcast_cmd({"command": "RESTART", "targets": [ctx_c[0]]}))
+        ctx_cls_menu.entryconfig("🧹 הסר שיוכים לכיתות שאינן שלי", state=("normal" if n_foreign else "disabled"))
+        ctx_cls_menu.entryconfig("🗑️ הסר את כל השיוכים של התלמיד", state=("normal" if cur else "disabled"))
+    ctx_help_shown = [False]
+    def _open_ctx(e, comp):
+        ctx_c[0] = comp
+        if ctx_help_shown[0]: ctx_menu.delete(0, 1)
+        ctx_help_shown[0] = comp in sticky_help_active or bool(active_students.get(comp, {}).get("help_requested"))
+        if ctx_help_shown[0]:       # רק כשהתלמיד ביקש עזרה, ואז ראשון בתפריט
+            ctx_menu.insert_separator(0)
+            ctx_menu.insert_command(0, label="✅ סמן שהעזרה טופלה", command=lambda: clear_student_help_immediately([ctx_c[0]]))
+        _rebuild_ctx_submenus()
+        ctx_menu.tk_popup(e.x_root, e.y_root)
 
-    tr.bind("<Button-3>", lambda e: (lambda r: (tr.selection_set(r), ctx_c.__setitem__(0, r), ctx_menu.tk_popup(e.x_root, e.y_root)) if r else None)(tr.identify_row(e.y)))
+    tr.bind("<Button-3>", lambda e: (lambda r: (tr.selection_set(r), _open_ctx(e, r)) if r else None)(tr.identify_row(e.y)))
 
     sg_outer = tk.LabelFrame(main_pane, bg="#ffffff", padx=4, pady=3)
     sg_head = tk.Frame(sg_outer, bg="#ffffff")
@@ -3213,7 +3267,7 @@ def build_dashboard():
                 for w_el in (f, strip, hd, chk, lt, cv, lf_):
                     _bind_drag(w_el, c)
                     if w_el is not chk: w_el.bind("<Double-1>", lambda e, x=c: _card_double(x))
-                    w_el.bind("<Button-3>", lambda e, x=c: (ctx_c.__setitem__(0, x), ctx_menu.tk_popup(e.x_root, e.y_root)))
+                    w_el.bind("<Button-3>", lambda e, x=c: _open_ctx(e, x))
             w = card_widgets[c]
             w["cv"].config(width=card_w, height=card_h)
             w["f"].grid(row=idx//cols, column=idx%cols, padx=4, pady=4)
@@ -3254,7 +3308,8 @@ def build_dashboard():
                     cvs.create_text(card_w//2, card_h//2, text="⏳ ממתין לתמונה", fill="#64748b", font=("Segoe UI", 9))
                 if inf.get("is_locked"):
                     cvs.create_rectangle(0, 0, card_w, card_h, fill="#0f172a", stipple="gray50", outline="")
-                    cvs.create_text(card_w//2, card_h//2, text="🔒 נעול", fill="#e2e8f0", font=("Segoe UI", 14, "bold"))
+                    cvs.create_rectangle(0, card_h-20, card_w, card_h, fill=C["locked"], outline="")
+                    cvs.create_text(card_w//2, card_h-10, text="🔒 נעול", fill="#ffffff", font=("Segoe UI", 8, "bold"))
                 elif inf.get("exam_mode"):
                     cvs.create_rectangle(0, card_h-20, card_w, card_h, fill="#7e22ce", outline="")
                     cvs.create_text(card_w//2, card_h-10, text="🛡️ מצב מבחן", fill="#ffffff", font=("Segoe UI", 8, "bold"))
