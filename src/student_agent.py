@@ -5,6 +5,7 @@ import socket, json, threading, time, os, sys, queue, webbrowser, ctypes, subpro
 import random
 from concurrent.futures import ThreadPoolExecutor
 import icad_core as core
+import icad_ui as ui
 from icad_exam import ExamGuard, KeyHook, lock_key_blocked, open_url_in
 
 def _cfg(v, d):
@@ -299,7 +300,11 @@ active_msg_win = None
 active_name_win = None
 minimized_hwnds = []
 
+exam_req = {}             # בקשה פתוחה של התלמיד לאתר נוסף במבחן: {"id", "url", "note"}. נשלחת בכל דיווח עד שהמורה עונה
+
 def _exam_ended(reason):
+    exam_req.clear()
+    cmd_queue.put(("CLOSE_SITE_DIALOG", None)); cmd_queue.put(("UPDATE_PILL", None))
     send_instant_status_ping()
 
 exam_guard = ExamGuard(DATA_DIR, on_end=_exam_ended)
@@ -319,7 +324,7 @@ def build_status_dict(include_thumb=True):
         "help_requested": help_requested, "help_ticket_id": help_ticket_id, "help_seq": help_seq,
         "battery": get_battery_pct(), "classes": assigned_classes,
         "active_window": get_active_window_title(),
-        "is_locked": overlay_lock is not None, "exam_mode": exam_guard.active,
+        "is_locked": overlay_lock is not None, "exam_mode": exam_guard.active, "exam_req": dict(exam_req),
         "lic_mark": lic_mark, "lic_valid": is_license_valid(), "kid": CK.kid(),
         "thumb_b64": cached_thumb() if include_thumb else "",
         "ts": time.time(), "rx": rx_cids[-8:]
@@ -447,7 +452,9 @@ def send_instant_status_ping():
 
 def start_strict_exam(url, minutes=90, allow_extra="", browser=""):
     if not is_license_valid(): return
+    exam_req.clear()
     exam_guard.start(url, minutes, allow_extra, browser)
+    update_pill()
 
 def stop_strict_exam():
     if exam_guard.active:
@@ -600,7 +607,7 @@ def open_name_input_dialog(force=False):
         send_instant_status_ping()
     tk.Button(w, text="✅ שמור פרטים", bg="#0284c7", fg="white", font=("Arial", 11, "bold"), width=20, command=sv).pack(pady=10)
 
-def open_teacher_message_popup(text):
+def open_teacher_message_popup(text, from_admin=False):
     global active_msg_win, last_msg_text, last_msg_time
     if not is_license_valid(): return
     now = time.time()
@@ -615,7 +622,17 @@ def open_teacher_message_popup(text):
     w = tk.Toplevel(root); active_msg_win = w
     w.title("הודעה מהמורה"); w.attributes("-topmost", True); w.geometry("420x240+350+240"); w.configure(bg="#ffffff")
     tk.Label(w, text="📩 הודעה מהמורה:", fg="#0284c7", bg="#ffffff", font=("Arial", 13, "bold")).pack(pady=8)
-    tk.Label(w, text=text, fg="#0f172a", bg="#f1f5f9", font=("Arial", 12), wraplength=380, padx=12, pady=10).pack(pady=4, fill=tk.X, padx=15)
+    body, link = core.split_link(text) if from_admin else (text, "")      # קישור לחיץ רק בהודעות מהאדמין
+    tk.Label(w, text=body, fg="#0f172a", bg="#f1f5f9", font=("Arial", 12), wraplength=380, padx=12, pady=10).pack(pady=4, fill=tk.X, padx=15)
+    if link:
+        def open_link():
+            if exam_guard.active:                # הקישור לא יכול לשמש יציאה מהמבחן
+                lb.config(text="אפשר לפתוח את הקישור אחרי המבחן", bg="#64748b"); return
+            lb.config(text=core.link_label(link), bg="#0284c7")
+            open_url_in(link)
+        lb = tk.Button(w, text=core.link_label(link), bg="#0284c7", fg="white", activebackground="#0369a1", activeforeground="white",
+                       font=("Arial", 12, "bold"), bd=0, padx=20, pady=6, cursor="hand2", command=open_link)
+        lb.pack(pady=6)
     rep = tk.Entry(w, font=("Arial", 11), justify="right"); rep.pack(fill=tk.X, padx=20, pady=6)
     def send_rep():
         global active_msg_win
@@ -623,6 +640,62 @@ def open_teacher_message_popup(text):
             send_to_teacher({"type": "student_chat", "msg_id": f"{COMPUTER_NAME}-{int(time.time()*1000)}", "computer": COMPUTER_NAME, "student_name": student_name or COMPUTER_NAME, "text": rep.get().strip()}, urgent=True)
         active_msg_win = None; w.destroy()
     tk.Button(w, text="שלח תגובה למורה", bg="#10b981", fg="white", font=("Arial", 10, "bold"), command=send_rep).pack(pady=6)
+    if from_admin:                               # הודעה ארוכה + קישור: החלון גדל כדי שהכפתורים לא ייחתכו
+        w.update_idletasks()
+        h = max(240, w.winfo_reqheight())
+        w.geometry(f"420x{h}+350+{max(0, min(240, w.winfo_screenheight() - h - 80))}")
+
+# ---------- בקשה לאתר נוסף במבחן ----------
+site_win = None
+
+def close_site_dialog():
+    global site_win
+    if site_win is not None:
+        try: site_win.destroy()
+        except Exception: pass
+        site_win = None
+
+def open_site_request_dialog():
+    global site_win
+    if not exam_guard.active: return
+    close_site_dialog()
+    w = tk.Toplevel(root); site_win = w
+    w.title("בקשה לאתר נוסף"); w.attributes("-topmost", True); w.configure(bg="#ffffff")
+    w.geometry(f"460x270+{max(0, (sw_init - 460) // 2)}+{max(0, (sh_init - 270) // 3)}")
+    tk.Label(w, text="🌐 בקשה מהמורה לפתוח אתר נוסף", fg="#7e22ce", bg="#ffffff", font=("Segoe UI", 13, "bold")).pack(pady=(12, 6))
+    tk.Label(w, text="כתובת האתר:", fg="#475569", bg="#ffffff", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20)
+    uf = tk.Frame(w, bg="#ffffff"); uf.pack(fill=tk.X, padx=20, pady=3)
+    ue = tk.Entry(uf, font=("Segoe UI", 11), relief="solid", bd=1, justify="left")
+    tk.Button(uf, text="📋 הדבק", bg="#e0e7ff", fg="#3730a3", font=("Segoe UI", 9, "bold"), bd=0, padx=8, command=lambda: ui.paste_into(ue)).pack(side=tk.LEFT, padx=(0, 6))
+    ue.pack(side=tk.LEFT, fill=tk.X, expand=True); ue.insert(0, exam_guard.blocked_url[:500])
+    tk.Label(w, text="למה צריך אותו? (לא חובה)", fg="#475569", bg="#ffffff", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20, pady=(6, 0))
+    ne = tk.Entry(w, font=("Segoe UI", 11), relief="solid", bd=1, justify="right"); ne.pack(fill=tk.X, padx=20, pady=3)
+    err = tk.Label(w, text="המבחן נשאר פתוח, והתשובות לא נמחקות.", fg="#64748b", bg="#ffffff", font=("Segoe UI", 9)); err.pack()
+    def _send(*_):
+        u = ui.clean_url(ue.get())
+        if not ui.valid_url(u) or len(u) > 500:
+            err.config(text="הכתובת לא תקינה. לדוגמה: he.wikipedia.org", fg="#dc2626"); return
+        exam_req.clear()
+        exam_req.update({"id": f"SR-{COMPUTER_NAME}-{int(time.time()*1000)}", "url": u, "note": ne.get().strip()[:120]})
+        close_site_dialog(); update_pill(); send_instant_status_ping()
+    bf = tk.Frame(w, bg="#ffffff"); bf.pack(pady=8)
+    tk.Button(bf, text="שלח למורה", bg="#7e22ce", fg="white", font=("Segoe UI", 11, "bold"), bd=0, padx=20, pady=4, command=_send).pack(side=tk.RIGHT, padx=4)
+    tk.Button(bf, text="ביטול", bg="#e2e8f0", fg="#334155", font=("Segoe UI", 11, "bold"), bd=0, padx=14, pady=4, command=close_site_dialog).pack(side=tk.RIGHT, padx=4)
+    ue.bind("<Return>", _send); ne.bind("<Return>", _send)
+    w.lift(); w.focus_force(); ue.focus_set(); ue.select_range(0, tk.END)
+
+def site_btn_click():
+    if exam_req:                                   # לחיצה נוספת בזמן המתנה = ביטול הבקשה
+        exam_req.clear(); update_pill(); send_instant_status_ping()
+    else: open_site_request_dialog()
+
+def exam_site_answer(rid, ok):
+    """תשובת המורה. מתקבלת רק לבקשה שעדיין פתוחה; נפתחת הכתובת שהתלמיד ביקש, לא כתובת מההודעה."""
+    if not exam_req or exam_req.get("id") != rid: return
+    u = exam_req.get("url", ""); exam_req.clear()
+    if not (ok and exam_guard.approve_site(u)):
+        open_teacher_message_popup("הבקשה לפתוח אתר נוסף לא אושרה. ממשיכים במבחן.")
+    update_pill(); send_instant_status_ping()
 
 TEACHER_SEEN = [0.0]      # מתי המורה פנה אלינו לאחרונה ברשת המקומית
 def teacher_near():
@@ -740,7 +813,7 @@ def handle_incoming(raw_str, sender_ip=None):
             if cid in seen_cmd_ids: return
             seen_cmd_ids.add(cid)
         if payload.get("action") == "UNLOCK": cmd_queue.put(("UNLOCK", None))
-        elif payload.get("action") == "MSG" and payload.get("text"): cmd_queue.put(("TEACHER_MSG", "📢 הודעה מהנהלה: " + str(payload.get("text"))[:500]))
+        elif payload.get("action") == "MSG" and payload.get("text"): cmd_queue.put(("ADMIN_MSG", "📢 הודעה מהנהלה: " + str(payload.get("text"))[:500]))
         return
 
     if c0 == "UPDATE_AVAILABLE":   # הודעת עדכון חתומה; האימות נעשה מול המפתח הציבורי המוטבע
@@ -790,7 +863,7 @@ def handle_incoming(raw_str, sender_ip=None):
 
     if not is_license_valid():
         if cmd in ("UNLOCK", "EXIT_EXAM", "STOP_TEACHER_BROADCAST", "CLEAR_HELP"): cmd_queue.put(("UNLOCK", None))
-        elif cmd == "TEACHER_MSG" and payload.get("from_admin") and payload.get("text"): cmd_queue.put(("TEACHER_MSG", str(payload.get("text"))[:520]))
+        elif cmd == "TEACHER_MSG" and payload.get("from_admin") and payload.get("text"): cmd_queue.put(("ADMIN_MSG", str(payload.get("text"))[:520]))
         return
 
     if cmd == "LOCK": cmd_queue.put(("LOCK", None))
@@ -853,7 +926,8 @@ def handle_incoming(raw_str, sender_ip=None):
         except Exception: mins = 90
         cmd_queue.put(("START_EXAM", (payload.get("url"), mins, str(payload.get("allow", "")), str(payload.get("browser", "")))))
     elif cmd == "EXIT_EXAM": cmd_queue.put(("EXIT_EXAM", None))
-    elif cmd == "TEACHER_MSG" and payload.get("text"): cmd_queue.put(("TEACHER_MSG", payload.get("text")))
+    elif cmd in ("EXAM_SITE_OK", "EXAM_SITE_DENY"): cmd_queue.put((cmd, str(payload.get("req_id", ""))))
+    elif cmd == "TEACHER_MSG" and payload.get("text"): cmd_queue.put(("ADMIN_MSG", str(payload.get("text"))[:520]) if payload.get("from_admin") else ("TEACHER_MSG", payload.get("text")))
     elif cmd == "REQUEST_SCREEN":
         b64 = capture_screen_b64(480, 270)
         if b64: send_to_teacher({"type": "screen_frame", "computer": COMPUTER_NAME, "image_b64": b64}, urgent=True)
@@ -991,7 +1065,10 @@ def process_gui():
             elif act == "UPDATE_PILL": update_pill()
             elif act == "START_EXAM": start_strict_exam(*d)
             elif act == "EXIT_EXAM": stop_strict_exam()
+            elif act in ("EXAM_SITE_OK", "EXAM_SITE_DENY"): exam_site_answer(d, act == "EXAM_SITE_OK")
+            elif act == "CLOSE_SITE_DIALOG": close_site_dialog()
             elif act == "TEACHER_MSG": open_teacher_message_popup(d)
+            elif act == "ADMIN_MSG": open_teacher_message_popup(d, True)
         except Exception: pass
     root.after(150, process_gui)
 
@@ -1066,6 +1143,7 @@ def hotkey_watcher():
         time.sleep(0.18)
 
 root = tk.Tk(); root.withdraw()
+ui.enable_clipboard(root)
 sw_init, sh_init = root.winfo_screenwidth(), root.winfo_screenheight()
 PILL_W, PILL_H = 510, 32
 PILL_X, PILL_Y = max(10, sw_init - 525), max(10, sh_init - 82)
@@ -1073,6 +1151,7 @@ pill = None
 pill_lbl = None
 help_btn = None
 mini_btn = None
+exam_btns = []
 MINI_W, MINI_H = 112, 28
 
 def destroy_pill_window():
@@ -1133,6 +1212,23 @@ def create_pill_window():
     pill_lbl.pack(side=tk.RIGHT, padx=6)
     fit_pill()
 
+def exam_buttons():
+    """בזמן מבחן נוספים לתגית: בקשת אתר, ואחרי אישור – מעבר בין המבחן לאתר."""
+    for b in list(exam_btns):
+        try: b.destroy()
+        except Exception: pass
+    exam_btns.clear()
+    if pill is None or not exam_guard.active: return
+    items = [("⏳ בטל בקשת אתר", "#dc2626", site_btn_click) if exam_req else ("🌐 בקש אתר", "#7e22ce", site_btn_click)]
+    if exam_guard.approved:
+        items += [("↩ למבחן", "#059669", exam_guard.show_exam), ("לאתר שאושר", "#0369a1", exam_guard.show_site)]
+    for t, bg, fn in items:
+        b = tk.Button(pill, text=t, bg=bg, fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=8, pady=3, cursor="hand2", command=fn)
+        b.pack(side=tk.LEFT, padx=2); exam_btns.append(b)
+    if pill_collapsed:
+        pill.update_idletasks()
+        pill.geometry(f"{pill.winfo_reqwidth()}x{pill.winfo_reqheight()}+{max(0, sw_init - pill.winfo_reqwidth() - 14)}+{PILL_Y}")
+
 def fit_pill():
     """גודל התגית נקבע לפי התוכן ונצמד לפינה הימנית-תחתונה; אף כפתור לא נחתך."""
     if pill is None or pill_collapsed: return
@@ -1149,6 +1245,10 @@ def update_pill():
         destroy_pill_window()
         return
     create_pill_window()
+    had_exam_btns = bool(exam_btns)
+    exam_buttons()
+    if pill_collapsed and had_exam_btns and not exam_btns:       # המבחן נגמר – התגית הקטנה חוזרת לגודלה
+        destroy_pill_window(); create_pill_window()
     disp = student_name if student_name else COMPUTER_NAME
     lk = " 🔒" if name_locked else ""
     dot = "🟢" if is_license_valid() else "🔴"
@@ -1174,7 +1274,8 @@ threading.Thread(target=update_poll_loop, daemon=True).start()
 lock_hook = KeyHook(lambda: overlay_lock is not None, blocker=lock_key_blocked)
 try: lock_hook.start()
 except Exception: pass
-try: exam_guard.resume_if_needed()
+try:
+    if exam_guard.resume_if_needed(): update_pill()
 except Exception: pass
 root.after(150, process_gui)
 root.mainloop()

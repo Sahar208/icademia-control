@@ -53,7 +53,7 @@ header.top nav a[aria-current]{background:#1b2a22;color:#fff}
 .kpi.hot b::after{content:"";width:7px;height:7px;border-radius:50%;background:#fde68a;align-self:flex-start}
 @media(max-width:1100px){.band .wrap{grid-template-columns:1fr}}
 @media(max-width:560px){.kt{grid-template-columns:repeat(6,1fr);gap:6px}.kt .kpi{grid-column:span 2}.kt .kpi:nth-child(n+4){grid-column:span 3}.kpi{padding:7px 8px;min-height:56px}.kpi b{font-size:21px}.kpi span{font-size:11.5px}}
-main{padding-block:26px 60px}
+main.wrap{padding-block:20px 60px}
 .bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:16px}
 .bar input[type=search]{flex:1 1 260px;width:auto}
 .chips{display:flex;gap:6px;flex-wrap:wrap}
@@ -106,8 +106,30 @@ dialog h3{font-size:22px}
 .banner{padding:10px 14px;border-radius:10px;margin-bottom:14px;font-weight:500}
 .banner.w{background:var(--amberBg);color:var(--amber)}.banner.e{background:var(--redBg);color:var(--red)}.banner.g{background:var(--mist);color:var(--greenInk)}
 .scroll{overflow-x:auto}
+/* כרטיסי בתי הספר במסך הבית */
+.bar .sort{display:flex;align-items:center;gap:8px;white-space:nowrap}.bar .sort select{width:auto;min-height:44px}
+.bar .chips{flex-basis:100%}
+.chips .n{opacity:.65;font-size:13px;margin-inline-start:5px}
+.sgrp{margin-bottom:22px}
+.sgrp summary{display:flex;align-items:center;gap:8px;min-height:44px;cursor:pointer;font-weight:700;font-size:17px;list-style:none}
+.sgrp summary::-webkit-details-marker{display:none}
+.sgrp summary::after{content:"";width:8px;height:8px;border:solid var(--mute);border-width:0 2px 2px 0;transform:rotate(45deg);margin-inline-start:auto;margin-inline-end:6px;transition:transform .15s}
+.sgrp:not([open]) summary::after{transform:rotate(135deg)}
+.sgrp summary .n{background:var(--greyBg);color:var(--mute);border-radius:99px;padding:1px 9px;font-size:13px}
+.sgrp.att summary .n{background:var(--amberBg);color:var(--amber)}
+.scs{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));gap:12px}
+.sc{display:flex;flex-direction:column;gap:8px;padding:14px 16px;border:1px solid var(--line);border-radius:14px;background:var(--card);color:inherit;text-decoration:none}
+.sc:hover{border-color:var(--greenInk);background:var(--mist)}
+.sc .r{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.sc .r>.pill{flex:none}.sc .nm{font-size:17px;line-height:1.3;overflow-wrap:anywhere}
+.sc .cut{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sc .why{background:var(--amberBg);color:var(--amber);border-radius:8px;padding:5px 10px;font-size:14px;font-weight:500}
+.sc .why.bad{background:var(--redBg);color:var(--red)}
+.sc .now{font-size:15px}.sc .meter{width:100%;margin:0}
+.sc .ft{margin-top:auto;display:grid;gap:6px}
+@media(max-width:560px){.kg.lics{display:none}.bar{gap:8px}.bar input[type=search]{flex-basis:0}.bar .sort{flex:1 1 100%}.bar .sort select{flex:1}.bar .chips{flex-wrap:nowrap;overflow-x:auto;margin-inline:-20px;padding:3px 20px;scrollbar-width:none}.bar .chips button{flex:none}}
 @media(max-width:800px){.login{grid-template-columns:1fr}.login .art{padding:28px;min-height:38vh}.login form{padding:28px}.lic{grid-template-columns:1fr 1fr}}
-@media(max-width:600px){table{font-size:14px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:7.5em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7em;margin-inline-start:-7.5em;color:var(--mute);font-size:13px}.stack td:empty{display:none}}
+@media(max-width:600px){table{font-size:14px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
@@ -126,7 +148,7 @@ const DATA_BRANCH = "admin-data", DATA_FILE = "schools_db.v2.enc.json", DATA_FIL
 const DEFAULT_EXPIRY = "2027-06-30", DEFAULT_SEATS = 60;
 const KNOWN = [["313783","בית ספר יסודי ע\"ש יצחק רבין"],["311225","בית ספר גלילות"],["311217","בית ספר בית יהושע"],["384420","בית ספר כנפי נשרים"],["340091","תיכון מקיף נשר"],["313676","רמות יצחק א'"],["344291","חט\"ב עתידים"],["344333","חט\"ב שורשים"]];
 const ST = {nosym:{}, dk:null, dkRaw:null, dkid:"", me:null, users:[], legacyKey:null, rf:{role:"students",level:"school",vals:[],text:""}, repo:DEF_REPO, token:"", db:{v:1,schools:{}}, sha:null, dirty:false, saving:false, syncMsg:"", keyCheck:null,
-            live:{t:{},s:{},used:{},ovf:{},marked:{},st:{}}, filter:"all", q:""};
+            live:{t:{},s:{},used:{},ovf:{},marked:{},st:{}}, filter:"all", q:"", grp:{}, homeY:0};
 const $ = s => document.querySelector(s);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const pad = n => String(n).padStart(2,"0");
@@ -633,14 +655,15 @@ async function broadcast(sym) {
   return a && b;
 }
 // פקודה מהאדמין (שחרור נעילה / הודעה): נשלחת לחדר של המורים (מועברת לתלמידים ברשת תוך דקה) ולחדר הפקודות (לתלמידים ישירות, עד 5 דקות)
-// כשלבית הספר יש מפתח הצפנה: מוצפנת. עותק פתוח רק אם יש מורה שעוד לא קיבל את המפתח
+// כשלבית הספר יש מפתח הצפנה: מוצפנת בכל המפתחות (הנוכחי והקודם, כדי שגם מורה שעוד לא קיבל את המפתח החדש יקבל).
+// עותק פתוח רק אם יש מורה שעוד לא קיבל מפתח בכלל. הודעה למורים נשמרת 30 דקות (מורה שפותח את התוכנה באיחור עדיין מקבל).
 async function adminSend(sym, o) {
-  const s = ST.db.schools[sym], K = schoolKeys(s)[0], w = Math.floor(Date.now() / 600000);
-  const pkt = { command: "ADMIN_CMD", school_symbol: sym, id: I.b2hex(I.randBytes(8)), ts: Date.now() / 1000, ttl: 1200, ...o }, body = JSON.stringify(pkt);
+  const s = ST.db.schools[sym], keys = schoolKeys(s), K = keys[0], w = Math.floor(Date.now() / 600000);
+  const pkt = { command: "ADMIN_CMD", school_symbol: sym, id: I.b2hex(I.randBytes(8)), ts: Date.now() / 1000, ttl: o.role === "teachers" ? 1800 : 1200, ...o }, body = JSON.stringify(pkt);
   const needPublic = !K || s.reg_teachers.some(c => Date.now() - (s.seen[c] || 0) < 30 * 86400000 && !(s.approved[c] && s.approved[c] === s.tkeys[c]?.pub && s.tkeys[c]?.kid === s.ckeyKid));
   const posts = [];
   for (const suf of ["telemetry", "commands"]) {
-    if (K) { const room = await I.secretRoom(K, sym, suf, w); posts.push(ntfyPost(room, await I.seal(K, body, room))); }
+    for (const k of keys) { const room = await I.secretRoom(k, sym, suf, w); posts.push(ntfyPost(room, await I.seal(k, body, room))); }
     if (needPublic) posts.push(ntfyPost(I.cloudRoom(sym, suf), wrapPkt(pkt)));
   }
   return (await Promise.all(posts)).some(Boolean);
@@ -648,8 +671,14 @@ async function adminSend(sym, o) {
 const normCls = n => { let t = String(n || "").trim(); if (t.startsWith("כיתה")) t = t.slice(4); return [...t].filter(c => !" \t'\"׳״-_".includes(c)).join("").toLowerCase(); };
 const gradeOf = n => (normCls(n).match(/^\D*/) || [""])[0];
 const schoolClasses = s => Object.keys(s.classes || {}).filter(c => Date.now() - s.classes[c] < 60 * 86400000).sort((a, b) => a.localeCompare(b, "he", { numeric: true }));
+// קישור להודעה: רק http/https. מחזיר "" אם ריק, null אם לא תקין
+function cleanLink(v) {
+  v = String(v || "").trim(); if (!v) return "";
+  const full = /^https?:\/\//i.test(v);
+  try { const u = new URL(full ? v : "https://" + v); return !u.username && (full || u.hostname.includes(".")) ? u.href : null; } catch (_) { return null; }
+}
 function remoteCard(sym) {
-  const s = ST.db.schools[sym], R = ST.rf.sym === sym ? ST.rf : (ST.rf = { sym, role: "students", level: "school", vals: [], text: "" });
+  const s = ST.db.schools[sym], R = ST.rf.sym === sym ? ST.rf : (ST.rf = { sym, role: "students", level: "school", vals: [], text: "", link: "" });
   const lv = R.role === "teachers" ? [["school", "כל המורים בבית הספר"], ["computer", "מורים מסוימים"]] : [["school", "כל התלמידים בבית הספר"], ["grade", "שכבה"], ["class", "כיתה"], ["computer", "תלמידים מסוימים"]];
   if (!lv.some(([k]) => k === R.level)) R.level = "school";
   const cls = schoolClasses(s), on = R.role === "teachers" ? alive(ST.live.t[sym]) : alive(ST.live.s[sym], 660000);
@@ -665,6 +694,8 @@ function remoteCard(sym) {
     <label>היקף<select id="rlevel">${lv.map(([k, t]) => `<option value="${k}" ${R.level === k ? "selected" : ""}>${t}</option>`).join("")}</select></label></div>
     ${chk}${free}
     <label>הודעה<textarea id="rtext" rows="3" maxlength="500" placeholder="ההודעה תקפוץ על המסך">${esc(R.text)}</textarea></label>
+    <label>קישור (לא חובה)<input id="rlink" dir="ltr" inputmode="url" autocomplete="off" maxlength="450" value="${esc(R.link || "")}" placeholder="https://"></label>
+    <p class="hint" style="margin-top:-6px">מופיע בהודעה ככפתור. האתר נפתח רק כשלוחצים עליו.</p>
     <div class="acts"><button type="submit" class="pri">שליחת הודעה</button>${R.role === "students" ? `<button type="button" class="warn" id="rUnlock">🔓 שחרור נעילת מסך</button>` : ""}</div>
     <p class="hint">מגיע תוך דקה דרך תוכנת המורה הפתוחה בבית הספר. אם אין מורה מחובר, התלמידים מקבלים ישירות תוך עד 5 דקות. כיתה ושכבה נבחרות לפי השיוך של התלמידים. דורש גרסה מעודכנת של התוכנות.</p></form>`;
 }
@@ -673,18 +704,24 @@ function bindRemote(sym) {
   $("#rrole").onchange = e => { R.role = e.target.value; R.vals = []; render(); };
   $("#rlevel").onchange = e => { R.level = e.target.value; R.vals = []; R.free = ""; render(); };
   $("#rtext").oninput = e => { R.text = e.target.value; };
+  $("#rlink").oninput = e => { R.link = e.target.value; };
   const fr = $("#rfree"); if (fr) fr.oninput = e => { R.free = e.target.value; };
   f.querySelectorAll("[data-rv]").forEach(c => c.onchange = () => { R.vals = c.checked ? [...new Set([...R.vals, c.dataset.rv])] : R.vals.filter(v => v !== c.dataset.rv); });
   const go = action => {
     const vals = [...new Set([...R.vals, ...String(R.free || "").split(/[,،]/).map(x => x.trim()).filter(Boolean)])];
     if (R.level !== "school" && !vals.length) { toast("בחר למי לשלוח"); return; }
-    const text = R.text.trim(); if (action === "MSG" && !text) { toast("כתוב קודם את ההודעה"); return; }
+    const body = R.text.trim(), link = action === "MSG" ? cleanLink(R.link) : "";
+    if (link === null) { toast("הקישור לא תקין. למשל: https://example.com"); $("#rlink").focus(); return; }
+    if (action === "MSG" && !body && !link) { toast("כתוב קודם את ההודעה"); return; }
+    // הקישור הוא השורה האחרונה של ההודעה (core.split_link). התוכנות חותכות ב-500 תווים, וקישור חתוך לא ייפתח
+    const text = [body, link].filter(Boolean).join("\n");
+    if (action === "MSG" && text.length > 500) { toast(`ההודעה עם הקישור ארוכה מדי (${text.length} תווים מתוך 500)`); return; }
     const who = (R.role === "teachers" ? "מורים" : "תלמידים") + " · " + (R.level === "school" ? "כל בית הספר" : vals.map(v => R.level === "computer" && R.role === "teachers" ? (s.tnames[v]?.n || v) : v).join(", "));
-    dialog(`<h3>${action === "UNLOCK" ? "שחרור נעילת מסך" : "שליחת הודעה"}</h3><p>${esc(s.name)}: ${esc(who)}</p>${action === "MSG" ? `<p style="white-space:pre-wrap;background:var(--bg);padding:10px;border-radius:10px">${esc(text)}</p>` : ""}
+    dialog(`<h3>${action === "UNLOCK" ? "שחרור נעילת מסך" : "שליחת הודעה"}</h3><p>${esc(s.name)}: ${esc(who)}</p>${action === "MSG" ? `<p style="white-space:pre-wrap;background:var(--bg);padding:10px;border-radius:10px">${esc(body || "(בלי טקסט)")}</p>${link ? `<p>🔗 כפתור לקישור: <a href="${esc(link)}" target="_blank" rel="noopener noreferrer" dir="ltr" style="overflow-wrap:anywhere">${esc(link)}</a></p>` : ""}` : ""}
       <div class="acts"><button class="${action === "UNLOCK" ? "warn" : "pri"}" value="ok">${action === "UNLOCK" ? "שחרור" : "שליחה"}</button><button value="cancel" formnovalidate>חזרה</button></div>`, async () => {
       const ok = await adminSend(sym, { role: R.role, action, text: action === "MSG" ? text : "", scope: { level: R.level, values: vals } });
-      s.history.push({ ts: Date.now(), action: "remote", text: (action === "UNLOCK" ? "שחרור נעילה" : "הודעה") + " ל" + who + (action === "MSG" ? ": " + text.slice(0, 80) : "") }); s.updated = Date.now(); markDirty();
-      if (action === "MSG" && ok) R.text = "";
+      s.history.push({ ts: Date.now(), action: "remote", text: (action === "UNLOCK" ? "שחרור נעילה" : "הודעה") + " ל" + who + (action === "MSG" ? ": " + body.slice(0, 80) + (link ? " 🔗 " + link.slice(0, 80) : "") : "") }); s.updated = Date.now(); markDirty();
+      if (action === "MSG" && ok) R.text = R.link = "";
       toast(ok ? "נשלח. יגיע תוך דקה עד 5 דקות" : "השליחה נכשלה. בדוק את החיבור לענן"); render(); });
   };
   f.onsubmit = e => { e.preventDefault(); go("MSG"); };
@@ -832,6 +869,47 @@ function shell(active, body, head = "") {
 }
 function paintSync() { const e = $("#sync"); if (e) e.textContent = (ST.dirty && !ST.saving ? "● " : "") + ST.syncMsg; }
 
+// ---- סידור בתי הספר במסך הבית ----
+const SORTS = { state: "מה דורש טיפול", city: "יישוב", name: "שם (א-ב)", recent: "פעילות אחרונה" };
+const lastSeen = s => Math.max(0, ...Object.values(s.seen));
+const onlineOf = sym => [alive(ST.live.t[sym]).length, alive(ST.live.s[sym], 660000).length];
+function ago(ts) {
+  const d = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(ts).setHours(0, 0, 0, 0)) / 86400000);
+  return d <= 0 ? "היום " + fmtTs(ts).slice(-5) : d === 1 ? "אתמול " + fmtTs(ts).slice(-5) : d < 7 ? `לפני ${d} ימים` : fmtTs(ts).slice(0, 10);
+}
+// מה דורש טיפול בבית ספר: [טקסט, האם חמור]
+function attention(s, g) {
+  if (s.status === "cancelled") return [];
+  const [k, t] = statusOf(s), ov = overflow(s.symbol), over = s.token ? usedSeats(s.symbol) - s.seats : 0, out = [];
+  if (g.hp) out.push([`✋ ${g.hp === 1 ? "תלמיד מבקש" : g.hp + " מבקשים"} עזרה`]);
+  if (s.pending?.error) out.push(["בקשת הרישיון נכשלה", true]);
+  if (k === "expired") out.push([s.expiry < today() ? "הרישיון פג ב-" + fmtD(s.expiry) : t, true]);
+  if (ov || over > 0) out.push([`${Math.max(ov, over)} מחשבים מעבר למכסה`, true]);
+  if (isValid(s) && s.expiry <= addDays(30)) out.push(["הרישיון יפוג ב-" + fmtD(s.expiry)]);
+  return out;
+}
+// חלוקה לקבוצות: [מזהה, כותרת, בתי ספר]. הרשימה מגיעה ממוינת לפי שם
+function groupsOf(rows, sort, agg) {
+  const by = (f, name = {}) => { const m = new Map(); for (const s of rows) { const k = f(s); m.has(k) ? m.get(k).push(s) : m.set(k, [s]); } return [...m].map(([k, l]) => [k, name[k] || k, l]); };
+  if (sort === "name") return [["allnames", "כל בתי הספר", rows]];
+  if (sort === "recent") return [["allrecent", "לפי פעילות אחרונה", [...rows].sort((a, b) => lastSeen(b) - lastSeen(a))]];
+  if (sort === "city") return by(s => s.contact.city?.trim() || "").map(([k, , l]) => ["city:" + k, k || "בלי יישוב", l]).sort((a, b) => (a[0] === "city:") - (b[0] === "city:") || a[1].localeCompare(b[1], "he"));
+  const T = { att: "דורש טיפול", on: "מחוברים עכשיו", off: "לא מחוברים כרגע", cancelled: "מבוטלים" }, ord = Object.keys(T);
+  return by(s => s.status === "cancelled" ? "cancelled" : attention(s, agg(s.symbol)).length ? "att" : onlineOf(s.symbol).some(Boolean) ? "on" : "off", T).sort((a, b) => ord.indexOf(a[0]) - ord.indexOf(b[0]));
+}
+function schoolCard(s, g) {
+  const [k, t] = statusOf(s), used = usedSeats(s.symbol), [ot, os] = onlineOf(s.symbol), seen = lastSeen(s), u = usageSum(s, 7);
+  const names = [...new Set(Object.values(s.tnames).map(x => x.n))], why = attention(s, g);
+  const now = ot + os ? `${ot === 1 ? "מורה אחד" : `<b class="num">${ot}</b> מורים`} · ${os === 1 ? "תלמיד אחד" : `<b class="num">${os}</b> תלמידים`} מחוברים${g.lk ? ` · 🔒 ${g.lk}` : ""}${g.ex ? ` · 🛡️ ${g.ex}` : ""}` : seen ? `נראה לאחרונה ${ago(seen)}` : "עוד לא התחבר";
+  return `<a class="sc" href="#s-${encodeURIComponent(s.symbol)}">
+    <div class="r"><span class="nm">${esc(s.name)}</span><span class="pill p-${k}">${t}</span></div>
+    <div class="sub cut"><span class="num">${esc(s.symbol)}</span>${s.contact.city ? " · " + esc(s.contact.city) : ""}${names.length ? ` · ${esc(names.slice(0, 3).join(", "))}${names.length > 3 ? ` ועוד ${names.length - 3}` : ""}` : ""}</div>
+    ${why.map(([x, bad]) => `<div class="why${bad ? " bad" : ""}">${x}</div>`).join("")}${s.pending && !s.pending.error ? `<div class="why">הרישיון ממתין לחתימה…</div>` : ""}
+    <div class="now${ot + os ? "" : " sub"}"><span class="dot ${ot + os ? "on" : ""}"></span>${now}</div>
+    <div class="ft">${s.token ? `<div class="meter"><i class="${used > s.seats ? "over" : ""}" style="width:${s.seats ? Math.min(100, used / s.seats * 100) : 0}%"></i></div>` : ""}
+    <div class="r sub"><span>${s.token ? `<span class="num">${used}</span> מתוך <span class="num">${s.seats}</span> מושבים` : `<span class="num">${used}</span> מחשבים`}${u.s ? ` · ${hrs(u.s)} השבוע` : ""}</span>${s.token ? `<span>עד <span class="num">${fmtD(s.expiry)}</span></span>` : ""}</div></div></a>`;
+}
+
 function viewHome() {
   const all = Object.values(ST.db.schools), st = all.map(s => statusOf(s)[0]);
   const exp30 = all.filter(s => isValid(s) && s.expiry <= addDays(30)).length;
@@ -847,12 +925,13 @@ function viewHome() {
       ["help", tot.hp, "", "✋ מבקשים עזרה", tot.hp > 0], ["today", activeToday, `/${all.length}`, "בתי ספר פעילים היום"]]],
     ["רישיונות", false, [["all", all.length, "", "בתי ספר"], ["active", st.filter(x => x === "active").length, "", "רישיונות פעילים"], ["paused", st.filter(x => x === "paused").length, "", "מושהים", st.includes("paused")],
       ["exp30", exp30, "", "פגים בחודש הקרוב", exp30 > 0], [null, all.reduce((a, s) => a + usedSeats(s.symbol), 0), `/${all.filter(isValid).reduce((a, s) => a + s.seats, 0)}`, "מושבים בשימוש"]]]];
-  const F = [["all", "הכל"], ["active", "פעילים"], ["paused", "מושהים"], ["expired", "פגי תוקף"], ["cancelled", "מבוטלים"], ["none", "ניסיון"]];
-  const q = ST.q.trim().toLowerCase();
+  const cnt = { all: all.length }; for (const k of st) cnt[k] = (cnt[k] || 0) + 1;
+  const F = [["all", "הכל"], ["exp30", "פגים בקרוב"], ["active", "פעילים"], ["paused", "מושהים"], ["expired", "פגי תוקף"], ["cancelled", "מבוטלים"], ["none", "ניסיון"]].filter(([k]) => k === "all" || k === ST.filter || (cnt[k] = k === "exp30" ? exp30 : cnt[k]));
+  const q = ST.q.trim().toLowerCase(), sort = SORTS[ls.get("icad_sort")] ? ls.get("icad_sort") : "state";
   const rows = all.filter(s => (ST.filter === "all" || (TP[ST.filter] ? TP[ST.filter](s) : statusOf(s)[0] === ST.filter)) &&
       (!q || q.split(/\s+/).every(w => [s.name, s.symbol, s.contact.city, s.contact.name, s.contact.phone, s.contact.email, ...Object.values(s.tnames).map(x => x.n), ...s.reg_teachers].join(" ").toLowerCase().includes(w))))
     .sort((a, b) => a.name.localeCompare(b.name, "he"));
-  const head = `<section class="band"><div class="wrap">${groups.map(([g, live, tiles]) => `<div class="kg"><h4>${live ? `<span class="live" aria-hidden="true"></span>` : ""}${g}${live && ST.lastPoll ? ` · עודכן ${fmtTs(ST.lastPoll).slice(-5)}` : ""}</h4><div class="kt">${tiles.map(([f, n, sm, t, hot]) =>
+  const head = `<section class="band"><div class="wrap">${groups.map(([g, live, tiles]) => `<div class="kg${live ? "" : " lics"}"><h4>${live ? `<span class="live" aria-hidden="true"></span>` : ""}${g}${live && ST.lastPoll ? ` · עודכן ${fmtTs(ST.lastPoll).slice(-5)}` : ""}</h4><div class="kt">${tiles.map(([f, n, sm, t, hot]) =>
       `<button type="button" class="kpi${hot ? " hot" : ""}" ${f ? `data-k="${f}" aria-pressed="${f !== "all" && ST.filter === f}" title="הצגת בתי הספר: ${t}"` : `tabindex="-1" style="cursor:default"`}><b class="num">${n}${sm ? `<small>${sm}</small>` : ""}</b><span>${t}</span></button>`).join("")}</div></div>`).join("")}</div></section>`;
   const pend = all.filter(s => s.pending && !s.pending.error).length, fail = all.filter(s => s.pending?.error).length;
   // רק מחשבים שעדיין לא משויכים לאף בית ספר, ודיווח מחצי השעה האחרונה
@@ -862,21 +941,13 @@ function viewHome() {
   const notok = NET.fail && (!NET.ok || NET.fail - NET.ok > 45000)
     ? `<div class="banner e"><b>אין חיבור לערוץ הענן מהרשת הזו</b>, ולכן לא רואים כאן אף מחשב. כנראה שהרשת מסננת וחוסמת אותו. המחשבים בבתי הספר ממשיכים לעבוד כרגיל. כדי לראות אותם, התחבר מרשת אחרת או דרך נקודה חמה בטלפון. (${esc(NET.err)})</div>`
     : (!NET.ok ? `<div class="banner g">מתחבר לערוץ הענן…</div>` : "");
-  const body = `${warn}${notok}<div class="bar"><input type="search" id="q" placeholder="חיפוש: בית ספר, סמל מוסד, עיר, איש קשר או שם מורה" value="${esc(ST.q)}" aria-label="חיפוש">
-    <div class="chips">${F.map(([k, t]) => `<button type="button" data-f="${k}" aria-pressed="${ST.filter === k}">${t}</button>`).join("")}</div>
-    <button class="pri" type="button" onclick="location.hash='new'">+ בית ספר חדש</button></div>
-    ${q || ST.filter !== "all" ? `<p class="hint" aria-live="polite">מוצגים ${rows.length} מתוך ${all.length} בתי ספר${TP[ST.filter] ? ` · <a href="#" id="clrF">הצגת הכל</a>` : ""}</p>` : ""}
-    ${rows.length ? `<div class="scroll"><table class="stack"><thead><tr><th>בית ספר</th><th>יישוב</th><th>סטטוס</th><th>נגרעו / מושבים</th><th>תוקף</th><th>מחוברים עכשיו / שימוש</th></tr></thead><tbody>
-    ${rows.map(s => { const [k, t] = statusOf(s), used = usedSeats(s.symbol), pct = s.seats ? Math.min(100, used / s.seats * 100) : 0, ov = overflow(s.symbol);
-      const ot = alive(ST.live.t[s.symbol]).length, os = alive(ST.live.s[s.symbol], 660000).length;
-      const g = agg(s.symbol), gs = [g.lk ? `🔒 ${g.lk}` : "", g.ex ? `🛡️ ${g.ex}` : "", g.hp ? `✋ ${g.hp}` : ""].filter(Boolean).join(" · ");
-      return `<tr data-s="${esc(s.symbol)}" tabindex="0"><td><div class="nm">${esc(s.name)}</div><div class="sub num">${esc(s.symbol)}</div>${(() => { const n = [...new Set(Object.values(s.tnames).map(x => x.n))]; return n.length ? `<div class="sub">מורים: ${esc(n.slice(0, 4).join(", "))}${n.length > 4 ? ` ועוד ${n.length - 4}` : ""}</div>` : ""; })()}</td>
-      <td>${esc(s.contact.city || "") || `<span class="sub">—</span>`}</td>
-      <td><span class="pill p-${k}">${t}</span>${s.pending ? `<div class="sub" style="color:var(--${s.pending.error ? "red" : "amber"})">${s.pending.error ? "הבקשה נכשלה" : "ממתין לחתימה…"}</div>` : ""}</td>
-      <td><span class="num">${s.token ? `${used} / ${s.seats}` : s.seats}</span><div class="sub">${s.reg_teachers.length} מורים · ${s.reg_students.length} תלמידים</div>${s.token ? "" : `<div class="sub">טרם הונפק רישיון חתום</div>`}${ov ? ` <span class="pill p-expired">+${ov} חריגה</span>` : ""}${s.token ? `<div class="meter"><i class="${used > s.seats ? "over" : ""}" style="width:${pct}%"></i></div>` : ""}</td>
-      <td class="num">${fmtD(s.expiry)}</td>
-      <td><span class="dot ${ot + os ? "on" : ""}"></span><span class="num">${ot}</span> מורים · <span class="num">${os}</span> תלמידים${gs ? `<div class="sub num">${gs}</div>` : ""}${(() => { const t = Math.max(0, ...Object.values(s.seen)); return t && !(ot + os) ? `<div class="sub">נראה לאחרונה ${fmtTs(t)}</div>` : ""; })()}${(() => { const u = usageSum(s, 7); return u.s ? `<div class="sub">שימוש ב-7 ימים: ${hrs(u.s)}</div>` : ""; })()}</td>
-</tr>`; }).join("")}</tbody></table></div>`
+  const body = `${warn}${notok}<div class="bar"><input type="search" id="q" placeholder="בית ספר, סמל, עיר או מורה" value="${esc(ST.q)}" aria-label="חיפוש">
+    <button class="pri" type="button" onclick="location.hash='new'">+ בית ספר</button>
+    <label class="sort">סידור לפי<select id="sort">${Object.entries(SORTS).map(([k, t]) => `<option value="${k}" ${sort === k ? "selected" : ""}>${t}</option>`).join("")}</select></label>
+    <div class="chips">${F.map(([k, t]) => `<button type="button" data-f="${k}" aria-pressed="${ST.filter === k}">${t}<span class="n num">${cnt[k] || 0}</span></button>`).join("")}</div></div>
+    ${q || ST.filter !== "all" ? `<p class="hint" aria-live="polite">מוצגים ${rows.length} מתוך ${all.length} בתי ספר${ST.filter !== "all" ? ` · <a href="#" id="clrF">הצגת הכל</a>` : ""}</p>` : ""}
+    ${rows.length ? groupsOf(rows, sort, agg).map(([key, title, list]) => `<details class="sgrp${key === "att" ? " att" : ""}" ${q || !(ST.grp[key] ?? key === "cancelled") ? "open" : ""}><summary data-grp="${esc(key)}">${esc(title)}<span class="n num">${list.length}</span></summary>
+      <div class="scs">${list.map(s => schoolCard(s, agg(s.symbol))).join("")}</div></details>`).join("")
     : `<div class="empty">${all.length ? "אין בתי ספר שמתאימים לחיפוש." : `<b>עוד אין בתי ספר באדמין הרשת.</b><br>כדי להביא את כל בתי הספר והרישיונות מהאדמין השולחני, בחר את הקובץ <code dir="ltr">schools_db_v27_4.json</code><br><span class="hint">(במחשב של האדמין השולחני: Win+R ← <code dir="ltr">%LOCALAPPDATA%\\iCademiaAdmin</code>)</span><br><br><label style="max-width:360px;margin:auto">ייבוא מהאדמין השולחני<input type="file" id="imp" accept=".json,application/json"></label><br><a href='#new'>או הוסף בית ספר ידנית</a>`}</div>`}`;
   return shell("home", body, head);
 }
@@ -1090,7 +1161,8 @@ function bind(h) {
   document.querySelectorAll("[data-f]").forEach(b => b.onclick = () => { ST.filter = b.dataset.f; render(); });
   document.querySelectorAll("[data-k]").forEach(b => b.onclick = () => { ST.filter = ST.filter === b.dataset.k ? "all" : b.dataset.k; render(); if (innerWidth < 800) $("#q")?.scrollIntoView({ behavior: "smooth", block: "start" }); });
   const cf = $("#clrF"); if (cf) cf.onclick = e => { e.preventDefault(); ST.filter = "all"; render(); };
-  document.querySelectorAll("tr[data-s]").forEach(r => { r.onclick = () => location.hash = "s-" + r.dataset.s; r.onkeydown = e => { if (e.key === "Enter") r.click(); }; });
+  const so = $("#sort"); if (so) so.onchange = () => { ls.set("icad_sort", so.value); render(); $("#sort").focus(); };
+  document.querySelectorAll("[data-grp]").forEach(x => x.onclick = () => { if (!ST.q.trim()) ST.grp[x.dataset.grp] = x.parentElement.open; });   // נשמר גם אחרי רענון הלוח; true = סגור
   const fNew = $("#fNew");
   if (fNew) fNew.onsubmit = async e => {
     e.preventDefault(); const f = fNew, sym = f.symbol.value.trim(), name = f.name.value.trim();
@@ -1260,7 +1332,9 @@ function showLogin(err, first) {
     catch (err) { showLogin(err.message, err.first || !$("#pw2l")?.hidden); const n = $("#fLogin"); n.pw.value = pw; n.token.value = tk; n.rem.checked = rem; (err.first ? n.pw2 : n.pw).focus(); } };
 }
 
-addEventListener("hashchange", () => { render(); scrollTo(0, 0); });
+// חזרה מתיק בית ספר לרשימה: ממשיכים מאותו מקום בגלילה
+addEventListener("click", e => { if (e.target.closest?.(".sc")) ST.homeY = scrollY; }, true);
+addEventListener("hashchange", () => { render(); const home = !location.hash || location.hash === "#home"; scrollTo(0, home ? ST.homeY : 0); if (home) ST.homeY = 0; });
 addEventListener("beforeunload", e => { if (ST.dirty && ST.token) { saveDb(); e.preventDefault(); } });
 ["icad_seed", "icad_db_cache"].forEach(k => ls.set(k, null)); ss.set("icad_seed", null);     // גרסה קודמת (חתימה עם keys.json)
 const sTok = ls.get("icad_token") || ss.get("icad_token"), sPw = ls.get("icad_pw") || ss.get("icad_pw");

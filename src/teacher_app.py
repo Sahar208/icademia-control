@@ -2,10 +2,11 @@
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, font as tkfont
 import socket, json, threading, time, os, sys, queue, subprocess, base64, io, datetime, ssl, urllib.request, re, ipaddress, errno
-import concurrent.futures
+import concurrent.futures, webbrowser
 import random
 from concurrent.futures import ThreadPoolExecutor
 import icad_core as core
+import icad_ui as ui
 
 def _cfg(v, d):
     return d if str(v).startswith("__ICAD_") else v
@@ -89,6 +90,28 @@ def thumb_photo(b64, w, h):
         img.thumbnail((w, h), Image.Resampling.BILINEAR)
         buf = io.BytesIO(); img.save(buf, format="PNG"); b64 = base64.b64encode(buf.getvalue())
     return tk.PhotoImage(data=b64)
+
+def checkbox_photo(size, on):
+    """תיבת סימון כתמונה, לשורות הרשימה (סימן ☑ בגופן של הטבלה קטן מדי)."""
+    def rgb(h): return [int(h[i:i+2], 16) for i in (1, 3, 5)]
+    edge, fill, tick = rgb(C["brand"] if on else "#64748b"), rgb(C["brand"] if on else "#ffffff"), rgb("#ffffff")
+    pts = [(size*0.24, size*0.52), (size*0.43, size*0.71), (size*0.77, size*0.29)]
+    def dist(x, y, a, b):
+        (ax, ay), (bx, by) = a, b
+        t = max(0, min(1, ((x-ax)*(bx-ax) + (y-ay)*(by-ay)) / ((bx-ax)**2 + (by-ay)**2)))
+        return ((x-ax-t*(bx-ax))**2 + (y-ay-t*(by-ay))**2) ** 0.5
+    rows = []
+    for y in range(size):
+        row = []
+        for x in range(size):
+            c = edge if min(x, y, size-1-x, size-1-y) < 2 else fill
+            if on:
+                k = max(0, min(1, 2.0 - min(dist(x+.5, y+.5, pts[0], pts[1]), dist(x+.5, y+.5, pts[1], pts[2]))))     # קצוות מוחלקים
+                c = [round(c[i] + (tick[i]-c[i])*k) for i in range(3)]
+            row.append("#%02x%02x%02x" % tuple(c))
+        rows.append("{" + " ".join(row) + "}")
+    img = tk.PhotoImage(width=size, height=size); img.put(" ".join(rows))
+    return img
 
 _fit_cache = {}
 def fit_text(text, font, max_w):
@@ -504,7 +527,7 @@ def apply_seat_release(blob):
 # ---------- מצב המורה שהאדמין קבע (חתום): פעיל / מוגבל / מושהה ----------
 _TSTATE_FILE = os.path.join(TDATA_DIR, "teacher_state.json")
 TSTATE = _load_json(_TSTATE_FILE, {}) or {}            # {"sym":..., "state":..., "ts":...}
-LIMITED_BLOCK = ("SHUTDOWN", "RESTART", "OPEN_URL", "START_EXAM", "START_TEACHER_BROADCAST")
+LIMITED_BLOCK = ("SHUTDOWN", "RESTART", "OPEN_URL", "START_EXAM", "EXAM_SITE_OK", "START_TEACHER_BROADCAST")
 SUSPEND_ALLOW = ("UNLOCK", "EXIT_EXAM", "STOP_TEACHER_BROADCAST", "CLEAR_HELP")    # גם מורה מושהה יכול לשחרר
 
 def teacher_state():
@@ -713,6 +736,8 @@ except Exception: pass
 active_students, checked_computers = {}, set()
 incoming_chats, seen_msg_ids, live_frames, card_widgets = queue.Queue(), set(), {}, {}
 sticky_help_active = {}
+exam_site_reqs = {}             # תלמיד במבחן -> {"id", "url", "note"}: בקשה פתוחה לאתר נוסף
+answered_site_reqs = {}         # id -> זמן התשובה. אם התלמיד עדיין מדווח על הבקשה אחרי 15 שניות, הפקודה אבדה והיא מוצגת שוב
 dismissed_help_tickets = set()
 cmd_tx_queue = queue.Queue()
 last_cmd_json = "{}"
@@ -1062,6 +1087,20 @@ def broadcast_cmd(payload, bypass_license=False):
     except Exception: pass
     return True
 
+def note_site_request(comp, req):
+    """מעדכן את הבקשה הפתוחה של התלמיד לפי הדיווח שלו (ביטל / נענה אצל מורה אחרת / המבחן נגמר = נעלמת)."""
+    if not (isinstance(req, dict) and req.get("id") and ui.valid_url(str(req.get("url", "")))):
+        exam_site_reqs.pop(comp, None); return
+    if time.time() - answered_site_reqs.get(str(req["id"]), 0) < 15: return
+    exam_site_reqs[comp] = {"id": str(req["id"]), "url": str(req["url"])[:500], "note": str(req.get("note", ""))[:120]}
+
+def answer_site_request(comp, ok):
+    req = exam_site_reqs.get(comp)
+    if not req: return
+    if broadcast_cmd({"command": "EXAM_SITE_OK" if ok else "EXAM_SITE_DENY", "req_id": req["id"], "targets": [comp]}):
+        answered_site_reqs[req["id"]] = time.time()
+        if exam_site_reqs.get(comp) == req: exam_site_reqs.pop(comp, None)
+
 def clear_student_help_immediately(comp_list):
     for c in comp_list:
         old_tid = sticky_help_active.pop(c, None)
@@ -1124,9 +1163,36 @@ def _poll_rooms(rooms):
     url = core.cloud_poll_url(rooms, "100s")          # בקשה אחת לכל החדרים
     return core.cloud_urlopen(urllib.request.Request(url, headers=PLAIN_HEADERS), timeout=4.5, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines()
 
+def admin_backlog_poll():
+    """בכניסה: הודעות מהאדמין למורים מחצי השעה האחרונה, למקרה שהתוכנה הייתה סגורה כשנשלחו.
+    רק הודעות למורים – פקודה ישנה לתלמידים (כמו שחרור נעילה) לא מבוצעת באיחור."""
+    K = CK.key(); w = int(time.time() // 600)
+    sec = [core.secret_room(K, SCHOOL_SYMBOL, "telemetry", w - b) for b in range(4)] if K else []
+    rooms = sec + [current_cloud_room("telemetry", b) for b in range(4)]
+    body = core.cloud_urlopen(urllib.request.Request(core.cloud_poll_url(rooms, "30m"), headers=PLAIN_HEADERS), timeout=10, context=_ssl_ctx).read()
+    for ln in body.decode("utf-8", errors="ignore").splitlines():
+        if '"ADMIN_CMD"' not in ln and "ICAD_ENC:" not in ln: continue
+        try: ev = json.loads(ln)
+        except Exception: continue
+        msg, room = ev.get("message", "") or "", ev.get("topic", "")
+        if room in sec:
+            if not msg.startswith("ICAD_ENC:"): continue
+            pt, _n = core.open_sealed(K, msg, room)
+            m = pt.decode("utf-8", errors="ignore") if pt else None
+        else:
+            if K: continue                                   # יש מפתח: מהאדמין מתקבל רק מוצפן
+            m = unwrap_cloud_msg(msg)
+        if not m or '"ADMIN_CMD"' not in m: continue
+        try:
+            p = json.loads(m)
+            if p.get("role") == "teachers": handle_admin_cmd(p)
+        except Exception: pass
+
 def cloud_telemetry_poll_loop():
     """תלמידים שמדווחים לענן (למשל כשאינם ברשת של המורה). פעם בדקה, בבקשה אחת – כדי לא לחרוג ממכסת הענן."""
     seen_ids = set()
+    try: admin_backlog_poll()
+    except Exception as e: cloud_state["err"] = str(e)[:90]
     while True:
         K = CK.key()
         sec = secret_rooms("telemetry")
@@ -1160,19 +1226,33 @@ def cloud_telemetry_poll_loop():
         time.sleep(60)
 
 # ---------- פקודות מהאדמין: מגיעות בענן (כל דקה) ומועברות לתלמידים ברשת המקומית ----------
-_admin_seen = set()
+# הודעות שכבר הוצגו נשמרות בקובץ, כדי שהודעה לא תקפוץ שוב אחרי פתיחה מחדש של התוכנה
+ADMIN_SEEN_FILE = os.path.join(TDATA_DIR, "admin_seen.json")
+_admin_seen = set(str(x) for x in (_load_json(ADMIN_SEEN_FILE, []) or [])[-500:] if isinstance(x, (str, int)))
+
+def save_admin_seen():
+    try:
+        tmp = ADMIN_SEEN_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f: json.dump(list(_admin_seen)[-500:], f)
+        os.replace(tmp, ADMIN_SEEN_FILE)
+    except Exception: pass
 
 def show_admin_msg(text):
     try:
+        text, link = core.split_link(text)
         w = tk.Toplevel(app); w.title("הודעה מהנהלת המערכת"); w.attributes("-topmost", True); w.configure(bg="#fff")
         tk.Label(w, text="📢 הודעה מהנהלת המערכת", font=("Segoe UI", 14, "bold"), bg="#fff", fg="#0f172a").pack(padx=24, pady=(18, 6))
-        tk.Label(w, text=text, font=("Segoe UI", 12), bg="#fff", fg="#1e293b", wraplength=460, justify="right").pack(padx=24, pady=6)
+        if text: tk.Label(w, text=text, font=("Segoe UI", 12), bg="#fff", fg="#1e293b", wraplength=460, justify="right").pack(padx=24, pady=6)
+        if link:
+            tk.Button(w, text=core.link_label(link), font=("Segoe UI", 12, "bold"), bg="#0284c7", fg="white", activebackground="#0369a1", activeforeground="white",
+                      bd=0, padx=20, pady=6, cursor="hand2", command=lambda: webbrowser.open(link)).pack(padx=24, pady=8)
         tk.Button(w, text="אישור", font=("Segoe UI", 11), command=w.destroy, width=10).pack(pady=(6, 18))
         w.lift(); w.focus_force()
     except Exception: pass
 
 def handle_admin_cmd(p):
     if p.get("command") != "ADMIN_CMD" or not core.admin_cmd_ok(p, _admin_seen, SCHOOL_SYMBOL): return
+    save_admin_seen()
     role, act, scope = p.get("role"), p.get("action"), p.get("scope") or {}
     text = str(p.get("text") or "").strip()[:500]
     if role == "teachers":
@@ -1358,7 +1438,7 @@ def handle_incoming(raw_str, sender_ip=None):
         if ip: add_known_host(ip)
 
     if ptype == "telemetry":
-        if comp not in active_students: checked_computers.add(comp)
+        note_site_request(comp, payload.get("exam_req") if payload.get("exam_mode") else None)
         inc_tid = str(payload.get("help_ticket_id", ""))
         inc_hlp = bool(payload.get("help_requested", False))
 
@@ -1443,6 +1523,7 @@ def udp_listener():
 
 # =====================  חלון ראשי  =====================
 app = tk.Tk(); app.title(f"iCademiA Control v{TEACHER_VERSION} - עמדת מורה")
+ui.enable_clipboard(app)
 sw_screen = app.winfo_screenwidth()
 sh_screen = app.winfo_screenheight()
 IS_COMPACT_14 = (sh_screen < 860 or sw_screen < 1440)
@@ -1762,18 +1843,22 @@ def ask_exam(targets):
     w = tk.Toplevel(app); w.title("🛡️ נעילה למבחן הרמטי"); w.geometry("560x490"); w.configure(bg=C["panel"]); w.grab_set()
     tk.Label(w, text=f"🛡️ מבחן הרמטי · {len(targets)} מחשבים", bg=C["panel"], fg=C["exam"], font=("Segoe UI", 14, "bold")).pack(pady=(14, 6))
     tk.Label(w, text="כתובת המבחן:", bg=C["panel"], fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20)
-    ue = tk.Entry(w, font=("Segoe UI", 11), relief="solid", bd=1, justify="left"); ue.insert(0, pref.get("url", "https://forms.gle/")); ue.pack(fill=tk.X, padx=20, pady=3)
+    uf = tk.Frame(w, bg=C["panel"]); uf.pack(fill=tk.X, padx=20, pady=3)
+    ue = tk.Entry(uf, font=("Segoe UI", 11), relief="solid", bd=1, justify="left"); ue.insert(0, pref.get("url", "https://forms.gle/"))
+    mkbtn(uf, "📋 הדבק", "#e0e7ff", "#3730a3", lambda: ui.paste_into(ue), padx=10, pady=2).pack(side=tk.LEFT, padx=(0, 6))
+    ue.pack(side=tk.LEFT, fill=tk.X, expand=True)
+    ue.focus_set(); ue.select_range(0, tk.END); ue.icursor(tk.END)      # הדבקה מחליפה את הכתובת הקודמת
     tk.Label(w, text="משך המבחן בדקות (0 = ללא הגבלה; בתום הזמן הנעילה משתחררת אוטומטית):", bg=C["panel"], fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20, pady=(8, 0))
     me = tk.Spinbox(w, from_=0, to=600, width=8, font=("Segoe UI", 11)); me.delete(0, tk.END); me.insert(0, str(pref.get("minutes", 90))); me.pack(anchor="e", padx=20, pady=3)
     tk.Label(w, text="אתרים נוספים מותרים (אופציונלי, בפסיק). ריק = נעילה מלאה על דף המבחן בלבד:", bg=C["panel"], fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20, pady=(8, 0))
     ae = tk.Entry(w, font=("Segoe UI", 11), relief="solid", bd=1, justify="left"); ae.insert(0, pref.get("allow", "")); ae.pack(fill=tk.X, padx=20, pady=3)
     bf_, get_browser = browser_picker(w, BROWSERS_EXAM, pref.get("browser", ""), C["panel"]); bf_.pack(anchor="e", padx=20, pady=(8, 0))
-    tk.Label(w, text="במהלך המבחן: אין מעבר בין חלונות (Win / Alt+Tab / Alt+F4 חסומים), מנהל המשימות כבוי,\nהתלמיד נעול על דף המבחן: קישורים לדפים אחרים (גם באותו אתר) לא נפתחים,\nלשוניות נוספות נסגרות מיד, והחלון תמיד בחזית. הנעילה שורדת הפעלה מחדש של המחשב.\nלשחרור: '❌ צא ממבחן'.",
+    tk.Label(w, text="במהלך המבחן: אין מעבר בין חלונות (Win / Alt+Tab / Alt+F4 חסומים), מנהל המשימות כבוי,\nהתלמיד נעול על דף המבחן: קישורים לדפים אחרים (גם באותו אתר) לא נפתחים,\nלשוניות נוספות נסגרות מיד, והחלון תמיד בחזית. הנעילה שורדת הפעלה מחדש של המחשב.\nתלמיד יכול לבקש אתר נוסף, והוא נפתח רק אם תאשר. לשחרור: '❌ צא ממבחן'.",
              bg=C["panel"], fg=C["mute"], font=("Segoe UI", 9), justify="right", wraplength=510).pack(padx=20, pady=10)
     def _go():
-        u = ue.get().strip()
-        if not u.lower().startswith(("http://", "https://")):
-            messagebox.showwarning("מבחן", "הכתובת חייבת להתחיל ב-https://", parent=w); return
+        u = ui.clean_url(ue.get())
+        if not ui.valid_url(u):
+            messagebox.showwarning("מבחן", "כתובת המבחן לא תקינה. צריך להדביק כתובת מלאה, למשל https://forms.gle/abc", parent=w); return
         try: mins = max(0, int(me.get()))
         except Exception: mins = 90
         al = ae.get().strip()
@@ -1931,6 +2016,35 @@ def build_dashboard():
                 try: floating_help_win[0].destroy()
                 except Exception: pass
                 floating_help_win[0] = None; floating_help_lbl[0] = None
+
+    # ---------- בקשות של תלמידים במבחן לאתר נוסף ----------
+    site_win, site_shown = [None], [None]
+    def sync_site_requests_ui():
+        reqs = sorted(exam_site_reqs.items())
+        if reqs == site_shown[0] and (not reqs or (site_win[0] is not None and site_win[0].winfo_exists())): return
+        site_shown[0] = reqs
+        w = site_win[0]
+        if not reqs:
+            if w is not None and w.winfo_exists(): w.destroy()
+            site_win[0] = None; return
+        if w is None or not w.winfo_exists():
+            w = tk.Toplevel(app); site_win[0] = w
+            w.title("🌐 בקשות לאתר נוסף במבחן"); w.attributes("-topmost", True); w.configure(bg=C["panel"], padx=12, pady=8)
+            w.geometry(f"+{max(20, (sw_screen - 640) // 2)}+70")
+            w.protocol("WM_DELETE_WINDOW", lambda: [answer_site_request(c, False) for c in list(exam_site_reqs)])
+        for ch in w.winfo_children(): ch.destroy()
+        tk.Label(w, text="🌐 תלמידים במבחן מבקשים אתר נוסף", bg=C["panel"], fg=C["exam"], font=("Segoe UI", 12, "bold")).pack(anchor="e", pady=(0, 4))
+        for c, q in reqs[:8]:
+            row = tk.Frame(w, bg="#f8fafc", highlightbackground=C["line"], highlightthickness=1, padx=8, pady=5); row.pack(fill=tk.X, pady=2)
+            mkbtn(row, "✕ דחה", "#fee2e2", "#991b1b", lambda c=c: answer_site_request(c, False), padx=10, pady=3).pack(side=tk.LEFT, padx=2)
+            mkbtn(row, "✓ אשר", C["ok"], "white", lambda c=c: answer_site_request(c, True), padx=12, pady=3).pack(side=tk.LEFT, padx=2)
+            tx = tk.Frame(row, bg="#f8fafc"); tx.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=6)
+            nm = (active_students.get(c) or {}).get("student_name") or c
+            tk.Label(tx, text=nm + (f" ({c})" if nm != c else ""), bg="#f8fafc", fg=C["ink"], font=("Segoe UI", 10, "bold")).pack(anchor="e")
+            tk.Label(tx, text=q["url"], bg="#f8fafc", fg=C["brand"], font=("Segoe UI", 9), wraplength=400, justify="left").pack(anchor="e")
+            if q["note"]: tk.Label(tx, text=q["note"], bg="#f8fafc", fg=C["mute"], font=("Segoe UI", 9), wraplength=400, justify="right").pack(anchor="e")
+        if len(reqs) > 8: tk.Label(w, text=f"ועוד {len(reqs) - 8} בקשות", bg=C["panel"], fg=C["mute"], font=("Segoe UI", 9)).pack(anchor="e")
+        tk.Label(w, text="אישור פותח לתלמיד הזה רק את הדף שביקש (כתובת ראשית = כל האתר). סגירת החלון דוחה את הבקשות.", bg=C["panel"], fg=C["mute"], font=("Segoe UI", 8)).pack(anchor="e", pady=(4, 0))
 
     def get_vis():
         v = view_var.get()
@@ -2090,8 +2204,10 @@ def build_dashboard():
             editing["idx"] = None; e_tit.delete(0, tk.END); e_tit.insert(0, "שם האתר"); e_url.delete(0, tk.END); e_url.insert(0, "https://")
             add_btn.config(text="➕ הוסף למועדפים", bg=C["ok"])
         def _add_fav():
-            t, u = e_tit.get().strip(), e_url.get().strip()
-            if not (t and u): return
+            t, u = e_tit.get().strip(), ui.clean_url(e_url.get())
+            if not t: return
+            if not ui.valid_url(u):
+                messagebox.showwarning("אתרים", "הכתובת לא תקינה. צריך להדביק כתובת מלאה, למשל https://example.com", parent=uw); return
             if editing["idx"] is not None:
                 url_favorites[editing["idx"]] = {"title": t, "url": u}
             else:
@@ -2615,13 +2731,20 @@ def build_dashboard():
     main_pane = ttk.PanedWindow(app, orient=tk.VERTICAL)
     main_pane.pack(fill=tk.BOTH, expand=True, padx=8, pady=2)
 
+    row_box = 20 if IS_COMPACT_14 else 22
+    style.configure("Board.Treeview", rowheight=row_box + 6)
+    style.map("Board.Treeview", background=[("selected", "#e2e8f0")], foreground=[("selected", "#0f172a")])     # אפור, כדי שלא ייראה כמו שורה מסומנת
+    style.layout("Board.Treeview.Item", [("Treeitem.padding", {"sticky": "nswe", "children": [("Treeitem.image", {"sticky": ""})]})])
+    row_imgs = {on: checkbox_photo(row_box, on) for on in (False, True)}
     top_table_frame = tk.Frame(main_pane, bg="#ffffff", highlightbackground=C["line"], highlightthickness=1)
     tr_scroll = ttk.Scrollbar(top_table_frame, orient="vertical")
-    tr = ttk.Treeview(top_table_frame, columns=("Check", "Name", "Comp", "IP", "Net", "Battery", "Classes", "Win", "State"), show="headings", height=3 if IS_COMPACT_14 else 4, yscrollcommand=tr_scroll.set)
+    tr = ttk.Treeview(top_table_frame, style="Board.Treeview", columns=("Name", "Comp", "IP", "Net", "Battery", "Classes", "Win", "State"), show="tree headings", selectmode="none", height=3 if IS_COMPACT_14 else 4, yscrollcommand=tr_scroll.set)
     tr_scroll.config(command=tr.yview)
     tr_scroll.pack(side=tk.LEFT, fill=tk.Y)
-    for col, txt_, w in [("Check","☑",36),("Name","שם תלמיד",160),("Comp","מחשב",110),("IP","כתובת IP",105),("Net","רשת",70),("Battery","סוללה",70),("Classes","כיתות",115),("Win","חלון פעיל",170),("State","מצב",95)]:
+    for col, txt_, w in [("Name","שם תלמיד",160),("Comp","מחשב",110),("IP","כתובת IP",105),("Net","רשת",70),("Battery","סוללה",70),("Classes","כיתות",115),("Win","חלון פעיל",170),("State","מצב",95)]:
         tr.heading(col, text=txt_); tr.column(col, width=w, anchor="center")
+    tr.column("#0", width=row_box + 24, minwidth=row_box + 24, stretch=False, anchor="center")
+    tr.tag_configure("marked_row", background="#bfdbfe", foreground="#0c4a6e")
     tr.tag_configure("help_row", background="#fef3c7", foreground="#92400e")
     tr.tag_configure("locked_row", background="#f1f5f9", foreground="#475569")
     tr.tag_configure("exam_row", background="#f3e8ff", foreground="#6b21a8")
@@ -2635,30 +2758,63 @@ def build_dashboard():
             for k in vis_keys: checked_computers.discard(k)
         else:
             for k in vis_keys: checked_computers.add(k)
-    tr.heading("Check", text="☑", command=_toggle_all_checks)
+        _sync_checks()
+    tr.heading("#0", image=row_imgs[False], command=_toggle_all_checks)
     def _check_all_visible(_w=None):
         checked_computers.update(get_vis().keys())
-        try: _refresh_body()
-        except Exception: pass
+        _sync_checks()
     bind_select_all(app, _check_all_visible)     # Ctrl+A = סמן את כל המחשבים שבתצוגה
 
-    drag_check_target = [True]
+    row_look = {}           # מה שמוצג כרגע בכל שורה (None = הכותרת)
+    row_tag = {}            # צבע השורה לפי מצב המחשב, לפני הסימון
+    tdrag = {}              # גרירה בטבלה; ריק = העכבר לא לחוץ על שורה
+
+    def _tree_drag_update():
+        """מסמן (או מבטל) את כל השורות מתחילת הגרירה ועד העכבר; חזרה אחורה מחזירה את המצב הקודם."""
+        rows = tr.get_children()
+        y = tr.winfo_pointery() - tr.winfo_rooty()
+        cur = tr.identify_row(min(max(y, tdrag["top"]), tr.winfo_height() - 4))
+        if tdrag["row"] not in rows: return
+        if not cur: cur = rows[-1]          # מתחת לשורה האחרונה
+        a, b = sorted((rows.index(tdrag["row"]), rows.index(cur)))
+        hit = set(rows[a:b + 1])
+        new = (tdrag["base"] | hit) if tdrag["mark"] else (tdrag["base"] - hit)
+        if new != checked_computers:
+            checked_computers.clear(); checked_computers.update(new); _sync_checks()
+
+    def _tree_autoscroll():
+        if not tdrag: return
+        y = tr.winfo_pointery() - tr.winfo_rooty()
+        step = -1 if y < tdrag["top"] else (1 if y > tr.winfo_height() else 0)
+        if step: tr.yview_scroll(step, "units"); _tree_drag_update()
+        tdrag["job"] = app.after(90, _tree_autoscroll)
+
+    def _tree_end(_e=None):
+        if tdrag.get("job"): app.after_cancel(tdrag["job"])
+        tdrag.clear()
+
     def _on_tree_click(e):
-        row_id = tr.identify_row(e.y)
-        col_id = tr.identify_column(e.x)
-        if row_id and col_id == "#1":
-            if row_id in checked_computers:
-                checked_computers.discard(row_id); drag_check_target[0] = False
-            else:
-                checked_computers.add(row_id); drag_check_target[0] = True
-    def _on_tree_drag(e):
+        _tree_end()
+        if tr.identify_region(e.x, e.y) in ("heading", "separator"): return None       # כותרת: סימון הכל או שינוי רוחב עמודה
+        tr.selection_set(())
         row_id = tr.identify_row(e.y)
         if row_id:
-            if drag_check_target[0]: checked_computers.add(row_id)
-            else: checked_computers.discard(row_id)
+            top = next((y for y in range(tr.winfo_height()) if tr.identify_row(y)), 0)      # תחילת השורות, מתחת לכותרת
+            tdrag.update(row=row_id, top=top, base=set(checked_computers), mark=row_id not in checked_computers, job=app.after(90, _tree_autoscroll))
+            _tree_drag_update()
+        return "break"
+
+    def _on_tree_double(e):
+        row_id = tr.identify_row(e.y)
+        if not row_id or tr.identify_region(e.x, e.y) in ("heading", "separator"): return None
+        if tr.identify_column(e.x) == "#0": return _on_tree_click(e)        # שני קליקים מהירים על התיבה = שני סימונים
+        _tree_end(); _toggle_card_check(row_id)         # מחזיר את מה שהקליק הראשון שינה
+        watch_live(row_id)
+        return "break"
     tr.bind("<Button-1>", _on_tree_click)
-    tr.bind("<B1-Motion>", _on_tree_drag)
-    tr.bind("<Double-1>", lambda e: watch_live())
+    tr.bind("<B1-Motion>", lambda e: (_tree_drag_update(), "break")[1] if tdrag else None)
+    tr.bind("<ButtonRelease-1>", _tree_end)
+    tr.bind("<Double-1>", _on_tree_double)
 
     ctx_menu = tk.Menu(app, tearoff=0, font=("Segoe UI", 9, "bold"))
     ctx_c = [None]
@@ -2720,7 +2876,12 @@ def build_dashboard():
 
     tr.bind("<Button-3>", lambda e: (lambda r: (tr.selection_set(r), ctx_c.__setitem__(0, r), ctx_menu.tk_popup(e.x_root, e.y_root)) if r else None)(tr.identify_row(e.y)))
 
-    sg_outer = tk.LabelFrame(main_pane, text="🖥️ מסכי התלמידים בכיתה (קליק לסימון ☑ | דאבל-קליק להגדלה | קליק ימני לתפריט מלא)", bg="#ffffff", fg="#334155", font=("Segoe UI", 9, "bold"), padx=4, pady=3)
+    sg_outer = tk.LabelFrame(main_pane, bg="#ffffff", padx=4, pady=3)
+    sg_head = tk.Frame(sg_outer, bg="#ffffff")
+    tk.Label(sg_head, text="🖥️ מסכי התלמידים (קליק או גרירה לסימון | דאבל-קליק להגדלה | קליק ימני לתפריט)", bg="#ffffff", fg="#334155", font=("Segoe UI", 9, "bold")).pack(side=tk.RIGHT, padx=(6, 2))
+    sel_lbl = tk.Label(sg_head, text="", bg="#f1f5f9", fg="#475569", font=("Segoe UI", 9, "bold"), padx=8, pady=1); sel_lbl.pack(side=tk.RIGHT, padx=4)
+    sel_clear_btn = mkbtn(sg_head, "✖ נקה סימון", "#f1f5f9", "#475569", lambda: _clear_checks(), font=("Segoe UI", 8, "bold"), padx=6, pady=0)
+    sg_outer.config(labelwidget=sg_head)
     main_pane.add(sg_outer, weight=5)
 
     sg_canvas = tk.Canvas(sg_outer, bg=C["bg"], highlightthickness=0)
@@ -2748,9 +2909,127 @@ def build_dashboard():
     sg_canvas.bind("<Configure>", _sg_resized)
     sg_canvas.bind_all("<MouseWheel>", lambda e: sg_canvas.yview_scroll(int(-1*(e.delta/120)), "units"))
 
+    # ---------- סימון מחשבים: קליק, או גרירת מסגרת על כמה מסכים ----------
+    def _draw_checkbox(cb_, size, on):
+        cb_.delete("all"); cb_.config(width=size, height=size)
+        cb_.create_rectangle(1, 1, size - 2, size - 2, width=2, outline=C["brand"] if on else "#64748b", fill=C["brand"] if on else "#ffffff")
+        if on: cb_.create_line(size*0.24, size*0.52, size*0.43, size*0.71, size*0.77, size*0.29, width=3, fill="#ffffff")
+
+    def _paint_card(c):
+        """צבעי הכרטיס ותיבת הסימון, לפי מסומן / מבקש עזרה."""
+        w = card_widgets[c]; on = c in checked_computers; hlp = w["hlp"]
+        look = (on, hlp, w["box"])
+        if look == w["look"]: return
+        w["look"] = look
+        bg_col = "#fde68a" if hlp else ("#bfdbfe" if on else "#ffffff")
+        w["f"].config(bg=bg_col, highlightbackground=C["brand"] if on else (C["help"] if hlp else "#cbd5e1"))
+        for k in ("hd", "chk", "lf"): w[k].config(bg=bg_col)
+        w["lt"].config(bg=bg_col, fg="#9a3412" if hlp else ("#0c4a6e" if on else "#1e293b"))
+        _draw_checkbox(w["chk"], w["box"], on)
+
+    def _sync_checks():
+        """מציג מיד את הסימון בכרטיסים, בטבלה ובמונה, בלי לחכות לרענון."""
+        for c in card_widgets: _paint_card(c)
+        rows = tr.get_children(); n = 0
+        for c in rows:
+            on = c in checked_computers; n += on
+            base = row_tag.get(c, "")
+            look = (on, "marked_row" if on and base != "help_row" else base)       # בקשת עזרה נשארת צהובה גם כשמסומנת
+            if row_look.get(c) != look:
+                row_look[c] = look; tr.item(c, image=row_imgs[on], tags=(look[1],) if look[1] else ())
+        all_on = bool(rows) and n == len(rows)
+        if row_look.get(None) != all_on:
+            row_look[None] = all_on; tr.heading("#0", image=row_imgs[all_on])
+        if n:
+            sel_lbl.config(text=f"מסומנים {n} מתוך {len(rows)}", bg=C["brand"], fg="#ffffff")
+            if not sel_clear_btn.winfo_ismapped(): sel_clear_btn.pack(side=tk.RIGHT, padx=2)
+        else:
+            sel_lbl.config(text="אין מחשבים מסומנים · פעולות יחולו על כל המחשבים שבתצוגה", bg="#f1f5f9", fg="#475569")
+            sel_clear_btn.pack_forget()
+
+    def _clear_checks():
+        checked_computers.clear(); _sync_checks()
+
     def _toggle_card_check(comp_name):
         if comp_name in checked_computers: checked_computers.discard(comp_name)
         else: checked_computers.add(comp_name)
+        _sync_checks()
+
+    DRAG_MIN = 8            # תזוזה קטנה מזה (בפיקסלים) היא עדיין קליק
+    band = [tk.Frame(sg_canvas, bg=C["brand"]) for _ in range(4)]       # ארבע צלעות מסגרת הגרירה
+    drag = {}               # ריק = העכבר לא לחוץ
+    last_click = [None]
+
+    def _drag_pos():
+        """מיקום העכבר ביחס ללוח הכרטיסים (כולל מה שנגלל)."""
+        return app.winfo_pointerx() - sg.winfo_rootx(), app.winfo_pointery() - sg.winfo_rooty()
+
+    def _drag_press(e, comp=None):
+        _drag_end()
+        drag.update(x=e.x_root - sg.winfo_rootx(), y=e.y_root - sg.winfo_rooty(), comp=comp, src=e.widget, active=False, job=None)
+
+    def _drag_update():
+        x, y = _drag_pos()
+        x1, x2 = sorted((drag["x"], x)); y1, y2 = sorted((drag["y"], y))
+        hit = set()
+        for c, w in card_widgets.items():
+            f = w["f"]; fx, fy = f.winfo_x(), f.winfo_y()
+            if fx < x2 and fx + f.winfo_width() > x1 and fy < y2 and fy + f.winfo_height() > y1: hit.add(c)
+        # רק מה שהמסגרת נגעה בו משתנה; הקטנת המסגרת מחזירה את המצב הקודם
+        new = (drag["base"] | hit) if drag["mark"] else (drag["base"] - hit)
+        if new != checked_computers:
+            checked_computers.clear(); checked_computers.update(new); _sync_checks()
+        dx, dy = sg.winfo_rootx() - sg_canvas.winfo_rootx(), sg.winfo_rooty() - sg_canvas.winfo_rooty()
+        bx1, by1, bw, bh = x1 + dx, y1 + dy, max(2, x2 - x1), max(2, y2 - y1)
+        for b, (px, py, pw, ph) in zip(band, ((bx1, by1, bw, 2), (bx1, by1 + bh - 2, bw, 2), (bx1, by1, 2, bh), (bx1 + bw - 2, by1, 2, bh))):
+            b.place(x=px, y=py, width=pw, height=ph); tk.Misc.lift(b)
+
+    def _drag_motion(e):
+        if not drag: return
+        if not drag["active"]:
+            x, y = _drag_pos()
+            if max(abs(x - drag["x"]), abs(y - drag["y"])) < DRAG_MIN: return
+            # גרירה שמתחילה על מחשב מסומן מבטלת סימון, כמו בטבלה
+            drag.update(active=True, base=set(checked_computers), mark=drag["comp"] not in checked_computers)
+            drag["job"] = app.after(40, _drag_autoscroll)
+        _drag_update()
+
+    def _drag_autoscroll():
+        """גרירה אל מעבר לקצה העליון או התחתון גוללת את הלוח."""
+        if not drag: return
+        if not drag["src"].winfo_exists(): return _drag_end()       # המחשב נעלם מהלוח באמצע הגרירה
+        h = sg_canvas.winfo_height(); y = app.winfo_pointery() - sg_canvas.winfo_rooty()
+        step = -18 if y < 12 else (18 if y > h - 12 else 0)
+        total = max(sg.winfo_reqheight(), h)
+        if step and total > h:
+            top = min(max(0, sg_canvas.canvasy(0) + step), total - h)
+            sg_canvas.yview_moveto(top / total); sg_canvas.update_idletasks(); _drag_update()
+        drag["job"] = app.after(40, _drag_autoscroll)
+
+    def _drag_end():
+        if drag.get("job"): app.after_cancel(drag["job"])
+        drag.clear()
+        for b in band: b.place_forget()
+
+    def _drag_release(_e):
+        if not drag: return
+        comp, was_drag = drag["comp"], drag["active"]
+        _drag_end()
+        last_click[0] = None
+        if comp and not was_drag:
+            _toggle_card_check(comp); last_click[0] = comp
+
+    def _card_double(comp):
+        _drag_end()
+        if last_click[0] == comp: _toggle_card_check(comp)      # הקליק הראשון של הדאבל-קליק לא אמור לשנות סימון
+        last_click[0] = None
+        watch_live(comp)
+
+    def _bind_drag(w_el, comp=None):
+        w_el.bind("<Button-1>", lambda e: _drag_press(e, comp))
+        w_el.bind("<B1-Motion>", _drag_motion)
+        w_el.bind("<ButtonRelease-1>", _drag_release)
+    _bind_drag(sg_canvas); _bind_drag(sg)
 
     def _refresh_body():
         now = time.time()
@@ -2786,6 +3065,7 @@ def build_dashboard():
             for b in btn_widgets: b.config(state="normal")
 
         sync_help_alert_ui()
+        sync_site_requests_ui()
 
         while not incoming_chats.empty():
             sn, cp, tx = incoming_chats.get()
@@ -2794,7 +3074,7 @@ def build_dashboard():
         view_count_lbl.config(text=f"({len(vis)} מתוך {len(active_students)})")
         saved = tr.selection()
         ex = set(tr.get_children())
-        for o in (ex - set(vis.keys())): tr.delete(o)
+        for o in (ex - set(vis.keys())): tr.delete(o); row_look.pop(o, None); row_tag.pop(o, None)
         for c, inf in sorted(vis.items()):
             is_hlp = (c in sticky_help_active) or bool(inf.get("help_requested"))
             is_on = c in online
@@ -2809,14 +3089,14 @@ def build_dashboard():
             elif inf.get("is_locked"): state_s = "🔒 נעול"
             elif inf.get("exam_mode"): state_s = "🛡️ מבחן"
             else: state_s = "🟢 פתוח"
-            vals = ("☑" if c in checked_computers else "☐", f"{inf.get('student_name') or c}{lk_s}{hlp_s}", c, inf.get("lan_ip", ""), f"{net_ic} {net_v}", f"🔋 {bat_v}%", ",".join(inf.get("classes", [])), inf.get("active_window", ""), state_s)
-            if is_hlp: row_tags = ("help_row",)
-            elif not is_on or c not in lic_set or student_issue(c, inf): row_tags = ("off_row",)
-            elif inf.get("is_locked"): row_tags = ("locked_row",)
-            elif inf.get("exam_mode"): row_tags = ("exam_row",)
-            else: row_tags = ()
-            if c in ex: tr.item(c, values=vals, tags=row_tags)
-            else: tr.insert("", tk.END, iid=c, values=vals, tags=row_tags)
+            vals = (f"{inf.get('student_name') or c}{lk_s}{hlp_s}", c, inf.get("lan_ip", ""), f"{net_ic} {net_v}", f"🔋 {bat_v}%", ",".join(inf.get("classes", [])), inf.get("active_window", ""), state_s)
+            if is_hlp: row_tag[c] = "help_row"
+            elif not is_on or c not in lic_set or student_issue(c, inf): row_tag[c] = "off_row"
+            elif inf.get("is_locked"): row_tag[c] = "locked_row"
+            elif inf.get("exam_mode"): row_tag[c] = "exam_row"
+            else: row_tag[c] = ""
+            if c in ex: tr.item(c, values=vals)
+            else: tr.insert("", tk.END, iid=c, values=vals)
         for s in saved:
             if s in vis: tr.selection_add(s)
 
@@ -2828,50 +3108,50 @@ def build_dashboard():
         lt_font = card_fonts["MATRIX36" if display_mode == "MATRIX36" else "BOTH"]; lf_font = card_fonts["foot"]
         view_w, view_h = sg_canvas.winfo_width(), sg_canvas.winfo_height()
         if view_w < 50: view_w, view_h = app.winfo_width() - 60, app.winfo_height() // 2      # לפני שהחלון צויר
-        # גובה כרטיס בלי התמונה: שתי שורות טקסט + פס צבע, שוליים ומסגרת
-        chrome_h = lt_font.metrics("linespace") + lf_font.metrics("linespace") + 37
+        box = 20 if display_mode == "MATRIX36" else 24       # גודל תיבת הסימון
+        # גובה כרטיס בלי התמונה: שורת השם עם תיבת הסימון + שורת הפרטים + פס צבע, שוליים ומסגרת
+        chrome_h = max(lt_font.metrics("linespace") + 2, box) + lf_font.metrics("linespace") + 35
         cols, card_w, card_h = card_layout(display_mode, len(vis), view_w, view_h, chrome_h, IS_COMPACT_14)
 
         idx = 0
         for c, inf in sorted(vis.items()):
             if c not in card_widgets:
-                f = tk.Frame(sg, bg="#ffffff", highlightbackground="#cbd5e1", highlightthickness=2, padx=0, pady=0)
+                f = tk.Frame(sg, bg="#ffffff", highlightbackground="#cbd5e1", highlightthickness=3, padx=0, pady=0)
                 strip = tk.Frame(f, height=5, bg=C["wired"]); strip.pack(fill=tk.X)
-                lt = tk.Label(f, text="", bg="#ffffff", fg="#1e293b", font=lt_font); lt.pack(padx=3, pady=(3, 0))
+                hd = tk.Frame(f, bg="#ffffff"); hd.pack(fill=tk.X, padx=4, pady=(3, 0))
+                chk = tk.Canvas(hd, width=box, height=box, bg="#ffffff", highlightthickness=0, cursor="hand2"); chk.pack(side=tk.RIGHT)
+                lt = tk.Label(hd, text="", bg="#ffffff", fg="#1e293b", font=lt_font); lt.pack(side=tk.RIGHT, fill=tk.X, expand=True)
                 cv = tk.Canvas(f, width=card_w, height=card_h, bg="#0f172a", highlightthickness=0); cv.pack(padx=4, pady=2)
                 lf_ = tk.Label(f, text="", bg="#ffffff", fg=C["mute"], font=lf_font); lf_.pack(padx=3, pady=(0, 3))
-                card_widgets[c] = {"f": f, "strip": strip, "lt": lt, "cv": cv, "lf": lf_, "p": None, "key": None}
-                for w_el in (f, strip, lt, cv, lf_):
-                    w_el.bind("<Button-1>", lambda e, x=c: _toggle_card_check(x))
-                    w_el.bind("<Double-1>", lambda e, x=c: watch_live(x))
+                card_widgets[c] = {"f": f, "strip": strip, "lt": lt, "cv": cv, "lf": lf_, "hd": hd, "chk": chk, "box": box, "hlp": False, "look": None, "p": None, "key": None}
+                for w_el in (f, strip, hd, chk, lt, cv, lf_):
+                    _bind_drag(w_el, c)
+                    if w_el is not chk: w_el.bind("<Double-1>", lambda e, x=c: _card_double(x))
                     w_el.bind("<Button-3>", lambda e, x=c: (ctx_c.__setitem__(0, x), ctx_menu.tk_popup(e.x_root, e.y_root)))
             w = card_widgets[c]
             w["cv"].config(width=card_w, height=card_h)
             w["f"].grid(row=idx//cols, column=idx%cols, padx=4, pady=4)
-            is_chk = c in checked_computers
             is_hlp = (c in sticky_help_active) or bool(inf.get("help_requested"))
             is_on = c in online
             net_v = inf.get("net_type", "קווי")
             is_wifi = "Wi-Fi" in net_v
-            chk_mark = "☑ " if is_chk else "☐ "
             lk_s = " 🔒" if inf.get("name_locked") else ""
             hlp_s = "✋ עזרה! " if is_hlp else ""
-            border_col = C["help"] if is_hlp else (C["brand"] if is_chk else "#cbd5e1")
-            bg_col = "#fde68a" if is_hlp else "#ffffff"
+            w["hlp"], w["box"] = is_hlp, box
+            _paint_card(c)
             if is_hlp: strip_col = C["help"]
             elif not is_on: strip_col = "#94a3b8"
             elif inf.get("is_locked"): strip_col = C["locked"]
             elif inf.get("exam_mode"): strip_col = C["exam"]
             else: strip_col = C["wifi"] if is_wifi else C["wired"]
-            w["f"].config(bg=bg_col, highlightbackground=border_col, highlightthickness=3 if (is_hlp or is_chk) else 2)
             w["strip"].config(bg=strip_col)
-            w["lt"].config(text=fit_text(f"{chk_mark}{hlp_s}{inf.get('student_name') or c}{lk_s}", lt_font, card_w - 4), bg=bg_col, fg="#9a3412" if is_hlp else "#1e293b")
+            w["lt"].config(text=fit_text(f"{hlp_s}{inf.get('student_name') or c}{lk_s}", lt_font, card_w - box - 6))
             bat_v = inf.get("battery", 100)
             bat_col = C["bad"] if bat_v <= 20 else (C["warn"] if bat_v <= 40 else C["mute"])
             foot = f"{'📶' if is_wifi else '🔌'} {inf.get('lan_ip','') or net_v}  ·  🔋{bat_v}%" + ("" if is_on else "  ·  ⚫ לא מחובר")
             if lf_font.measure(foot) > card_w - 4:      # אין מקום להכל – משאירים את העיקר: "לא מחובר" או כתובת מלאה
                 foot = (inf.get("lan_ip", "") or net_v) if is_on else "⚫ לא מחובר"
-            w["lf"].config(text=fit_text(foot, lf_font, card_w - 4), bg=bg_col, fg=bat_col)
+            w["lf"].config(text=fit_text(foot, lf_font, card_w - 4), fg=bat_col)
             b64 = inf.get("thumb_b64", "")
             has_seat = c in lic_set
             key = (b64, inf.get("is_locked"), inf.get("exam_mode"), is_on, card_w, card_h, has_seat)
@@ -2898,6 +3178,7 @@ def build_dashboard():
                 if not is_on:
                     cvs.create_rectangle(0, 0, card_w, card_h, fill="#0f172a", stipple="gray50", outline="")
             idx += 1
+        _sync_checks()
 
     def refresh():
         try: _refresh_body()
