@@ -2558,7 +2558,7 @@ def build_dashboard():
         def _sel_none(): tv.selection_remove(tv.selection())
         def _ctrl_a(wdg):
             if wdg is cls_lb:                      # ברשימת הכיתות: בוחר את כל הכיתות
-                cls_lb.selection_set(0, tk.END); return
+                _cls_all(True); return             # מעדכן גם את סימוני ☑
             _sel_all(); tv.focus_set()
         bind_select_all(w, _ctrl_a)
         mkbtn(sel_bar, "☑️ בחר הכל (Ctrl+A)", "#e0f2fe", "#0369a1", _sel_all, font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.RIGHT, padx=3)
