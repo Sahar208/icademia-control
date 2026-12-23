@@ -600,7 +600,7 @@ def open_name_input_dialog(force=False):
         send_instant_status_ping()
     tk.Button(w, text="✅ שמור פרטים", bg="#0284c7", fg="white", font=("Arial", 11, "bold"), width=20, command=sv).pack(pady=10)
 
-def open_teacher_message_popup(text):
+def open_teacher_message_popup(text, from_admin=False):
     global active_msg_win, last_msg_text, last_msg_time
     if not is_license_valid(): return
     now = time.time()
@@ -615,7 +615,17 @@ def open_teacher_message_popup(text):
     w = tk.Toplevel(root); active_msg_win = w
     w.title("הודעה מהמורה"); w.attributes("-topmost", True); w.geometry("420x240+350+240"); w.configure(bg="#ffffff")
     tk.Label(w, text="📩 הודעה מהמורה:", fg="#0284c7", bg="#ffffff", font=("Arial", 13, "bold")).pack(pady=8)
-    tk.Label(w, text=text, fg="#0f172a", bg="#f1f5f9", font=("Arial", 12), wraplength=380, padx=12, pady=10).pack(pady=4, fill=tk.X, padx=15)
+    body, link = core.split_link(text) if from_admin else (text, "")      # קישור לחיץ רק בהודעות מהאדמין
+    tk.Label(w, text=body, fg="#0f172a", bg="#f1f5f9", font=("Arial", 12), wraplength=380, padx=12, pady=10).pack(pady=4, fill=tk.X, padx=15)
+    if link:
+        def open_link():
+            if exam_guard.active:                # הקישור לא יכול לשמש יציאה מהמבחן
+                lb.config(text="אפשר לפתוח את הקישור אחרי המבחן", bg="#64748b"); return
+            lb.config(text=core.link_label(link), bg="#0284c7")
+            open_url_in(link)
+        lb = tk.Button(w, text=core.link_label(link), bg="#0284c7", fg="white", activebackground="#0369a1", activeforeground="white",
+                       font=("Arial", 12, "bold"), bd=0, padx=20, pady=6, cursor="hand2", command=open_link)
+        lb.pack(pady=6)
     rep = tk.Entry(w, font=("Arial", 11), justify="right"); rep.pack(fill=tk.X, padx=20, pady=6)
     def send_rep():
         global active_msg_win
@@ -623,6 +633,10 @@ def open_teacher_message_popup(text):
             send_to_teacher({"type": "student_chat", "msg_id": f"{COMPUTER_NAME}-{int(time.time()*1000)}", "computer": COMPUTER_NAME, "student_name": student_name or COMPUTER_NAME, "text": rep.get().strip()}, urgent=True)
         active_msg_win = None; w.destroy()
     tk.Button(w, text="שלח תגובה למורה", bg="#10b981", fg="white", font=("Arial", 10, "bold"), command=send_rep).pack(pady=6)
+    if from_admin:                               # הודעה ארוכה + קישור: החלון גדל כדי שהכפתורים לא ייחתכו
+        w.update_idletasks()
+        h = max(240, w.winfo_reqheight())
+        w.geometry(f"420x{h}+350+{max(0, min(240, w.winfo_screenheight() - h - 80))}")
 
 TEACHER_SEEN = [0.0]      # מתי המורה פנה אלינו לאחרונה ברשת המקומית
 def teacher_near():
@@ -740,7 +754,7 @@ def handle_incoming(raw_str, sender_ip=None):
             if cid in seen_cmd_ids: return
             seen_cmd_ids.add(cid)
         if payload.get("action") == "UNLOCK": cmd_queue.put(("UNLOCK", None))
-        elif payload.get("action") == "MSG" and payload.get("text"): cmd_queue.put(("TEACHER_MSG", "📢 הודעה מהנהלה: " + str(payload.get("text"))[:500]))
+        elif payload.get("action") == "MSG" and payload.get("text"): cmd_queue.put(("ADMIN_MSG", "📢 הודעה מהנהלה: " + str(payload.get("text"))[:500]))
         return
 
     if c0 == "UPDATE_AVAILABLE":   # הודעת עדכון חתומה; האימות נעשה מול המפתח הציבורי המוטבע
@@ -790,7 +804,7 @@ def handle_incoming(raw_str, sender_ip=None):
 
     if not is_license_valid():
         if cmd in ("UNLOCK", "EXIT_EXAM", "STOP_TEACHER_BROADCAST", "CLEAR_HELP"): cmd_queue.put(("UNLOCK", None))
-        elif cmd == "TEACHER_MSG" and payload.get("from_admin") and payload.get("text"): cmd_queue.put(("TEACHER_MSG", str(payload.get("text"))[:520]))
+        elif cmd == "TEACHER_MSG" and payload.get("from_admin") and payload.get("text"): cmd_queue.put(("ADMIN_MSG", str(payload.get("text"))[:520]))
         return
 
     if cmd == "LOCK": cmd_queue.put(("LOCK", None))
@@ -853,7 +867,7 @@ def handle_incoming(raw_str, sender_ip=None):
         except Exception: mins = 90
         cmd_queue.put(("START_EXAM", (payload.get("url"), mins, str(payload.get("allow", "")), str(payload.get("browser", "")))))
     elif cmd == "EXIT_EXAM": cmd_queue.put(("EXIT_EXAM", None))
-    elif cmd == "TEACHER_MSG" and payload.get("text"): cmd_queue.put(("TEACHER_MSG", payload.get("text")))
+    elif cmd == "TEACHER_MSG" and payload.get("text"): cmd_queue.put(("ADMIN_MSG", str(payload.get("text"))[:520]) if payload.get("from_admin") else ("TEACHER_MSG", payload.get("text")))
     elif cmd == "REQUEST_SCREEN":
         b64 = capture_screen_b64(480, 270)
         if b64: send_to_teacher({"type": "screen_frame", "computer": COMPUTER_NAME, "image_b64": b64}, urgent=True)
@@ -992,6 +1006,7 @@ def process_gui():
             elif act == "START_EXAM": start_strict_exam(*d)
             elif act == "EXIT_EXAM": stop_strict_exam()
             elif act == "TEACHER_MSG": open_teacher_message_popup(d)
+            elif act == "ADMIN_MSG": open_teacher_message_popup(d, True)
         except Exception: pass
     root.after(150, process_gui)
 

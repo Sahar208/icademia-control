@@ -2,7 +2,7 @@
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, font as tkfont
 import socket, json, threading, time, os, sys, queue, subprocess, base64, io, datetime, ssl, urllib.request, re, ipaddress, errno
-import concurrent.futures
+import concurrent.futures, webbrowser
 import random
 from concurrent.futures import ThreadPoolExecutor
 import icad_core as core
@@ -1222,9 +1222,13 @@ def save_admin_seen():
 
 def show_admin_msg(text):
     try:
+        text, link = core.split_link(text)
         w = tk.Toplevel(app); w.title("הודעה מהנהלת המערכת"); w.attributes("-topmost", True); w.configure(bg="#fff")
         tk.Label(w, text="📢 הודעה מהנהלת המערכת", font=("Segoe UI", 14, "bold"), bg="#fff", fg="#0f172a").pack(padx=24, pady=(18, 6))
-        tk.Label(w, text=text, font=("Segoe UI", 12), bg="#fff", fg="#1e293b", wraplength=460, justify="right").pack(padx=24, pady=6)
+        if text: tk.Label(w, text=text, font=("Segoe UI", 12), bg="#fff", fg="#1e293b", wraplength=460, justify="right").pack(padx=24, pady=6)
+        if link:
+            tk.Button(w, text=core.link_label(link), font=("Segoe UI", 12, "bold"), bg="#0284c7", fg="white", activebackground="#0369a1", activeforeground="white",
+                      bd=0, padx=20, pady=6, cursor="hand2", command=lambda: webbrowser.open(link)).pack(padx=24, pady=8)
         tk.Button(w, text="אישור", font=("Segoe UI", 11), command=w.destroy, width=10).pack(pady=(6, 18))
         w.lift(); w.focus_force()
     except Exception: pass

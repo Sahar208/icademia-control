@@ -1124,6 +1124,23 @@ def admin_match(scope, comp, classes):
         return any(grade_of(c) in gv for c in (classes or []))
     return False
 
+_LINK_RE = re.compile(r"https?://[^\s<>\"]+", re.I)
+
+def split_link(text):
+    """קישור בהודעה מהאדמין → (הטקסט להצגה, הקישור או ""). האדמין שולח את הקישור כשורה האחרונה של ההודעה,
+    כך שגרסאות ישנות מציגות אותו כטקסט. שורה כזו מוסרת מהטקסט; קישור שנכתב בתוך המשפט נשאר בו."""
+    text = str(text or "").strip()
+    head, _, last = text.rpartition("\n")
+    if _LINK_RE.fullmatch(last.strip()): return head.strip(), last.strip()
+    m = _LINK_RE.search(text)
+    return text, (m.group(0).rstrip(".,;:!?)]}'") if m else "")
+
+def link_label(url):
+    """כיתוב הכפתור, עם שם האתר כדי שיהיה ברור לאן הוא מוביל."""
+    host = re.sub(r"^https?://([^/?#]*@)?", "", url, flags=re.I)
+    host = re.split(r"[/?#]", host)[0]
+    return "🔗 פתיחת הקישור" + (f"\n{host[:45]}" if host else "")
+
 def admin_cmd_ok(p, seen, sym):
     """פקודה טרייה (עד ttl, לכל היותר 30 דקות), של בית הספר הזה, ולא שהתקבלה כבר."""
     i = str(p.get("id") or "")
