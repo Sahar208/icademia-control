@@ -20,7 +20,11 @@ def ck(name, ok, extra=""):
 def shot(name):
     try:
         from PIL import ImageGrab
-        ImageGrab.grab().save(os.path.join(OUT, name + ".png"))
+        im = ImageGrab.grab(); im.save(os.path.join(OUT, name + ".png"))
+        if os.environ.get("SHOTS_IN_LOG"):
+            import base64, io
+            b = io.BytesIO(); im.convert("RGB").resize((im.width * 3 // 4, im.height * 3 // 4)).save(b, "JPEG", quality=45)
+            print("SHOT", name, base64.b64encode(b.getvalue()).decode(), flush=True)
     except Exception as e: print("shot", e)
 def click(x, y):
     U.SetCursorPos(int(x), int(y)); time.sleep(.15); U.mouse_event(2, 0, 0, 0, 0); time.sleep(.05); U.mouse_event(4, 0, 0, 0, 0)
@@ -75,6 +79,7 @@ def click_el(tid, sel):
     """לחיצת עכבר אמיתית על רכיב בדף (חלון קיוסק ממלא את המסך)."""
     x, y, r = json.loads(ev(tid, f"(function(){{var b=document.querySelector('{sel}').getBoundingClientRect();return JSON.stringify([screenX+b.x+b.width/2,screenY+b.y+b.height/2,devicePixelRatio])}})()"))
     click(x * r, y * r)
+    print("click", sel, x, y, r, "cursor hit:", ev(tid, f"(document.elementFromPoint({x}-screenX,{y}-screenY)||{{}}).id"), flush=True)
 def btns(w): return [b for c in w.winfo_children() for b in ([c] if c.winfo_class() == "Button" else btns(c))]
 def pill_btn(text):
     def f():
@@ -99,6 +104,7 @@ def scenario():
     ck("blocked link shows a message with a request button", wait(lambda: ev(M, "!!document.querySelector('#icad-ask-yes')"), 5)); time.sleep(.4); shot("2-blocked-link")
     ck("nothing was sent before the student asked", not req())
     click_el(M, "#icad-ask-yes")
+    time.sleep(1); print("dialog:", ev(M, "(document.getElementById('icad-ask')||{}).innerText"), "| blocked_url", g.blocked_url, "| binding", ev(M, "typeof window.icadAsk"), "| tab lock alive", g.tab_locks[M].alive(), "| on_ask", bool(g.on_ask), flush=True)
     ck("request reached the student report", wait(lambda: req().get("url") == "http://127.0.0.2:8099/word", 5), req()); shot("3-asked")
     teacher(command="EXAM_SITE_OK", req_ids=[req().get("id"), "other"])
     ck("approved link opened in its own tab", wait(lambda: g.site_tab and visible(g.site_tab[0]) and len(tabs()) == 2, 8), [t["url"] for t in tabs()]); time.sleep(1); shot("4-site")
