@@ -407,6 +407,17 @@ def read_source(base, name, timeout=15, max_bytes=8 * 1024 * 1024):
             return r.read(max_bytes)
     return open(os.path.join(base, name), "rb").read(max_bytes)
 
+def read_fresh(base, name, timeout=15, max_bytes=1024 * 1024):
+    """כמו read_source, אבל עוקף את המטמון של raw.githubusercontent.com, שמחזיר קובץ ישן עד 5 דקות אחרי פרסום
+    (הוא מתעלם מ-?_=). None אם המקור אינו GitHub. מוגבל ל-60 בקשות בשעה לכל כתובת IP, ולכן רק לבדיקה יזומה."""
+    m = re.match(r"https://raw\.githubusercontent\.com/([^/]+/[^/]+)/([^/]+)/?$", str(base))
+    if not m:
+        return None
+    url = "https://api.github.com/repos/%s/contents/%s?ref=%s" % (m.group(1), name, m.group(2))
+    hd = dict(UA, Accept="application/vnd.github.raw")
+    with urllib.request.urlopen(urllib.request.Request(url, headers=hd), timeout=timeout, context=_ssl) as r:
+        return r.read(max_bytes)
+
 def fetch_manifest(base, pub_hex):
     try:
         return open_blob(json.loads(read_source(base, "manifest.json").decode("utf-8")), pub_hex)

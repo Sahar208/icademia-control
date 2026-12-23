@@ -648,18 +648,27 @@ def check_updates(force_push=False):
         upd_state["msg"] = "לא הוגדר מקור עדכונים"; return
     if not UPD.try_begin(): return
     try:
-        raw = None
-        try: raw = json.loads(core.read_source(base, "manifest.json").decode("utf-8"))
-        except Exception: pass
-        man = core.open_blob(raw, PUBKEY) if raw else None
+        raw = man = None
+        # בלחיצה על "בדוק עכשיו" שואלים גם את GitHub ישירות, כדי לא לפספס גרסה שפורסמה בדקות האחרונות
+        for read in ([core.read_source, core.read_fresh] if force_push else [core.read_source]):
+            try:
+                r = json.loads(read(base, "manifest.json").decode("utf-8"))
+                m = core.open_blob(r, PUBKEY)
+                if m and (not man or core.vtuple(m["version"]) > core.vtuple(man["version"])): raw, man = r, m
+            except Exception: pass
         upd_state["last"] = time.time()
         if not man:
             upd_state["msg"] = "אין גישה למקור העדכונים (או חתימה לא תקינה)"; return
         upd_state["man"], upd_state["blob"] = man, raw
         newer_t, newer_s = UPD.newer(man, "teacher"), UPD.newer(man, "student")
-        if newer_t and UPD.stage_from_base(man, "teacher", base): upd_state["staged_teacher"] = man["version"]
-        if newer_s: UPD.stage_from_base(man, "student", base)
-        upd_state["msg"] = f"גרסה אחרונה בשרת: {man['version']}" + (" · עדכון מוכן" if (newer_t or newer_s) else " · אתה מעודכן")
+        found = f"גרסה אחרונה בשרת: {man['version']}"
+        if newer_t or newer_s: upd_state["msg"] = found + " · ⏳ מוריד את העדכון, זה יכול לקחת כמה דקות…"
+        ok_t = not newer_t or UPD.stage_from_base(man, "teacher", base)
+        if newer_t and ok_t: upd_state["staged_teacher"] = man["version"]
+        ok_s = not newer_s or UPD.stage_from_base(man, "student", base)
+        if not (newer_t or newer_s): upd_state["msg"] = found + " · אתה מעודכן"
+        elif ok_t and ok_s: upd_state["msg"] = found + " · עדכון מוכן"
+        else: upd_state["msg"] = found + " · ⚠️ ההורדה נכשלה. בדוק את החיבור לאינטרנט ולחץ שוב 'בדוק עכשיו'"
     except Exception as e:
         upd_state["msg"] = "שגיאת עדכון: " + str(e)[:60]
     finally:
@@ -1850,8 +1859,15 @@ def open_update_dialog():
             try: w.after(0, _fill)
             except Exception: pass
         threading.Thread(target=run, daemon=True).start()
+        w.after(1000, _follow)
+    def _follow():
+        """מציג את ההתקדמות כל עוד בדיקה או הורדה רצות (גם אם התחילו ברקע)."""
+        if not w.winfo_exists(): return
+        _fill()
+        if UPD.busy: w.after(1000, _follow)
     def _now():
-        if not UPD.best_staged("teacher"): messagebox.showinfo("עדכון", "אין עדכון מוכן להתקנה."); return
+        if not UPD.best_staged("teacher"):
+            messagebox.showinfo("עדכון", "העדכון עדיין יורד. נסה שוב בעוד דקה." if UPD.busy else "אין עדכון מוכן להתקנה. לחץ קודם 'בדוק עכשיו'.", parent=w); return
         if messagebox.askyesno("עדכון", "התוכנה תיסגר ותיפתח מחדש בגרסה החדשה. להמשיך?"): apply_teacher_update_now()
     def _folder():
         d = filedialog.askdirectory(title="בחר תיקייה שמכילה manifest.json והקבצים (release)")
@@ -1868,7 +1884,7 @@ def open_update_dialog():
     mkbtn(bf, "↩️ חזור למקור ברירת מחדל", "#f1f5f9", "#334155", _clear, padx=12, pady=5).pack(side=tk.RIGHT, padx=4)
     tk.Label(w, text="כל עדכון חתום דיגיטלית ע\"י היוצר ומאומת (חתימה + SHA-256) לפני התקנה – קובץ מזויף ייפסל.\nהמורה מוריד פעם אחת ומפיץ לכיתה ברשת המקומית (פורט 44557), בלי שכל תלמיד יצטרך אינטרנט.",
              bg=C["panel"], fg=C["mute"], font=("Segoe UI", 9), justify="right", wraplength=580).pack(padx=14, pady=10)
-    _fill()
+    _follow()
 
 # ---------- בחירת דפדפן אצל התלמיד ----------
 BROWSERS_OPEN = [("", "ללא בחירה (דפדפן ברירת המחדל)"), ("edge", "Microsoft Edge"), ("chrome", "Google Chrome"), ("firefox", "Firefox")]
