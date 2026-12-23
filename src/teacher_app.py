@@ -6,6 +6,7 @@ import concurrent.futures
 import random
 from concurrent.futures import ThreadPoolExecutor
 import icad_core as core
+import icad_ui as ui
 
 def _cfg(v, d):
     return d if str(v).startswith("__ICAD_") else v
@@ -504,7 +505,7 @@ def apply_seat_release(blob):
 # ---------- מצב המורה שהאדמין קבע (חתום): פעיל / מוגבל / מושהה ----------
 _TSTATE_FILE = os.path.join(TDATA_DIR, "teacher_state.json")
 TSTATE = _load_json(_TSTATE_FILE, {}) or {}            # {"sym":..., "state":..., "ts":...}
-LIMITED_BLOCK = ("SHUTDOWN", "RESTART", "OPEN_URL", "START_EXAM", "START_TEACHER_BROADCAST")
+LIMITED_BLOCK = ("SHUTDOWN", "RESTART", "OPEN_URL", "START_EXAM", "EXAM_SITE_OK", "START_TEACHER_BROADCAST")
 SUSPEND_ALLOW = ("UNLOCK", "EXIT_EXAM", "STOP_TEACHER_BROADCAST", "CLEAR_HELP")    # גם מורה מושהה יכול לשחרר
 
 def teacher_state():
@@ -713,6 +714,8 @@ except Exception: pass
 active_students, checked_computers = {}, set()
 incoming_chats, seen_msg_ids, live_frames, card_widgets = queue.Queue(), set(), {}, {}
 sticky_help_active = {}
+exam_site_reqs = {}             # תלמיד במבחן -> {"id", "url", "note"}: בקשה פתוחה לאתר נוסף
+answered_site_reqs = {}         # id -> זמן התשובה. אם התלמיד עדיין מדווח על הבקשה אחרי 15 שניות, הפקודה אבדה והיא מוצגת שוב
 dismissed_help_tickets = set()
 cmd_tx_queue = queue.Queue()
 last_cmd_json = "{}"
@@ -1062,6 +1065,20 @@ def broadcast_cmd(payload, bypass_license=False):
     except Exception: pass
     return True
 
+def note_site_request(comp, req):
+    """מעדכן את הבקשה הפתוחה של התלמיד לפי הדיווח שלו (ביטל / נענה אצל מורה אחרת / המבחן נגמר = נעלמת)."""
+    if not (isinstance(req, dict) and req.get("id") and ui.valid_url(str(req.get("url", "")))):
+        exam_site_reqs.pop(comp, None); return
+    if time.time() - answered_site_reqs.get(str(req["id"]), 0) < 15: return
+    exam_site_reqs[comp] = {"id": str(req["id"]), "url": str(req["url"])[:500], "note": str(req.get("note", ""))[:120]}
+
+def answer_site_request(comp, ok):
+    req = exam_site_reqs.get(comp)
+    if not req: return
+    if broadcast_cmd({"command": "EXAM_SITE_OK" if ok else "EXAM_SITE_DENY", "req_id": req["id"], "targets": [comp]}):
+        answered_site_reqs[req["id"]] = time.time()
+        if exam_site_reqs.get(comp) == req: exam_site_reqs.pop(comp, None)
+
 def clear_student_help_immediately(comp_list):
     for c in comp_list:
         old_tid = sticky_help_active.pop(c, None)
@@ -1358,6 +1375,7 @@ def handle_incoming(raw_str, sender_ip=None):
         if ip: add_known_host(ip)
 
     if ptype == "telemetry":
+        note_site_request(comp, payload.get("exam_req") if payload.get("exam_mode") else None)
         if comp not in active_students: checked_computers.add(comp)
         inc_tid = str(payload.get("help_ticket_id", ""))
         inc_hlp = bool(payload.get("help_requested", False))
@@ -1443,6 +1461,7 @@ def udp_listener():
 
 # =====================  חלון ראשי  =====================
 app = tk.Tk(); app.title(f"iCademiA Control v{TEACHER_VERSION} - עמדת מורה")
+ui.enable_clipboard(app)
 sw_screen = app.winfo_screenwidth()
 sh_screen = app.winfo_screenheight()
 IS_COMPACT_14 = (sh_screen < 860 or sw_screen < 1440)
@@ -1762,18 +1781,22 @@ def ask_exam(targets):
     w = tk.Toplevel(app); w.title("🛡️ נעילה למבחן הרמטי"); w.geometry("560x490"); w.configure(bg=C["panel"]); w.grab_set()
     tk.Label(w, text=f"🛡️ מבחן הרמטי · {len(targets)} מחשבים", bg=C["panel"], fg=C["exam"], font=("Segoe UI", 14, "bold")).pack(pady=(14, 6))
     tk.Label(w, text="כתובת המבחן:", bg=C["panel"], fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20)
-    ue = tk.Entry(w, font=("Segoe UI", 11), relief="solid", bd=1, justify="left"); ue.insert(0, pref.get("url", "https://forms.gle/")); ue.pack(fill=tk.X, padx=20, pady=3)
+    uf = tk.Frame(w, bg=C["panel"]); uf.pack(fill=tk.X, padx=20, pady=3)
+    ue = tk.Entry(uf, font=("Segoe UI", 11), relief="solid", bd=1, justify="left"); ue.insert(0, pref.get("url", "https://forms.gle/"))
+    mkbtn(uf, "📋 הדבק", "#e0e7ff", "#3730a3", lambda: ui.paste_into(ue), padx=10, pady=2).pack(side=tk.LEFT, padx=(0, 6))
+    ue.pack(side=tk.LEFT, fill=tk.X, expand=True)
+    ue.focus_set(); ue.select_range(0, tk.END); ue.icursor(tk.END)      # הדבקה מחליפה את הכתובת הקודמת
     tk.Label(w, text="משך המבחן בדקות (0 = ללא הגבלה; בתום הזמן הנעילה משתחררת אוטומטית):", bg=C["panel"], fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20, pady=(8, 0))
     me = tk.Spinbox(w, from_=0, to=600, width=8, font=("Segoe UI", 11)); me.delete(0, tk.END); me.insert(0, str(pref.get("minutes", 90))); me.pack(anchor="e", padx=20, pady=3)
     tk.Label(w, text="אתרים נוספים מותרים (אופציונלי, בפסיק). ריק = נעילה מלאה על דף המבחן בלבד:", bg=C["panel"], fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20, pady=(8, 0))
     ae = tk.Entry(w, font=("Segoe UI", 11), relief="solid", bd=1, justify="left"); ae.insert(0, pref.get("allow", "")); ae.pack(fill=tk.X, padx=20, pady=3)
     bf_, get_browser = browser_picker(w, BROWSERS_EXAM, pref.get("browser", ""), C["panel"]); bf_.pack(anchor="e", padx=20, pady=(8, 0))
-    tk.Label(w, text="במהלך המבחן: אין מעבר בין חלונות (Win / Alt+Tab / Alt+F4 חסומים), מנהל המשימות כבוי,\nהתלמיד נעול על דף המבחן: קישורים לדפים אחרים (גם באותו אתר) לא נפתחים,\nלשוניות נוספות נסגרות מיד, והחלון תמיד בחזית. הנעילה שורדת הפעלה מחדש של המחשב.\nלשחרור: '❌ צא ממבחן'.",
+    tk.Label(w, text="במהלך המבחן: אין מעבר בין חלונות (Win / Alt+Tab / Alt+F4 חסומים), מנהל המשימות כבוי,\nהתלמיד נעול על דף המבחן: קישורים לדפים אחרים (גם באותו אתר) לא נפתחים,\nלשוניות נוספות נסגרות מיד, והחלון תמיד בחזית. הנעילה שורדת הפעלה מחדש של המחשב.\nתלמיד יכול לבקש אתר נוסף, והוא נפתח רק אם תאשר. לשחרור: '❌ צא ממבחן'.",
              bg=C["panel"], fg=C["mute"], font=("Segoe UI", 9), justify="right", wraplength=510).pack(padx=20, pady=10)
     def _go():
-        u = ue.get().strip()
-        if not u.lower().startswith(("http://", "https://")):
-            messagebox.showwarning("מבחן", "הכתובת חייבת להתחיל ב-https://", parent=w); return
+        u = ui.clean_url(ue.get())
+        if not ui.valid_url(u):
+            messagebox.showwarning("מבחן", "כתובת המבחן לא תקינה. צריך להדביק כתובת מלאה, למשל https://forms.gle/abc", parent=w); return
         try: mins = max(0, int(me.get()))
         except Exception: mins = 90
         al = ae.get().strip()
@@ -1931,6 +1954,35 @@ def build_dashboard():
                 try: floating_help_win[0].destroy()
                 except Exception: pass
                 floating_help_win[0] = None; floating_help_lbl[0] = None
+
+    # ---------- בקשות של תלמידים במבחן לאתר נוסף ----------
+    site_win, site_shown = [None], [None]
+    def sync_site_requests_ui():
+        reqs = sorted(exam_site_reqs.items())
+        if reqs == site_shown[0] and (not reqs or (site_win[0] is not None and site_win[0].winfo_exists())): return
+        site_shown[0] = reqs
+        w = site_win[0]
+        if not reqs:
+            if w is not None and w.winfo_exists(): w.destroy()
+            site_win[0] = None; return
+        if w is None or not w.winfo_exists():
+            w = tk.Toplevel(app); site_win[0] = w
+            w.title("🌐 בקשות לאתר נוסף במבחן"); w.attributes("-topmost", True); w.configure(bg=C["panel"], padx=12, pady=8)
+            w.geometry(f"+{max(20, (sw_screen - 640) // 2)}+70")
+            w.protocol("WM_DELETE_WINDOW", lambda: [answer_site_request(c, False) for c in list(exam_site_reqs)])
+        for ch in w.winfo_children(): ch.destroy()
+        tk.Label(w, text="🌐 תלמידים במבחן מבקשים אתר נוסף", bg=C["panel"], fg=C["exam"], font=("Segoe UI", 12, "bold")).pack(anchor="e", pady=(0, 4))
+        for c, q in reqs[:8]:
+            row = tk.Frame(w, bg="#f8fafc", highlightbackground=C["line"], highlightthickness=1, padx=8, pady=5); row.pack(fill=tk.X, pady=2)
+            mkbtn(row, "✕ דחה", "#fee2e2", "#991b1b", lambda c=c: answer_site_request(c, False), padx=10, pady=3).pack(side=tk.LEFT, padx=2)
+            mkbtn(row, "✓ אשר", C["ok"], "white", lambda c=c: answer_site_request(c, True), padx=12, pady=3).pack(side=tk.LEFT, padx=2)
+            tx = tk.Frame(row, bg="#f8fafc"); tx.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=6)
+            nm = (active_students.get(c) or {}).get("student_name") or c
+            tk.Label(tx, text=nm + (f" ({c})" if nm != c else ""), bg="#f8fafc", fg=C["ink"], font=("Segoe UI", 10, "bold")).pack(anchor="e")
+            tk.Label(tx, text=q["url"], bg="#f8fafc", fg=C["brand"], font=("Segoe UI", 9), wraplength=400, justify="left").pack(anchor="e")
+            if q["note"]: tk.Label(tx, text=q["note"], bg="#f8fafc", fg=C["mute"], font=("Segoe UI", 9), wraplength=400, justify="right").pack(anchor="e")
+        if len(reqs) > 8: tk.Label(w, text=f"ועוד {len(reqs) - 8} בקשות", bg=C["panel"], fg=C["mute"], font=("Segoe UI", 9)).pack(anchor="e")
+        tk.Label(w, text="אישור פותח לתלמיד הזה רק את הדף שביקש (כתובת ראשית = כל האתר). סגירת החלון דוחה את הבקשות.", bg=C["panel"], fg=C["mute"], font=("Segoe UI", 8)).pack(anchor="e", pady=(4, 0))
 
     def get_vis():
         v = view_var.get()
@@ -2090,8 +2142,10 @@ def build_dashboard():
             editing["idx"] = None; e_tit.delete(0, tk.END); e_tit.insert(0, "שם האתר"); e_url.delete(0, tk.END); e_url.insert(0, "https://")
             add_btn.config(text="➕ הוסף למועדפים", bg=C["ok"])
         def _add_fav():
-            t, u = e_tit.get().strip(), e_url.get().strip()
-            if not (t and u): return
+            t, u = e_tit.get().strip(), ui.clean_url(e_url.get())
+            if not t: return
+            if not ui.valid_url(u):
+                messagebox.showwarning("אתרים", "הכתובת לא תקינה. צריך להדביק כתובת מלאה, למשל https://example.com", parent=uw); return
             if editing["idx"] is not None:
                 url_favorites[editing["idx"]] = {"title": t, "url": u}
             else:
@@ -2786,6 +2840,7 @@ def build_dashboard():
             for b in btn_widgets: b.config(state="normal")
 
         sync_help_alert_ui()
+        sync_site_requests_ui()
 
         while not incoming_chats.empty():
             sn, cp, tx = incoming_chats.get()

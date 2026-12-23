@@ -3,6 +3,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog
 import json, time, threading, os, sys, random, socket, datetime, csv, ssl, urllib.request, shutil
 import icad_core as core
+import icad_ui as ui
 
 def _cfg(v, d):
     return d if str(v).startswith("__ICAD_") else v
@@ -259,6 +260,7 @@ def export_excel_csv():
     messagebox.showinfo("ייצוא הושלם", f"הדוח נשמר:\n{path}")
 
 app = tk.Tk(); app.title(f"iCademiA License Admin v{APP_VERSION}"); app.geometry("1240x700"); app.configure(bg="#eef2f7")
+ui.enable_clipboard(app)
 style = ttk.Style()
 try:
     style.theme_use("clam")

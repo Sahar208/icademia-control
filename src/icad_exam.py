@@ -9,7 +9,7 @@ icad_exam – נעילת מבחן אמיתית (Windows).  שכבות הגנה:
   5. שומר חלונות: כל חלון אחר ממוזער, חלונות דפדפן נוספים נסגרים, חלון המבחן תמיד בחזית ו-TOPMOST
   6. מגבלת זמן (שחרור אוטומטי) – כדי שמבחן לא יישאר תקוע אם נפלה הרשת
 """
-import ctypes, json, os, re, shutil, socket, subprocess, threading, time, urllib.parse, urllib.request
+import ctypes, json, os, queue, re, shutil, socket, subprocess, threading, time, urllib.parse, urllib.request
 
 try:
     import ctypes.wintypes as wt
@@ -110,6 +110,7 @@ class PageLock:
         self.anchors = set()
         self.extra = extra_domains(extra)
         self.login = set()
+        self.on_block = None                   # נקרא עם כתובת הקישור שנחסם
         self.add_anchor(url)
 
     def add_anchor(self, url):
@@ -273,6 +274,10 @@ class TabLock:
             if self.ws:
                 self.ws.close()
 
+    def navigate(self, url):
+        if self.ws:
+            self._send("Page.navigate", {"url": url})
+
     def _paused(self, p):
         rid = p.get("requestId")
         url = (p.get("request") or {}).get("url", "")
@@ -292,6 +297,9 @@ class TabLock:
             self._send("Fetch.continueRequest", {"requestId": rid})
         else:
             self.blocked += 1
+            if url.lower().startswith(("http://", "https://")):
+                if self.lock.on_block:
+                    self.lock.on_block(url)
             self._send("Fetch.fulfillRequest", {"requestId": rid, "responseCode": 204, "responseHeaders": [], "body": ""})
             self._send("Runtime.evaluate", {"expression": _TOAST_JS})
 
@@ -539,6 +547,11 @@ class ExamGuard:
         self.page_lock = None
         self.tab_locks = {}
         self.main_tab = None
+        self.approved = []                     # כתובות שהמורה אישר באמצע המבחן: [url, ...]
+        self.site_lock = None                  # נעילה נפרדת ללשונית של האתר שאושר (לשונית המבחן נשארת נעולה על המבחן)
+        self.blocked_url = ""                  # הקישור האחרון שנחסם – מוצע לתלמיד בחלון "בקשת אתר"
+        self.site_tab = None                   # הלשונית של האתר שאושר
+        self._goto = queue.Queue()             # "exam" / כתובת לפתיחה; מבוצע בלולאת השמירה
         self.hook = KeyHook(lambda: self.active)
 
     # ----- חיי המבחן -----
@@ -557,10 +570,10 @@ class ExamGuard:
             self._restore_policies()
             self._clear_state()
             return False
-        self.start(st.get("url", ""), 0, st.get("allow_extra", ""), st.get("browser", ""), _resume_end=end)
+        self.start(st.get("url", ""), 0, st.get("allow_extra", ""), st.get("browser", ""), _resume_end=end, _approved=st.get("approved") or [])
         return True
 
-    def start(self, url, minutes=0, allow_extra="", browser="", _resume_end=None):
+    def start(self, url, minutes=0, allow_extra="", browser="", _resume_end=None, _approved=()):
         if not url:
             return
         if self.active:
@@ -570,6 +583,14 @@ class ExamGuard:
         self.browser = "chrome" if (browser or "").lower() == "chrome" else "edge"   # הנעילה עובדת ב-Edge וב-Chrome
         self.allow = build_allow(url, allow_extra)
         self.page_lock = PageLock(url, allow_extra)
+        self.page_lock.on_block = self._on_block
+        self.blocked_url = ""
+        self.approved = [str(u) for u in _approved]
+        self.site_lock = None
+        for u in self.approved:
+            self._add_site(u)
+        self.site_tab = None
+        self._goto = queue.Queue()
         self._close_tab_locks()
         self.main_tab = None
         self.end = _resume_end if _resume_end is not None else (time.time() + float(minutes) * 60 if minutes and float(minutes) > 0 else 0.0)
@@ -625,7 +646,7 @@ class ExamGuard:
         try:
             os.makedirs(self.data_dir, exist_ok=True)
             open(self.state_file, "w", encoding="utf-8").write(json.dumps(
-                {"url": self.url, "end": self.end, "allow_extra": getattr(self, "allow_extra", ""), "browser": getattr(self, "browser", "edge"), "prev": self.prev}, ensure_ascii=False))
+                {"url": self.url, "end": self.end, "allow_extra": getattr(self, "allow_extra", ""), "browser": getattr(self, "browser", "edge"), "approved": self.approved, "prev": self.prev}, ensure_ascii=False))
         except Exception:
             pass
 
@@ -783,6 +804,71 @@ class ExamGuard:
         except Exception:
             pass
 
+    # ----- אתר נוסף שהמורה אישר באמצע המבחן -----
+    def _add_site(self, url):
+        if self.site_lock is None:
+            self.site_lock = PageLock(url, getattr(self, "allow_extra", ""))
+        else:
+            self.site_lock.add_anchor(url)
+
+    def _on_block(self, url):
+        if self.site_lock and self.site_lock.allowed(url):
+            self._goto.put(url)                                      # קישור לאתר שאושר נפתח בלשונית שלו, והמבחן נשאר פתוח
+        else:
+            self.blocked_url = url
+
+    def approve_site(self, url):
+        """מתיר את הדף שהמורה אישר (ואת מה שמתחתיו; כתובת ראשית = כל האתר) ופותח אותו בלשונית נפרדת, כדי שהתשובות במבחן יישארו."""
+        if not self.active or not self.page_lock or urllib.parse.urlparse(url or "").scheme.lower() not in ("http", "https"):
+            return False
+        self._add_site(url)
+        self.blocked_url = ""
+        if url in self.approved:
+            self.approved.remove(url)
+        self.approved.append(url)
+        self._save_state()
+        self._goto.put(url)
+        return True
+
+    def show_site(self):
+        if self.active and self.approved:
+            self._goto.put(self.approved[-1])
+
+    def show_exam(self):
+        if self.active:
+            self._goto.put("exam")
+
+    def _http(self, path, method="GET"):
+        req = urllib.request.Request("http://127.0.0.1:%d%s" % (self.port, path), method=method)
+        return urllib.request.urlopen(req, timeout=1.5).read().decode("utf-8", "ignore")
+
+    def _do_goto(self, dest):
+        if not self.port:
+            return
+        ids = {t.get("id") for t in json.loads(self._http("/json/list")) if t.get("type") == "page"}
+        if dest == "exam":
+            if self.main_tab in ids:
+                self._http("/json/activate/" + self.main_tab)
+            else:                                                     # לשונית המבחן נסגרה – פותחים אותה שוב
+                self.main_tab = self._open_tab(self.url, self.page_lock)
+            return
+        if self.site_tab and self.site_tab[0] in ids:
+            if self.site_tab[1] == dest:
+                self._http("/json/activate/" + self.site_tab[0])
+                return
+            self._http("/json/close/" + self.site_tab[0])            # אתר חדש אושר – הקודם נסגר
+        self.site_tab = (self._open_tab(dest, self.site_lock), dest)
+
+    def _open_tab(self, url, lock):
+        """לשונית ריקה קודם, ורק אחרי שהנעילה מחוברת – ניווט. כך גם הפניה (redirect) של האתר עוברת דרך הנעילה."""
+        t = json.loads(self._http("/json/new?about:blank", "PUT"))
+        tl = TabLock(t.get("webSocketDebuggerUrl") or "ws://127.0.0.1:%d/devtools/page/%s" % (self.port, t["id"]), t["id"], lock)
+        self.tab_locks[t["id"]] = tl
+        tl.ready.wait(3)
+        tl.navigate(url)
+        self._http("/json/activate/" + t["id"])
+        return t["id"]
+
     # ----- בדיקת לשוניות דרך פורט הדיבוג -----
     def _check_tabs(self):
         if not self.port:
@@ -795,11 +881,11 @@ class ExamGuard:
         ids = {t.get("id") for t in tabs}
         if self.main_tab not in ids:
             self.main_tab = None
-        lock = self.page_lock
+        lock, site_id = self.page_lock, (self.site_tab or ("",))[0]
         for t in tabs:
             tid = t.get("id")
             url = t.get("url", "")
-            if self.main_tab is None and url_allowed(url, self.allow):
+            if self.main_tab is None and tid != site_id and url_allowed(url, self.allow):
                 self.main_tab = tid                                  # לשונית המבחן
             # בשניות הראשונות: הכתובת שאליה המבחן נפתח בפועל (אחרי הפניות, למשל forms.gle → docs.google.com) היא דף המבחן
             if lock and tid == self.main_tab and time.time() - self._launch_ts < 25 and url_allowed(url, self.allow) \
@@ -808,7 +894,8 @@ class ExamGuard:
             tl = self.tab_locks.get(tid)
             if lock and (tl is None or not tl.alive()):
                 ws = t.get("webSocketDebuggerUrl") or "ws://127.0.0.1:%d/devtools/page/%s" % (self.port, tid)
-                self.tab_locks[tid] = TabLock(ws, tid, lock)
+                site = self.site_lock and tid != self.main_tab and (tid == site_id or (self.site_lock.allowed(url) and not lock.allowed(url)))
+                self.tab_locks[tid] = TabLock(ws, tid, self.site_lock if site else lock)
         for tid in [k for k in self.tab_locks if k not in ids]:
             self.tab_locks.pop(tid).close()
 
@@ -820,6 +907,11 @@ class ExamGuard:
                 return url_allowed(u, self.allow)
             if u.lower().startswith("chrome-error://"):
                 return True
+            if self.site_lock:
+                if self.site_lock.allowed(u):
+                    return True
+                if t.get("id") == site_id:                           # כמו בלשונית המבחן: רשת ביטחון ברמת האתר
+                    return url_allowed(u, {registrable(h) for h, _ in self.site_lock.anchors} | self.site_lock.extra | self.site_lock.login)
             return lock.allowed(u) if lock else url_allowed(u, self.allow)   # לשונית נוספת – רק לדף המבחן / לאתרים שאושרו
         bad = [t for t in tabs if not ok(t)]
         if not bad:
@@ -831,6 +923,8 @@ class ExamGuard:
             except Exception:
                 pass
         for t in bad:
+            if t.get("url", "").lower().startswith(("http://", "https://")) and t.get("id") != site_id:
+                self._on_block(t["url"])                              # קישור שנפתח בלשונית חדשה
             try:
                 urllib.request.urlopen(base + "/json/close/" + str(t.get("id")), timeout=1.0).read()
             except Exception:
@@ -878,6 +972,11 @@ class ExamGuard:
                 self._force_foreground(self.hwnd)
         if n % 15 == 0:
             self._taskbar(False)
+        while (self.main_tab or self.site_tab) and not self._goto.empty():               # רק אחרי שלשונית המבחן זוהתה
+            try:
+                self._do_goto(self._goto.get_nowait())
+            except Exception:
+                pass
         if n % 3 == 0:
             self._check_tabs()
 
