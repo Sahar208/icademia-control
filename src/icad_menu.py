@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """icad_menu.py – אייקונים צבעוניים ותפריט נפתח מימין לשמאל.
 התפריט הרגיל של Windows מצייר אייקונים בשחור-לבן ומיישר לשמאל, ולכן יש כאן תפריט משלנו עם אותן פעולות כמו tk.Menu."""
-import os, sys
+import os, re, sys
 import tkinter as tk
 from tkinter import font as tkfont
 from icad_icons import ICONS
@@ -17,6 +17,10 @@ def split_icon(text):
     for k in _KEYS:
         if text.startswith(k): return k, text[len(k):].strip()
     return None, text
+
+def rtl(text):
+    """Windows מצייר כל כיתוב משמאל לימין, ואז '36 מסכים' יוצא 'מסכים 36'. סימני כיוון בלתי נראים מסביב מסדרים את זה."""
+    return "\u200f" + text + "\u200f" if re.search("[\u0590-\u05ff]", text) else text
 
 def icon(master, key, px):
     """תמונת האייקון בגובה px, עם רווח שקוף משמאל (הכיתוב נמצא משמאל לאייקון)."""
@@ -55,7 +59,7 @@ class IconLabel(tk.Label):
         self.config(text=text)
     def configure(self, cnf=None, **kw):
         if "text" in kw:
-            key, kw["text"] = split_icon(kw["text"])
+            key, text = split_icon(kw["text"]); kw["text"] = rtl(text)
             kw.update(image=icon(self, key, self._px) if key else "", compound=tk.RIGHT)
         return super().configure(cnf, **kw)
     config = configure
@@ -116,7 +120,7 @@ class PopMenu:
             row = tk.Frame(body, bg=bg, padx=10, pady=3); row.pack(fill=tk.X)
             ic = tk.Label(row, bg=bg, bd=0, image=icon(w, key, px) if key else "", width=0 if key else 1)
             ic.pack(side=tk.RIGHT)
-            tx = tk.Label(row, text=text, bg=bg, fg=fg, font=self.font, bd=0, anchor="e"); tx.pack(side=tk.RIGHT, padx=(0, 3))
+            tx = tk.Label(row, text=rtl(text), bg=bg, fg=fg, font=self.font, bd=0, anchor="e"); tx.pack(side=tk.RIGHT, padx=(0, 3))
             ar = tk.Label(row, text="◂" if it["menu"] else "", bg=bg, fg=fg, font=self.font, bd=0); ar.pack(side=tk.LEFT, padx=(0, 22))
             self.rows[n] = (row, ic, tx, ar)
             for el in self.rows[n]:

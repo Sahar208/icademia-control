@@ -7,7 +7,7 @@ import random
 from concurrent.futures import ThreadPoolExecutor
 import icad_core as core
 import icad_ui as ui
-from icad_menu import PopMenu, IconLabel, split_icon, icon, icon_px
+from icad_menu import PopMenu, IconLabel, split_icon, icon, icon_px, rtl
 
 def _cfg(v, d):
     return d if str(v).startswith("__ICAD_") else v
@@ -52,7 +52,7 @@ def soft_btn(parent, text, cmd, font=("Segoe UI", 9, "bold"), padx=10, pady=3):
     box = tk.Frame(parent, bg="#cbd5e1")
     key, text = split_icon(text)
     img = dict(image=icon(parent, key, icon_px(parent, font)), compound=tk.RIGHT) if key else {}
-    b = tk.Button(box, text=text, **img, disabledforeground="#94a3b8", relief="flat", bd=0, highlightthickness=0, font=font, padx=padx, pady=pady, cursor="hand2", command=cmd)
+    b = tk.Button(box, text=rtl(text), **img, disabledforeground="#94a3b8", relief="flat", bd=0, highlightthickness=0, font=font, padx=padx, pady=pady, cursor="hand2", command=cmd)
     b.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
     b.box = box
     b.bind("<Enter>", lambda e: b.config(bg=_shade(b.base, 0.95)) if str(b["state"]) != "disabled" else None)
@@ -2801,7 +2801,7 @@ def build_dashboard():
         if not ch:
             cls_info_lbl.config(text="⚠️ בחר או צור כיתה", fg=C["bad"]); join_btn.pack_forget()
         elif ch in classes_list:
-            cls_info_lbl.config(text=f"{n_on} תלמידים", fg="#475569"); join_btn.pack_forget()
+            cls_info_lbl.config(text=rtl(f"{n_on} תלמידים"), fg="#475569"); join_btn.pack_forget()
         else:
             cls_info_lbl.config(text=f"🏫 כיתה של בית הספר · {n_on} תלמידים", fg="#92400e")
             if not join_btn.winfo_ismapped(): join_btn.pack(side=tk.RIGHT, padx=2, after=cls_info_lbl)
@@ -2870,7 +2870,7 @@ def build_dashboard():
     status_lbl = tk.Label(status_bar, text="", bg=C["dark"], fg="#94a3b8", font=("Segoe UI", 8)); status_lbl.pack(side=tk.RIGHT)
     tk.Label(status_bar, text="Veyon נפרד · פורט בקרה TCP " + str(CTRL_PORT), bg=C["dark"], fg="#64748b", font=("Segoe UI", 8)).pack(side=tk.LEFT)
 
-    chat_f = tk.LabelFrame(app, text="💬 הודעות צ'אט מתלמידים", bg="#ffffff", fg="#475569", font=("Segoe UI", 8, "bold"), padx=6, pady=1)
+    chat_f = tk.LabelFrame(app, text="הודעות צ'אט מתלמידים", bg="#ffffff", fg="#475569", font=("Segoe UI", 8, "bold"), padx=6, pady=1)
     chat_f.pack(fill=tk.X, padx=8, pady=1, side=tk.BOTTOM)
     chat_lb = tk.Listbox(chat_f, height=2, font=("Segoe UI", 8), bd=0, bg="#f8fafc", highlightthickness=0); chat_lb.pack(fill=tk.X)
 
@@ -3037,7 +3037,7 @@ def build_dashboard():
 
     sg_outer = tk.LabelFrame(main_pane, bg="#ffffff", padx=4, pady=3)
     sg_head = tk.Frame(sg_outer, bg="#ffffff")
-    tk.Label(sg_head, text="🖥️ מסכי התלמידים (קליק או גרירה לסימון | דאבל-קליק להגדלה | קליק ימני לתפריט)", bg="#ffffff", fg="#334155", font=("Segoe UI", 9, "bold")).pack(side=tk.RIGHT, padx=(6, 2))
+    IconLabel(sg_head, text="🖥️ מסכי התלמידים (קליק או גרירה לסימון | דאבל-קליק להגדלה | קליק ימני לתפריט)", bg="#ffffff", fg="#334155", font=("Segoe UI", 9, "bold")).pack(side=tk.RIGHT, padx=(6, 2))
     sel_lbl = tk.Label(sg_head, text="", bg="#f1f5f9", fg="#475569", font=("Segoe UI", 9, "bold"), padx=8, pady=1); sel_lbl.pack(side=tk.RIGHT, padx=4)
     sel_clear_btn = mkbtn(sg_head, "✖ נקה סימון", "#f1f5f9", "#475569", lambda: _clear_checks(), font=("Segoe UI", 8, "bold"), padx=6, pady=0)
     sg_outer.config(labelwidget=sg_head)
@@ -3230,7 +3230,7 @@ def build_dashboard():
             sn, cp, tx = incoming_chats.get()
             chat_lb.insert(0, f"[{time.strftime('%H:%M:%S')}] {sn} ({cp}): {tx}")
         vis = get_vis()
-        view_count_lbl.config(text=f"({len(vis)} מתוך {len(active_students)})")
+        view_count_lbl.config(text=rtl(f"({len(vis)} מתוך {len(active_students)})"))
         saved = tr.selection()
         ex = set(tr.get_children())
         for o in (ex - set(vis.keys())): tr.delete(o); row_look.pop(o, None); row_tag.pop(o, None)
@@ -3248,6 +3248,7 @@ def build_dashboard():
             elif inf.get("is_locked"): state_s = "🔒 נעול"
             elif inf.get("exam_mode"): state_s = "🛡️ מבחן"
             else: state_s = "🟢 פתוח"
+            state_s = state_s.replace("\ufe0f", "")        # Windows מצייר את הסימן הנלווה כרווח ריק
             vals = (f"{inf.get('student_name') or c}{lk_s}{hlp_s}", c, inf.get("lan_ip", ""), f"{net_ic} {net_v}", f"🔋 {bat_v}%", ",".join(inf.get("classes", [])), inf.get("active_window", ""), state_s)
             if is_hlp: row_tag[c] = "help_row"
             elif not is_on or c not in lic_set or student_issue(c, inf): row_tag[c] = "off_row"
@@ -3328,10 +3329,12 @@ def build_dashboard():
                 if inf.get("is_locked"):
                     cvs.create_rectangle(0, 0, card_w, card_h, fill="#0f172a", stipple="gray50", outline="")
                     cvs.create_rectangle(0, card_h-20, card_w, card_h, fill=C["locked"], outline="")
-                    cvs.create_text(card_w//2, card_h-10, text="🔒 נעול", fill="#ffffff", font=("Segoe UI", 8, "bold"))
+                    cvs.create_text(card_w//2, card_h-10, text="נעול", fill="#ffffff", font=("Segoe UI", 8, "bold"))
+                    cvs.create_image(card_w//2 + 28, card_h-10, image=icon(app, "🔒", 14))
                 elif inf.get("exam_mode"):
                     cvs.create_rectangle(0, card_h-20, card_w, card_h, fill="#7e22ce", outline="")
-                    cvs.create_text(card_w//2, card_h-10, text="🛡️ מצב מבחן", fill="#ffffff", font=("Segoe UI", 8, "bold"))
+                    cvs.create_text(card_w//2, card_h-10, text="מצב מבחן", fill="#ffffff", font=("Segoe UI", 8, "bold"))
+                    cvs.create_image(card_w//2 + 42, card_h-10, image=icon(app, "🛡️", 14))
                 if not has_seat:
                     cvs.create_rectangle(0, 0, card_w, card_h, fill="#0f172a", stipple="gray50", outline="")
                     cvs.create_text(card_w//2, card_h//2, text="⛔ אין מושב ברישיון", fill="#fecaca", font=("Segoe UI", 10, "bold"))

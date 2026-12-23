@@ -51,7 +51,7 @@ def mid(w): return w.winfo_rootx() + w.winfo_width() // 2, w.winfo_rooty() + w.w
 def walk(w):
     yield w
     for c in w.winfo_children(): yield from walk(c)
-def button(text): return next(b for b in walk(app) if isinstance(b, tk.Button) and b.cget("text") == text)
+def button(text): return next(b for b in walk(app) if isinstance(b, tk.Button) and b.cget("text").strip("\u200f") == text)
 def labels(menu): return [i["label"] for i in menu.items if i]
 def row(menu, part): return menu.rows[next(n for n, i in enumerate(menu.items) if i and part in i["label"])][2]
 def colorful(w):
@@ -84,7 +84,7 @@ try:
     ck("cloud chip is not red between polls", any("תקין" in t for t in chips), chips)
 
     def card(name):
-        return next(w for w in walk(app) if isinstance(w, tk.Label) and w.winfo_ismapped() and str(w.cget("text")).endswith(name) and w.winfo_class() == "Label")
+        return next(w for w in walk(app) if isinstance(w, tk.Label) and w.winfo_ismapped() and str(w.cget("text")).strip("\u200f").endswith(name) and w.winfo_class() == "Label")
     opened = []
     PM = sys.modules["icad_menu"].PopMenu
     orig = PM.tk_popup
@@ -115,9 +115,9 @@ try:
     ck("lock goes to that student", sent == [("LOCK", ["PC-05"])], sent)
 
     checked = set(G["checked_computers"])
-    click(*mid(card("תלמיד 7")), right=True); click(*mid(card("תלמיד 12")))
+    click(*mid(card("תלמיד 7")), right=True); click(*mid(card("תלמיד 5")))
     ck("click outside only closes", not m.win and set(G["checked_computers"]) == checked, (bool(m.win), checked, G["checked_computers"]))
-    click(*mid(card("תלמיד 12"))); ck("next click works normally", "PC-12" in G["checked_computers"])
+    click(*mid(card("תלמיד 5"))); ck("next click works normally", "PC-05" in G["checked_computers"])
     click(*mid(card("תלמיד 7")), right=True); m.win.event_generate("<Key>", keysym="Escape"); pump(.3)
     ck("Escape closes", not m.win)
 
