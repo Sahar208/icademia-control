@@ -119,6 +119,8 @@ def scenario():
     ck("approved link opened in its own tab", wait(lambda: g.site_tab and visible(g.site_tab[0]) and len(tabs()) == 2, 8), [t["url"] for t in tabs()]); dbg("site just opened"); time.sleep(1); shot("4-site"); dbg("site after 1s")
     p = pill_btn("למבחן"); ck("back button is shown", p)
     if p: click(*p)
+    for i in range(5): time.sleep(.3); print("DBG back", p, "left_site", g._left_site, "queue", g._goto.qsize(), "exam", ev(M, "document.visibilityState+' '+document.hasFocus()"), "site", ev(g.site_tab[0], "document.visibilityState+' '+document.hasFocus()"), flush=True)
+    shot("4b-after-back")
     ck("real click on the back button returns to the exam", wait(lambda: visible(M), 5))
     ck("answers kept", ev(M, "document.getElementById('a').value") == "ANSWER")
     dbg("back in exam"); time.sleep(3); dbg("3s later")
