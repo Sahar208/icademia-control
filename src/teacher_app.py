@@ -1840,7 +1840,7 @@ def ask_exam(targets):
     if not targets:
         messagebox.showinfo("מבחן", "אין תלמידים מורשים/נבחרים."); return
     pref = _load_json(EXAM_PREF_FILE, {})
-    w = tk.Toplevel(app); w.title("🛡️ נעילה למבחן הרמטי"); w.geometry("560x490"); w.configure(bg=C["panel"]); w.grab_set()
+    w = tk.Toplevel(app); w.title("🛡️ נעילה למבחן הרמטי"); w.geometry("560x590"); w.configure(bg=C["panel"]); w.grab_set()
     tk.Label(w, text=f"🛡️ מבחן הרמטי · {len(targets)} מחשבים", bg=C["panel"], fg=C["exam"], font=("Segoe UI", 14, "bold")).pack(pady=(14, 6))
     tk.Label(w, text="כתובת המבחן:", bg=C["panel"], fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20)
     uf = tk.Frame(w, bg=C["panel"]); uf.pack(fill=tk.X, padx=20, pady=3)
@@ -1852,8 +1852,13 @@ def ask_exam(targets):
     me = tk.Spinbox(w, from_=0, to=600, width=8, font=("Segoe UI", 11)); me.delete(0, tk.END); me.insert(0, str(pref.get("minutes", 90))); me.pack(anchor="e", padx=20, pady=3)
     tk.Label(w, text="אתרים נוספים מותרים (אופציונלי, בפסיק). ריק = נעילה מלאה על דף המבחן בלבד:", bg=C["panel"], fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20, pady=(8, 0))
     ae = tk.Entry(w, font=("Segoe UI", 11), relief="solid", bd=1, justify="left"); ae.insert(0, pref.get("allow", "")); ae.pack(fill=tk.X, padx=20, pady=3)
+    tk.Label(w, text="קישורים שמוטמעים בדף המבחן:", bg=C["panel"], fg="#475569", font=("Segoe UI", 10, "bold")).pack(anchor="e", padx=20, pady=(8, 0))
+    links_var = tk.IntVar(w, value=0)                  # תמיד מתחיל בחסום, כדי שבחירה ממבחן קודם לא תישאר בטעות
+    lf_ = tk.Frame(w, bg=C["panel"]); lf_.pack(anchor="e", padx=20)
+    for v_, t_ in ((0, "🔒 חסומים"), (1, "🔗 מותרים (נפתחים בנפרד, המבחן נשאר פתוח)")):
+        tk.Radiobutton(lf_, text=t_, variable=links_var, value=v_, bg=C["panel"], activebackground=C["panel"], font=("Segoe UI", 10), cursor="hand2").pack(side=tk.RIGHT, padx=(10, 0))
     bf_, get_browser = browser_picker(w, BROWSERS_EXAM, pref.get("browser", ""), C["panel"]); bf_.pack(anchor="e", padx=20, pady=(8, 0))
-    tk.Label(w, text="במהלך המבחן: אין מעבר בין חלונות (Win / Alt+Tab / Alt+F4 חסומים), מנהל המשימות כבוי,\nהתלמיד נעול על דף המבחן: קישורים לדפים אחרים (גם באותו אתר) לא נפתחים,\nלשוניות נוספות נסגרות מיד, והחלון תמיד בחזית. הנעילה שורדת הפעלה מחדש של המחשב.\nתלמיד יכול לבקש אתר נוסף, והוא נפתח רק אם תאשר. לשחרור: '❌ צא ממבחן'.",
+    tk.Label(w, text="במהלך המבחן: אין מעבר בין חלונות (Win / Alt+Tab / Alt+F4 חסומים), מנהל המשימות כבוי,\nהתלמיד נעול על דף המבחן. אם הקישורים מותרים, נפתח הדף שהקישור מוביל אליו,\nבלי מעבר לאתרים אחרים (קישור לדף הבית פותח את כל האתר). החלון תמיד בחזית. הנעילה שורדת הפעלה מחדש של המחשב.\nתלמיד יכול לבקש אתר נוסף, והוא נפתח רק אם תאשר. לשחרור: '❌ צא ממבחן'.",
              bg=C["panel"], fg=C["mute"], font=("Segoe UI", 9), justify="right", wraplength=510).pack(padx=20, pady=10)
     def _go():
         u = ui.clean_url(ue.get())
@@ -1864,7 +1869,7 @@ def ask_exam(targets):
         al = ae.get().strip()
         try: open(EXAM_PREF_FILE, "w", encoding="utf-8").write(json.dumps({"url": u, "minutes": mins, "allow": al, "browser": get_browser()}, ensure_ascii=False))
         except Exception: pass
-        broadcast_cmd({"command": "START_EXAM", "url": u, "minutes": mins, "allow": al, "browser": get_browser(), "targets": list(targets)})
+        broadcast_cmd({"command": "START_EXAM", "url": u, "minutes": mins, "allow": al, "links": bool(links_var.get()), "browser": get_browser(), "targets": list(targets)})
         w.destroy()
     mkbtn(w, "🚀 התחל מבחן", C["exam"], "white", _go, font=("Segoe UI", 12, "bold"), padx=30, pady=7).pack(pady=6)
 

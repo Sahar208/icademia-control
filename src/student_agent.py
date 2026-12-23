@@ -308,6 +308,7 @@ def _exam_ended(reason):
     send_instant_status_ping()
 
 exam_guard = ExamGuard(DATA_DIR, on_end=_exam_ended)
+exam_guard.on_site = lambda: cmd_queue.put(("UPDATE_PILL", None))
 
 udp_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 try: udp_tx.bind(("0.0.0.0", 0))       # פורט קבוע לחבילה הזו – המורה עונה אליו, וחומת האש מעבירה תשובה לחבילה שיצאה מאיתנו
@@ -450,10 +451,10 @@ def send_to_teacher(payload, urgent=True):
 def send_instant_status_ping():
     send_to_teacher(build_status_dict(include_thumb=False), urgent=True)
 
-def start_strict_exam(url, minutes=90, allow_extra="", browser=""):
+def start_strict_exam(url, minutes=90, allow_extra="", browser="", allow_links=False):
     if not is_license_valid(): return
     exam_req.clear()
-    exam_guard.start(url, minutes, allow_extra, browser)
+    exam_guard.start(url, minutes, allow_extra, browser, allow_links=allow_links)
     update_pill()
 
 def stop_strict_exam():
@@ -924,7 +925,7 @@ def handle_incoming(raw_str, sender_ip=None):
     elif cmd == "START_EXAM" and payload.get("url"):
         try: mins = int(payload.get("minutes", 90))
         except Exception: mins = 90
-        cmd_queue.put(("START_EXAM", (payload.get("url"), mins, str(payload.get("allow", "")), str(payload.get("browser", "")))))
+        cmd_queue.put(("START_EXAM", (payload.get("url"), mins, str(payload.get("allow", "")), str(payload.get("browser", "")), payload.get("links") is True)))
     elif cmd == "EXIT_EXAM": cmd_queue.put(("EXIT_EXAM", None))
     elif cmd in ("EXAM_SITE_OK", "EXAM_SITE_DENY"): cmd_queue.put((cmd, str(payload.get("req_id", ""))))
     elif cmd == "TEACHER_MSG" and payload.get("text"): cmd_queue.put(("ADMIN_MSG", str(payload.get("text"))[:520]) if payload.get("from_admin") else ("TEACHER_MSG", payload.get("text")))
@@ -1221,7 +1222,7 @@ def exam_buttons():
     if pill is None or not exam_guard.active: return
     items = [("⏳ בטל בקשת אתר", "#dc2626", site_btn_click) if exam_req else ("🌐 בקש אתר", "#7e22ce", site_btn_click)]
     if exam_guard.approved:
-        items += [("↩ למבחן", "#059669", exam_guard.show_exam), ("לאתר שאושר", "#0369a1", exam_guard.show_site)]
+        items += [("↩ למבחן", "#059669", exam_guard.show_exam), ("לאתר", "#0369a1", exam_guard.show_site)]
     for t, bg, fn in items:
         b = tk.Button(pill, text=t, bg=bg, fg="white", font=("Segoe UI", 9, "bold"), bd=0, padx=8, pady=3, cursor="hand2", command=fn)
         b.pack(side=tk.LEFT, padx=2); exam_btns.append(b)
