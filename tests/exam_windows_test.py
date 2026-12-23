@@ -88,6 +88,10 @@ def pill_btn(text):
             if text in b["text"] and b.winfo_viewable(): return b.winfo_rootx() + b.winfo_width() // 2, b.winfo_rooty() + b.winfo_height() // 2
     return gui(f)
 def visible(tid): return ev(tid, "document.visibilityState") == "visible"
+def dbg(name):
+    """החלונות והלשוניות כרגע – לאבחון."""
+    ws = [(h, g._cls(h), g._exe(g._pid(h)), g._big(h), bool(U.IsIconic(h))) for h in g._enum() if g._cls(h) == "Chrome_WidgetWin_1"]
+    print("DBG", name, "hwnd", g.hwnd, "windows", ws, "tabs", [(t["id"][:4], t["url"]) for t in tabs()], "main", str(g.main_tab)[:4], "site", g.site_tab, "relaunch", g._relaunches, flush=True)
 def req(): return G["build_status_dict"](False)["exam_req"]
 
 def scenario():
@@ -112,13 +116,14 @@ def scenario():
     time.sleep(1); print("dialog:", ev(M, "(document.getElementById('icad-ask')||{}).innerText"), "| blocked_url", g.blocked_url, "| binding", ev(M, "typeof window.icadAsk"), "| tab lock alive", g.tab_locks[M].alive(), "| on_ask", bool(g.on_ask), flush=True)
     ck("request reached the student report", wait(lambda: req().get("url") == "http://127.0.0.2:8099/word", 5), req()); shot("3-asked")
     teacher(command="EXAM_SITE_OK", req_ids=[req().get("id"), "other"])
-    ck("approved link opened in its own tab", wait(lambda: g.site_tab and visible(g.site_tab[0]) and len(tabs()) == 2, 8), [t["url"] for t in tabs()]); time.sleep(1); shot("4-site")
+    ck("approved link opened in its own tab", wait(lambda: g.site_tab and visible(g.site_tab[0]) and len(tabs()) == 2, 8), [t["url"] for t in tabs()]); dbg("site just opened"); time.sleep(1); shot("4-site"); dbg("site after 1s")
     p = pill_btn("למבחן"); ck("back button is shown", p)
     if p: click(*p)
     ck("real click on the back button returns to the exam", wait(lambda: visible(M), 5))
     ck("answers kept", ev(M, "document.getElementById('a').value") == "ANSWER")
-    time.sleep(3)
+    dbg("back in exam"); time.sleep(3); dbg("3s later")
     click_el(M, "#blank")
+    for i in range(6): dbg("after new-tab click"); time.sleep(.25)
     ck("new-tab link: message in the exam page", wait(lambda: visible(M) and len(tabs()) == 2 and ev(M, "!!document.querySelector('#icad-ask-yes')"), 8), [t["url"] for t in tabs()]); shot("5-new-tab-link")
     click_el(M, "#icad-ask-yes"); wait(lambda: req(), 5)
     teacher(command="EXAM_SITE_DENY", req_id=req().get("id"))
