@@ -1165,3 +1165,46 @@ def admin_cmd_ok(p, seen, sym):
     if len(seen) > 2000: seen.clear()
     seen.add(i)
     return True
+
+# =====================================================================
+# 12. מצב הנעילה אצל המורה: מחשב שעלה מחדש והתחבר מקבל בתשובה אם הוא אמור להיות נעול או משוחרר
+# =====================================================================
+LOCK_SLACK = 3.0               # שניות: הפרשי זמן קטנים בין הודעות לא נחשבים שינוי
+
+class LockBook:
+    """מחשב -> (נעול?, מתי נקבע). הזמנים לפי השעון של המחשב הזה בלבד; ברשת עובר "לפני כמה שניות",
+    כך ששעון לא מכוון אצל תלמיד או מורה אחרת לא משנה."""
+    KEEP = 8 * 3600            # יום לימודים: נעילה מאתמול לא חוזרת
+
+    def __init__(self):
+        self.want = {}
+        self._lock = threading.Lock()
+
+    def note(self, payload):
+        """פקודת נעילה/שחרור שנשלחה (ממני, ממורה אחרת ברשת או מהאדמין)."""
+        on = {"LOCK": True, "UNLOCK": False}.get(payload.get("command"))
+        if on is None: return
+        tg, now = payload.get("targets"), time.time()
+        with self._lock:
+            if not isinstance(tg, list) or "ALL" in tg:
+                self.want.clear(); tg = ["ALL"]
+            for c in tg: self.want[str(c)] = (on, now)
+
+    def _get(self, comp, now):
+        w = max((self.want[k] for k in (comp, "ALL") if k in self.want), key=lambda x: x[1], default=None)
+        return w if w and now - w[1] < self.KEEP else None
+
+    def seen(self, comp, tel):
+        """דיווח טרי של תלמיד: נעילה שלא הכרתי (התוכנה שלי נפתחה מחדש), או שחרור אצלו (קוד SOS, מורה אחרת)."""
+        now = time.time()
+        try: ago = float(tel["lock_ago"])
+        except Exception: return                       # סוכן ישן
+        with self._lock:
+            w = self._get(comp, now)
+            if tel.get("is_locked") != (w[0] if w else False) and (w is None or now - ago > w[1] + LOCK_SLACK):
+                self.want[comp] = (bool(tel.get("is_locked")), now - ago)
+
+    def state(self, comp):
+        now = time.time()
+        with self._lock: w = self._get(comp, now)
+        return {"on": w[0], "age": round(now - w[1], 1)} if w else None

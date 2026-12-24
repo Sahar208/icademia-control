@@ -802,8 +802,11 @@ def _stale_power(p, now):
     try: return p.get("command") in POWER_CMDS and now - float(p.get("ts") or 0) > POWER_CMD_SECS
     except Exception: return True
 
+lock_book = core.LockBook()      # מי נעול ומי שוחרר – תלמיד שהמחשב שלו עלה מחדש מקבל את זה בתשובה
+
 def _remember_cmd(payload):
     now = time.time()
+    lock_book.note(payload)
     with recent_cmds_lock:
         recent_cmds.append((now, payload))
         while recent_cmds and (now - recent_cmds[0][0] > RECENT_CMD_SECS or len(recent_cmds) > 80): recent_cmds.pop(0)
@@ -858,7 +861,10 @@ def reply_for_student(data):
         if isinstance(tg, list) and comp not in tg and "ALL" not in tg: continue
         mine.append(p)
     peers = live_peer_teachers()
+    ls = lock_book.state(comp)
+    ls = {"lock_state": dict(ls, sym=str(SCHOOL_SYMBOL))} if ls else {}
     if not mine:
+        top.update(ls)
         top["teachers"] = [MY_TEACHER_IP] + peers      # גם לבד: כך תלמיד שעוד לא מכיר אותי לומד את הכתובת שלי
         top["tnow"] = time.time()          # השעון שלי – התלמיד מחשב ממנו הפרש שעונים
         return json.dumps(top, ensure_ascii=False)
@@ -867,6 +873,7 @@ def reply_for_student(data):
     named = [p for p in mine if isinstance(p.get("targets"), list) and comp in p.get("targets")]
     top = dict(named[-1] if named else mine[-1])
     if len(mine) > 1: top["more"] = mine
+    top.update(ls)
     top["teachers"] = [MY_TEACHER_IP] + peers      # התלמיד לומד את כל המורות בכיתה ומדווח לכולן
     top["tnow"] = time.time()
     return json.dumps(top, ensure_ascii=False)
@@ -1523,6 +1530,7 @@ def handle_incoming(raw_str, sender_ip=None):
         if sender_ip or via_peer:                    # ברשת המקומית: הדיווח טרי – אפשר לבדוק שעון ופקודות שהגיעו
             try: diag["skew"] = float(payload.get("ts")) - time.time()
             except Exception: pass
+            lock_book.seen(comp, payload)
             if isinstance(payload.get("rx"), list): diag["rx"] = [str(x) for x in payload["rx"]][-8:]; diag["rx_seen"] = time.time()
         active_students[comp] = {
             "version": payload.get("version", "0"), "classes": apply_pending_cls(comp, payload.get("classes", [])),
