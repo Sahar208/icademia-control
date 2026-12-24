@@ -55,15 +55,17 @@ foreach($k in $runKeys){ if(Test-Path $k){ $p = Get-ItemProperty $k; foreach($n 
 
 ## Undo restrictions (uninstall.bat)
 
-While a student screen is locked or in an exam the agent turns off Task Manager, the Run window and shut down / restart, and keeps the original values in `HKCU\Software\iCademiA`. After a reinstall the agent restores them by itself on start; uninstall.bat does it with this script.
+While a student screen is locked or in an exam the agent hides the taskbar, turns off Task Manager, the Run window and shut down / restart, and keeps the original values in `HKCU\Software\iCademiA`. After a reinstall the agent restores them by itself on start; uninstall.bat does it with this script.
 
 ```powershell
 $ErrorActionPreference='SilentlyContinue'
 # give back the Windows settings the agent changed while the screen was locked or in an exam
+$found = $false
 foreach($h in Get-ChildItem Registry::HKEY_USERS){
   $hive = 'Registry::' + $h.Name
   $bk = (Get-ItemProperty "$hive\Software\iCademiA").PolicyBackup
   if(-not $bk){ continue }
+  $found = $true
   foreach($e in (ConvertFrom-Json $bk).PSObject.Properties){
     $i = $e.Name.LastIndexOf('|')
     $key = $hive + '\' + $e.Name.Substring(0, $i)
@@ -72,4 +74,6 @@ foreach($h in Get-ChildItem Registry::HKEY_USERS){
   }
   Remove-Item "$hive\Software\iCademiA" -Recurse -Force
 }
+# the taskbar was hidden too; Windows starts explorer again by itself, with the taskbar
+if($found){ Stop-Process -Name explorer -Force }
 ```
