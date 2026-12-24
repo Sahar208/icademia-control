@@ -38,6 +38,7 @@ jobs:
         with:
           python-version: "3.11"
       - run: python -m pip install --quiet pillow
+      - run: python tests/lock_book_test.py
       - run: python tests/lock_windows_test.py
         timeout-minutes: 6
 

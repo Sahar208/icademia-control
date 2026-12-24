@@ -72,6 +72,15 @@ try:
     for i in range(1, 13):
         G["active_students"][f"PC-{i:02}"] = dict(version="29", classes=["ח1"], net_type="קווי", lan_ip=f"10.0.0.{i + 10}", student_name=f"תלמיד {i}",
             help_requested=(i == 4), last_seen=time.time() + 9999, battery=100, is_locked=(i == 2), exam_mode=(i == 3), active_window="שולחן עבודה")
+    # תלמיד שעלה מחדש מקבל בתשובת המורה את מצב הנעילה שלו
+    import json
+    ask = lambda c: json.loads(G["reply_for_student"](json.dumps({"computer": c}))).get("lock_state")
+    ck("student never locked: no lock state", ask("PC-05") is None, ask("PC-05"))
+    G["_remember_cmd"]({"command": "LOCK", "targets": ["PC-05"], "ts": time.time()})
+    ck("locked student is told to lock", (ask("PC-05") or {}).get("on") is True and ask("PC-06") is None, ask("PC-05"))
+    G["recent_cmds"].clear(); ck("also after the command itself expired", (ask("PC-05") or {}).get("on") is True)
+    G["_remember_cmd"]({"command": "UNLOCK", "targets": ["PC-05"], "ts": time.time()})
+    ck("released student is told to open", (ask("PC-05") or {}).get("on") is False, ask("PC-05")); G["recent_cmds"].clear()
     for w in app.winfo_children(): w.destroy()
     app.state("normal"); app.geometry("1000x700+0+0" if app.winfo_screenwidth() < 1300 else "1300x700+0+0"); app.deiconify(); app.lift()
     app.attributes("-topmost", True); G["build_dashboard"](); pump(2)
