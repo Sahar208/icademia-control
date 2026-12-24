@@ -6,7 +6,7 @@ import random
 from concurrent.futures import ThreadPoolExecutor
 import icad_core as core
 import icad_ui as ui
-from icad_exam import ExamGuard, KeyHook, Policies, save_json, lock_key_blocked, open_url_in, page_key
+from icad_exam import ExamGuard, KeyHook, LockGuard, Policies, save_json, set_taskbar, lock_key_blocked, open_url_in, page_key
 
 def _cfg(v, d):
     return d if str(v).startswith("__ICAD_") else v
@@ -309,6 +309,7 @@ def _exam_ended(reason):
     send_instant_status_ping()
 
 policies = Policies()
+lock_guard = LockGuard()
 exam_guard = ExamGuard(DATA_DIR, on_end=_exam_ended, policies=policies)
 exam_guard.on_ask = lambda u: cmd_queue.put(("ASK_SITE", u))        # "בקש מהמורה" בתוך דף המבחן
 exam_guard.on_site = lambda: cmd_queue.put(("UPDATE_PILL", None))
@@ -541,12 +542,17 @@ def show_lock(since=None):
     lock_help_btn.pack(pady=10)
     refresh_lock_help()
     policies.acquire("lock")               # אחרי שהמסך כבר מכוסה
+    try:
+        overlay_lock.update_idletasks()
+        lock_guard.start(int(overlay_lock.wm_frame(), 16))
+    except Exception: pass
 
 def hide_lock():
     global overlay_lock
     try: os.remove(LOCK_FILE)
     except Exception: pass
     policies.release("lock")
+    lock_guard.stop()
     if overlay_lock is not None:
         try: overlay_lock.destroy()
         except Exception: pass
@@ -1344,7 +1350,7 @@ except Exception: pass
 try: resume_lock()
 except Exception: pass
 if overlay_lock is None and not exam_guard.active:
-    try: policies.release()                # הגבלות שנשארו מכיבוי או מהתקנה באמצע נעילה / מבחן
+    try: policies.release(); set_taskbar(True)     # הגבלות שנשארו מכיבוי או מהתקנה באמצע נעילה / מבחן
     except Exception: pass
 root.after(150, process_gui)
 root.mainloop()

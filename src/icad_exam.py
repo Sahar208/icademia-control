@@ -638,6 +638,85 @@ def _free_port():
 # ---------------------------------------------------------------------
 #  ExamGuard
 # ---------------------------------------------------------------------
+def set_taskbar(visible):
+    """מסתיר/מציג את סרגל המשימות בכל המסכים."""
+    if not IS_WIN:
+        return
+    def cb(h, l):
+        buf = ctypes.create_unicode_buffer(64)
+        U.GetClassNameW(h, buf, 64)
+        if buf.value in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd") and bool(U.IsWindowVisible(h)) != visible:
+            U.ShowWindow(h, 5 if visible else 0)
+        return True
+    try:
+        U.EnumWindows(WNDENUMPROC(cb), 0)
+    except Exception:
+        pass
+
+def force_foreground(h):
+    try:
+        if U.IsIconic(h):
+            U.ShowWindow(h, 9)
+        fg = U.GetForegroundWindow()
+        cur = K.GetCurrentThreadId()
+        fg_tid = U.GetWindowThreadProcessId(fg, None) if fg else 0
+        attach = bool(fg_tid) and fg_tid != cur
+        if attach:
+            U.AttachThreadInput(cur, fg_tid, True)
+        try:
+            U.SetWindowPos(h, ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)   # TOPMOST|NOSIZE|NOMOVE|SHOWWINDOW
+            U.BringWindowToTop(h)
+            U.SetForegroundWindow(h)
+        finally:
+            if attach:
+                U.AttachThreadInput(cur, fg_tid, False)
+    except Exception:
+        pass
+
+class LockGuard:
+    """שומר על מסך 'החשך'. תצוגת המשימות (גם מהחלקה של כמה אצבעות במשטח המגע, שחסימת מקשים לא רואה) ותפריט התחל
+    נפתחים מעל כל חלון ומביאים איתם את סרגל המשימות. לכן הסרגל מוסתר, וכל חלון אחר שקיבל את הפוקוס מאבד אותו מיד."""
+    def __init__(self):
+        self._stop = None
+
+    def start(self, hwnd):
+        self.stop()
+        if IS_WIN:
+            self._stop = threading.Event()
+            threading.Thread(target=self._loop, args=(hwnd, self._stop), daemon=True).start()
+
+    def stop(self):
+        if self._stop is not None:
+            self._stop.set()
+            self._stop = None
+            set_taskbar(True)
+
+    def _loop(self, hwnd, stop):
+        n = lost = 0
+        while not stop.is_set():
+            try:
+                if n % 10 == 0:
+                    set_taskbar(False)
+                fg = U.GetForegroundWindow()
+                pid = wt.DWORD(0)
+                if fg:
+                    U.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+                if fg and pid.value != os.getpid():
+                    set_taskbar(False)
+                    lost += 1
+                    if lost % 3 == 0:                                # לא נסגר מהחלפת פוקוס – גם Esc
+                        U.keybd_event(0x1B, 0, 0, 0)
+                        U.keybd_event(0x1B, 0, 2, 0)
+                    force_foreground(hwnd)
+                else:
+                    lost = 0
+            except Exception:
+                pass
+            n += 1
+            stop.wait(0.08)
+        if self._stop is None:                                       # נעצר באמצע סיבוב: לא להשאיר את הסרגל מוסתר
+            set_taskbar(True)
+
 class Policies:
     """הגבלות Windows בזמן נעילה או מבחן. משותף לשניהם: מוסרות רק כשאף אחד מהם לא פעיל.
     הערכים המקוריים נשמרים ברישום של אותו משתמש, כך שגם אחרי כיבוי, קריסה או התקנה מחדש אפשר לשחזר."""
@@ -819,7 +898,7 @@ class ExamGuard:
         self._save_state()
         self.active = True
         if IS_WIN:
-            self._taskbar(False)
+            set_taskbar(False)
             for exe in ("msedge.exe", "chrome.exe"):
                 subprocess.run(["taskkill", "/f", "/im", exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WIN)
             time.sleep(0.4)
@@ -840,7 +919,7 @@ class ExamGuard:
         if IS_WIN:
             self.hook.stop()
             self.policies.release("exam")
-            self._taskbar(True)
+            set_taskbar(True)
             for exe in (("msedge.exe", "chrome.exe") if getattr(self, "browser", "edge") == "chrome" else ("msedge.exe",)):
                 subprocess.run(["taskkill", "/f", "/im", exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WIN)
             for h in self.minimized:
@@ -873,15 +952,6 @@ class ExamGuard:
             pass
 
     # ----- חלונות -----
-    def _taskbar(self, visible):
-        try:
-            for c in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
-                h = U.FindWindowW(c, None)
-                if h:
-                    U.ShowWindow(h, 5 if visible else 0)
-        except Exception:
-            pass
-
     def _cls(self, h):
         buf = ctypes.create_unicode_buffer(128)
         U.GetClassNameW(h, buf, 128)
@@ -974,26 +1044,6 @@ class ExamGuard:
 
     def _is_browser_big(self, h):
         return self._cls(h) == "Chrome_WidgetWin_1" and self._exe(self._pid(h)) in BROWSER_EXES and self._big(h)
-
-    def _force_foreground(self, h):
-        try:
-            if U.IsIconic(h):
-                U.ShowWindow(h, 9)
-            fg = U.GetForegroundWindow()
-            cur = K.GetCurrentThreadId()
-            fg_tid = U.GetWindowThreadProcessId(fg, None) if fg else 0
-            attach = bool(fg_tid) and fg_tid != cur
-            if attach:
-                U.AttachThreadInput(cur, fg_tid, True)
-            try:
-                U.SetWindowPos(h, ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)   # TOPMOST|NOSIZE|NOMOVE|SHOWWINDOW
-                U.BringWindowToTop(h)
-                U.SetForegroundWindow(h)
-            finally:
-                if attach:
-                    U.AttachThreadInput(cur, fg_tid, False)
-        except Exception:
-            pass
 
     # ----- אתר נוסף שהמורה אישר באמצע המבחן -----
     def _add_site(self, url):
@@ -1225,9 +1275,9 @@ class ExamGuard:
         if self.hwnd:
             fg = U.GetForegroundWindow()
             if fg != self.hwnd and not (fg and self._pid(fg) == self.own_pid):
-                self._force_foreground(self.hwnd)
+                force_foreground(self.hwnd)
         if n % 15 == 0:
-            self._taskbar(False)
+            set_taskbar(False)
         while (self.main_tab or self.site_tab) and not self._goto.empty():               # רק אחרי שלשונית המבחן זוהתה
             dest = self._goto.get_nowait()
             for _ in range(3):                                       # הדפדפן עמוס לרגע – מנסים שוב, שלא תלך לאיבוד לחיצה
