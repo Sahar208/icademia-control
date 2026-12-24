@@ -1,6 +1,6 @@
 # Installers
 
-`install_silent.bat` and `install_teacher.bat` run an embedded PowerShell script (`-EncodedCommand`, UTF-16LE base64) so quoting survives cmd. Readable copies are below. To change one, edit it here, then re-encode:
+`install_silent.bat`, `install_teacher.bat` and `uninstall.bat` run an embedded PowerShell script (`-EncodedCommand`, UTF-16LE base64) so quoting survives cmd. Readable copies are below. To change one, edit it here, then re-encode:
 
 ```
 python3 -c "import sys,base64;print(base64.b64encode(open(sys.argv[1]).read().encode('utf-16-le')).decode())" script.ps1
@@ -51,4 +51,25 @@ for($i=0; $i -lt 20; $i++){
 $runKeys = @('HKLM:\Software\Microsoft\Windows\CurrentVersion\Run','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run')
 foreach($h in Get-ChildItem Registry::HKEY_USERS){ $runKeys += ('Registry::' + $h.Name + '\Software\Microsoft\Windows\CurrentVersion\Run') }
 foreach($k in $runKeys){ if(Test-Path $k){ $p = Get-ItemProperty $k; foreach($n in $p.PSObject.Properties.Name){ if($n -match 'iCademiaTeacher|TeacherApp'){ Remove-ItemProperty -Path $k -Name $n } } } }
+```
+
+## Undo restrictions (uninstall.bat)
+
+While a student screen is locked or in an exam the agent turns off Task Manager, the Run window and shut down / restart, and keeps the original values in `HKCU\Software\iCademiA`. After a reinstall the agent restores them by itself on start; uninstall.bat does it with this script.
+
+```powershell
+$ErrorActionPreference='SilentlyContinue'
+# give back the Windows settings the agent changed while the screen was locked or in an exam
+foreach($h in Get-ChildItem Registry::HKEY_USERS){
+  $hive = 'Registry::' + $h.Name
+  $bk = (Get-ItemProperty "$hive\Software\iCademiA").PolicyBackup
+  if(-not $bk){ continue }
+  foreach($e in (ConvertFrom-Json $bk).PSObject.Properties){
+    $i = $e.Name.LastIndexOf('|')
+    $key = $hive + '\' + $e.Name.Substring(0, $i)
+    $name = $e.Name.Substring($i + 1)
+    if($null -eq $e.Value){ Remove-ItemProperty -Path $key -Name $name } else { Set-ItemProperty -Path $key -Name $name -Value $e.Value }
+  }
+  Remove-Item "$hive\Software\iCademiA" -Recurse -Force
+}
 ```

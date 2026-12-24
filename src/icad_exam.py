@@ -457,6 +457,7 @@ if IS_WIN:
     U.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
     U.PostThreadMessageW.argtypes = [wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM]
     U.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    U.SendMessageTimeoutW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPCWSTR, wt.UINT, wt.UINT, ctypes.c_void_p]
     U.GetSystemMetrics.argtypes = [ctypes.c_int]
     K.GetModuleHandleW.argtypes = [wt.LPCWSTR]
     K.GetModuleHandleW.restype = wt.HMODULE
@@ -480,6 +481,8 @@ def lock_key_blocked(vk, alt, ctrl, shift):
     if ctrl and shift and vk == 0x1B:
         return True
     return False
+
+WM_REHOOK = 0x8000 + 7
 
 class KeyHook:
     def __init__(self, is_active, blocker=None):
@@ -524,10 +527,22 @@ class KeyHook:
         self.ready.set()
         msg = wt.MSG()
         while U.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            pass
+            if msg.message == WM_REHOOK:                          # קודם החדשה ואז הישנה: אין רגע בלי חסימה
+                new = U.SetWindowsHookExW(13, self._proc, K.GetModuleHandleW(None), 0)
+                if new:
+                    old, self.hook = self.hook, new
+                    if old:
+                        U.UnhookWindowsHookEx(old)
         if self.hook:
             U.UnhookWindowsHookEx(self.hook)
             self.hook = None
+
+    def refresh(self):
+        """Windows מסיר חסימת מקשים בשקט אם המחשב היה עמוס לרגע, ואין דרך לדעת. לכן מתקינים אותה מחדש מדי פעם."""
+        if IS_WIN and self.alive() and self.tid:
+            U.PostThreadMessageW(self.tid, WM_REHOOK, 0, 0)
+        else:
+            self.start()
 
     def stop(self):
         if IS_WIN and self.tid:
@@ -539,7 +554,13 @@ class KeyHook:
 # ---------------------------------------------------------------------
 _SYS = r"Software\Microsoft\Windows\CurrentVersion\Policies\System"
 _EXP = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
-POLICIES = [(_SYS, "DisableTaskMgr"), (_SYS, "DisableLockWorkstation"), (_SYS, "DisableChangePassword"), (_EXP, "NoLogoff")]
+_SER = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize"
+# NoClose = בלי כיבוי / הפעלה מחדש בתפריט התחל, ב-Alt+F4 ובמסך Ctrl+Alt+Del. NoRun = בלי חלון "הפעלה" (Win+R).
+# StartupDelayInMSec = אחרי הפעלה מחדש באמצע נעילה, Windows מפעיל את הסוכן מיד ולא אחרי השהיה.
+POLICIES = [(_SYS, "DisableTaskMgr", 1), (_SYS, "DisableLockWorkstation", 1), (_SYS, "DisableChangePassword", 1),
+            (_EXP, "NoLogoff", 1), (_EXP, "NoClose", 1), (_EXP, "NoRun", 1), (_SER, "StartupDelayInMSec", 0)]
+_BACKUP = r"Software\iCademiA"                              # הערכים המקוריים. לא בתיקיית הסוכן: התקנה/הסרה מוחקות אותה
+_BACKUP_NAME = "PolicyBackup"
 
 def _reg_get(path, name):
     try:
@@ -617,8 +638,96 @@ def _free_port():
 # ---------------------------------------------------------------------
 #  ExamGuard
 # ---------------------------------------------------------------------
+class Policies:
+    """הגבלות Windows בזמן נעילה או מבחן. משותף לשניהם: מוסרות רק כשאף אחד מהם לא פעיל.
+    הערכים המקוריים נשמרים ברישום של אותו משתמש, כך שגם אחרי כיבוי, קריסה או התקנה מחדש אפשר לשחזר."""
+    def __init__(self):
+        self.holders = set()
+        self._lock = threading.Lock()
+
+    def _backup(self):
+        try:
+            k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, _BACKUP, 0, winreg.KEY_READ)
+            try:
+                d = json.loads(winreg.QueryValueEx(k, _BACKUP_NAME)[0])
+            finally:
+                winreg.CloseKey(k)
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            return {}
+
+    def acquire(self, who, legacy=None):
+        """legacy = ערכים מקוריים שגרסה ישנה שמרה בקובץ המבחן."""
+        if winreg is None:
+            return
+        with self._lock:
+            self.holders.add(who)
+            old = self._backup()
+            for key, v in (legacy or {}).items():
+                old.setdefault(key, v)
+            for p, n, _ in POLICIES:                                # רק מה שעוד לא נשמר (לא אחרי קריסה)
+                if f"{p}|{n}" not in old:
+                    old[f"{p}|{n}"] = _reg_get(p, n)
+            try:
+                k = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _BACKUP, 0, winreg.KEY_SET_VALUE)
+                try:
+                    winreg.SetValueEx(k, _BACKUP_NAME, 0, winreg.REG_SZ, json.dumps(old))
+                finally:
+                    winreg.CloseKey(k)
+            except Exception:
+                return                                              # בלי גיבוי אין איך לשחזר – לא נוגעים
+            for p, n, v in POLICIES:
+                try:
+                    _reg_set(p, n, v)
+                except Exception:
+                    pass
+        self._notify()
+
+    def release(self, who=None):
+        """who=None: רק ניקוי של הגבלות שנשארו מהרצה קודמת."""
+        if winreg is None:
+            return
+        with self._lock:
+            self.holders.discard(who)
+            old = self._backup()
+            if self.holders or not old:
+                return
+            failed = False
+            for key, v in old.items():
+                p, n = key.rsplit("|", 1)
+                try:
+                    if v is None:
+                        _reg_del(p, n)
+                        failed = failed or _reg_get(p, n) is not None
+                    else:
+                        _reg_set(p, n, v)
+                except Exception:
+                    failed = True
+            if not failed:                                          # נכשל = הגיבוי נשאר, וינוסה שוב בעלייה הבאה
+                _reg_del(_BACKUP, _BACKUP_NAME)
+        self._notify()
+
+    def _notify(self):
+        """Explorer קורא את ההגבלות מחדש. בתהליכון נפרד: חלון תקוע לא יעכב את הנעילה."""
+        def run():
+            try:
+                U.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Policy", 0x0002, 300, None)     # WM_SETTINGCHANGE
+            except Exception:
+                pass
+        threading.Thread(target=run, daemon=True).start()
+
+def save_json(path, obj):
+    """כתיבה שלמה או כלום, ועד הדיסק: גם אם מכבים את המחשב מיד אחריה."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
 class ExamGuard:
-    def __init__(self, data_dir, on_end=None, own_pid=None):
+    def __init__(self, data_dir, on_end=None, own_pid=None, policies=None):
+        self.policies = policies or Policies()
         self.data_dir = data_dir
         self.state_file = os.path.join(data_dir, "exam_state.json")
         self.profile_dir = os.path.join(data_dir, "exam_profile")
@@ -630,7 +739,7 @@ class ExamGuard:
         self.end = 0.0
         self.port = 0
         self.hwnd = None
-        self.prev = {}
+        self.prev = {}                         # רק מקובץ מבחן של גרסה ישנה; היום הגיבוי ב-Policies
         self.minimized = []
         self._stop = threading.Event()
         self._thread = None
@@ -666,7 +775,9 @@ class ExamGuard:
         self.prev = st.get("prev", {})
         end = float(st.get("end", 0) or 0)
         if end and time.time() > end:
-            self._restore_policies()
+            self.policies.acquire("exam", self.prev)                # מכניס ערכים מגרסה ישנה לגיבוי, ומשחזר
+            self.policies.release("exam")
+            self.prev = {}
             self._clear_state()
             return False
         self.start(st.get("url", ""), 0, st.get("allow_extra", ""), st.get("browser", ""), _resume_end=end, _approved=st.get("approved") or [], allow_links=bool(st.get("allow_links")))
@@ -703,7 +814,8 @@ class ExamGuard:
         self.hwnd = None
         self._exe_cache = {}
         if IS_WIN:
-            self._apply_policies()
+            self.policies.acquire("exam", self.prev)
+            self.prev = {}
         self._save_state()
         self.active = True
         if IS_WIN:
@@ -727,7 +839,7 @@ class ExamGuard:
         self._close_tab_locks()
         if IS_WIN:
             self.hook.stop()
-            self._restore_policies()
+            self.policies.release("exam")
             self._taskbar(True)
             for exe in (("msedge.exe", "chrome.exe") if getattr(self, "browser", "edge") == "chrome" else ("msedge.exe",)):
                 subprocess.run(["taskkill", "/f", "/im", exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WIN)
@@ -749,8 +861,8 @@ class ExamGuard:
     def _save_state(self):
         try:
             os.makedirs(self.data_dir, exist_ok=True)
-            open(self.state_file, "w", encoding="utf-8").write(json.dumps(
-                {"url": self.url, "end": self.end, "allow_extra": getattr(self, "allow_extra", ""), "browser": getattr(self, "browser", "edge"), "approved": self.approved, "allow_links": self.allow_links, "prev": self.prev}, ensure_ascii=False))
+            save_json(self.state_file,
+                {"url": self.url, "end": self.end, "allow_extra": getattr(self, "allow_extra", ""), "browser": getattr(self, "browser", "edge"), "approved": self.approved, "allow_links": self.allow_links})
         except Exception:
             pass
 
@@ -759,31 +871,6 @@ class ExamGuard:
             os.remove(self.state_file)
         except Exception:
             pass
-
-    def _apply_policies(self):
-        if winreg is None:
-            return
-        if not self.prev:                                           # שומרים מקור רק בפעם הראשונה (לא אחרי קריסה)
-            self.prev = {f"{p}|{n}": _reg_get(p, n) for p, n in POLICIES}
-        for p, n in POLICIES:
-            try:
-                _reg_set(p, n, 1)
-            except Exception:
-                pass
-
-    def _restore_policies(self):
-        if winreg is None:
-            return
-        for p, n in POLICIES:
-            old = self.prev.get(f"{p}|{n}")
-            try:
-                if old is None:
-                    _reg_del(p, n)
-                else:
-                    _reg_set(p, n, old)
-            except Exception:
-                pass
-        self.prev = {}
 
     # ----- חלונות -----
     def _taskbar(self, visible):
@@ -1106,8 +1193,8 @@ class ExamGuard:
         if self.end and time.time() > self.end:
             self._teardown(quiet=False, reason="timeout")
             return
-        if not self.hook.alive():
-            self.hook.start()
+        if not self.hook.alive() or n % 70 == 69:                    # כל ~10 שניות
+            self.hook.refresh()
         # איתור חלון המבחן
         if not (self.hwnd and U.IsWindow(self.hwnd) and U.IsWindowVisible(self.hwnd)):
             self.hwnd = None

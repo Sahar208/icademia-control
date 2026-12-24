@@ -6,7 +6,7 @@ import random
 from concurrent.futures import ThreadPoolExecutor
 import icad_core as core
 import icad_ui as ui
-from icad_exam import ExamGuard, KeyHook, lock_key_blocked, open_url_in, page_key
+from icad_exam import ExamGuard, KeyHook, Policies, save_json, lock_key_blocked, open_url_in, page_key
 
 def _cfg(v, d):
     return d if str(v).startswith("__ICAD_") else v
@@ -63,6 +63,7 @@ CLASSES_FILE = os.path.join(DATA_DIR, "assigned_classes.json")
 NAME_FILE = os.path.join(DATA_DIR, "student_name.txt")
 NAME_LOCK_FILE = os.path.join(DATA_DIR, "name_locked.txt")
 POWER_IDS_FILE = os.path.join(DATA_DIR, "power_cmd_ids.json")   # פקודות כיבוי/הפעלה מחדש שכבר בוצעו
+LOCK_FILE = os.path.join(DATA_DIR, "lock_state.json")           # המסך נעול כרגע – כדי שהנעילה תחזור אחרי הפעלה מחדש
 PILL_HIDE_FILE = os.path.join(DATA_DIR, "pill_hidden.txt")
 SCHOOL_NAME_FILE = os.path.join(DATA_DIR, "school_name.txt")
 SCHOOL_SYMBOL_FILE = os.path.join(DATA_DIR, "school_symbol.txt")
@@ -307,7 +308,8 @@ def _exam_ended(reason):
     cmd_queue.put(("CLOSE_SITE_DIALOG", None)); cmd_queue.put(("UPDATE_PILL", None))
     send_instant_status_ping()
 
-exam_guard = ExamGuard(DATA_DIR, on_end=_exam_ended)
+policies = Policies()
+exam_guard = ExamGuard(DATA_DIR, on_end=_exam_ended, policies=policies)
 exam_guard.on_ask = lambda u: cmd_queue.put(("ASK_SITE", u))        # "בקש מהמורה" בתוך דף המבחן
 exam_guard.on_site = lambda: cmd_queue.put(("UPDATE_PILL", None))
 
@@ -484,9 +486,32 @@ def stop_teacher_broadcast_view():
         except Exception: pass
         broadcast_win = None; broadcast_lbl = None
 
-def show_lock():
-    global overlay_lock, sos_challenge
+LOCK_OFF_MAX = 30 * 60         # מחשב שהיה כבוי יותר מזה עולה פתוח (שיעור אחר / למחרת)
+LOCK_AGE_MAX = 4 * 3600        # וגם נעילה שהתחילה לפני יותר מזה לא חוזרת – שלא יישאר מחשב נעול בלי מורה
+lock_since = 0.0
+
+def save_lock_state():
+    try: save_json(LOCK_FILE, {"since": lock_since, "seen": time.time()})
+    except Exception: pass
+
+def resume_lock():
+    """בעליית הסוכן: מחזיר נעילה שנקטעה בהפעלה מחדש או בסגירת התוכנה."""
+    try:
+        st = json.loads(open(LOCK_FILE, encoding="utf-8").read())
+        since, seen = float(st["since"]), float(st["seen"])
+    except Exception: return
+    now = time.time()
+    if now - seen > LOCK_OFF_MAX or now - since > LOCK_AGE_MAX:
+        try: os.remove(LOCK_FILE)
+        except Exception: pass
+        return
+    show_lock(since)
+
+def show_lock(since=None):
+    global overlay_lock, sos_challenge, lock_since
     if not is_license_valid() or overlay_lock is not None: return
+    lock_since = since or time.time()
+    save_lock_state()                      # לפני הכל: גם כיבוי מיידי לא מבטל את הנעילה
     sos_challenge = str(int(time.time()) % 8999 + 1000)
     overlay_lock = tk.Toplevel(root)
     overlay_lock.overrideredirect(True); overlay_lock.attributes("-topmost", True)
@@ -515,9 +540,13 @@ def show_lock():
     lock_help_btn = tk.Button(f, text="", font=("Arial", 16, "bold"), fg="white", bd=0, padx=24, pady=8, cursor="hand2", command=lambda: toggle_help_btn())
     lock_help_btn.pack(pady=10)
     refresh_lock_help()
+    policies.acquire("lock")               # אחרי שהמסך כבר מכוסה
 
 def hide_lock():
     global overlay_lock
+    try: os.remove(LOCK_FILE)
+    except Exception: pass
+    policies.release("lock")
     if overlay_lock is not None:
         try: overlay_lock.destroy()
         except Exception: pass
@@ -1058,6 +1087,8 @@ def keep_lock_on_top():
     """מסך נעול חייב להישאר מעל הכל: מרים אותו מחדש כל ~0.5 שנ' (אם משהו קפץ מעליו)."""
     _lock_tick[0] += 1
     if overlay_lock is None: return
+    if _lock_tick[0] % 70 == 0: lock_hook.refresh()          # ~10 שניות
+    if _lock_tick[0] % 400 == 0: save_lock_state()           # ~דקה
     if _lock_tick[0] % 3: return
     try:
         overlay_lock.attributes("-topmost", True); overlay_lock.lift()
@@ -1310,5 +1341,10 @@ except Exception: pass
 try:
     if exam_guard.resume_if_needed(): update_pill()
 except Exception: pass
+try: resume_lock()
+except Exception: pass
+if overlay_lock is None and not exam_guard.active:
+    try: policies.release()                # הגבלות שנשארו מכיבוי או מהתקנה באמצע נעילה / מבחן
+    except Exception: pass
 root.after(150, process_gui)
 root.mainloop()
