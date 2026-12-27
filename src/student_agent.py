@@ -255,9 +255,9 @@ def compute_sos_pin(ch):
 def get_active_window_title():
     try:
         hwnd = ctypes.windll.user32.GetForegroundWindow()
-        ln = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
-        buf = ctypes.create_unicode_buffer(ln + 1)
-        ctypes.windll.user32.GetWindowTextW(hwnd, buf, ln + 1)
+        # InternalGetWindowText קורא את הכותרת בלי לפנות לחלון עצמו. GetWindowText ממתין לחלון שלנו כשהוא עסוק, ואז גם השליחה למורה נעצרת
+        buf = ctypes.create_unicode_buffer(512)
+        ctypes.windll.user32.InternalGetWindowText(hwnd, buf, 512)
         return buf.value.strip() or "שולחן עבודה"
     except Exception: return "שולחן עבודה"
 
