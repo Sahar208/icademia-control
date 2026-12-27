@@ -844,6 +844,14 @@ def forward_tel_to_peers(comp, payload):
         try: udp_tx.sendto(raw, (ip, UDP_TEACHER_PORT))
         except Exception: pass
 
+def forward_chat_to_peers(payload):
+    """תגובה של תלמיד למורה אחר: לא מוצגת כאן, ומועברת הלאה למקרה שהתלמיד לא מצליח להגיע אליו ישירות."""
+    raw = json.dumps({"type": "peer_chat", "role": "teacher", "computer": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "chat": payload}, ensure_ascii=False).encode("utf-8")
+    if len(raw) > 60000: return
+    for ip in live_peer_teachers():
+        try: udp_tx.sendto(raw, (ip, UDP_TEACHER_PORT))
+        except Exception: pass
+
 def reply_for_student(data):
     """התשובה לתלמיד שדיווח: הפקודה האחרונה שמיועדת לו, ובשדה more – הפקודות שלפניה (סוכן ישן מתעלם מ-more)."""
     try: comp = json.loads(data).get("computer") if data and data.lstrip().startswith("{") else None
@@ -1137,6 +1145,7 @@ def broadcast_cmd(payload, bypass_license=False):
     payload["school_name"] = SCHOOL_NAME
     payload["teacher_ip"] = MY_TEACHER_IP
     payload["teacher_host"] = TEACHER_COMP
+    if c0 in ("TEACHER_MSG", "EXAM_SITE_DENY"): payload["teacher_name"] = TEACHER_NAME      # התלמיד רואה ממי ההודעה ועונה רק לו
     note_pending_cls(payload)
     try: cmd_tx_queue.put_nowait(payload)
     except Exception: pass
@@ -1530,13 +1539,18 @@ def handle_incoming(raw_str, sender_ip=None):
     if payload.get("school_symbol") and str(payload.get("school_symbol")) != str(SCHOOL_SYMBOL):
         return
 
-    if payload.get("role") == "teacher" and payload.get("type") in ("class_registry", "peer_cmd"):
+    if payload.get("role") == "teacher" and payload.get("type") in ("class_registry", "peer_cmd", "peer_chat"):
         if payload.get("computer") == TEACHER_COMP or not SCHOOL_SYMBOL or str(payload.get("school_symbol")) != str(SCHOOL_SYMBOL): return
         pip = sender_ip or str(payload.get("ip") or "")        # גם מהענן: המורה מצרפת את הכתובת שלה ברשת
         if pip and pip != MY_TEACHER_IP and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", pip): peer_teachers[pip] = time.time()
         if payload.get("type") == "peer_cmd":
             c = payload.get("cmd")
             if isinstance(c, dict) and c.get("command") and c.get("command") != "TEACHER_SCREEN_FRAME": _remember_cmd(c)
+            return
+        if payload.get("type") == "peer_chat":      # תגובת תלמיד שהגיעה למורה אחר. מוצגת רק אם היא מיועדת אליי
+            t = payload.get("chat")
+            if isinstance(t, dict) and t.get("type") == "student_chat" and t.get("to_teacher") == TEACHER_COMP:
+                handle_incoming(json.dumps(t, ensure_ascii=False), None)
             return
         if payload.get("type") == "peer_tel":       # דיווח של תלמיד שמורה אחרת קיבלה – כך כל המורות רואות את כל התלמידים ואת השיוכים שלהם
             t = payload.get("tel")
@@ -1604,8 +1618,14 @@ def handle_incoming(raw_str, sender_ip=None):
         mid = payload.get("msg_id")
         if mid and mid in seen_msg_ids: return
         if mid: seen_msg_ids.add(mid)
+        to = str(payload.get("to_teacher") or "")
+        if to and to != TEACHER_COMP:                # התלמיד ענה להודעה של מורה אחר
+            if sender_ip: forward_chat_to_peers(payload)
+            return
         st_nm = payload.get("student_name") or comp
         txt = payload.get("text", "")
+        to_name = str(payload.get("to_name") or "")
+        if to and to_name and to_name != TEACHER_NAME[:30]: txt = f"(תגובה ל{to_name}) {txt}"      # מורה אחר התחבר בינתיים באותו מחשב
         tid = str(payload.get("help_ticket_id", f"HT-{comp}-{int(time.time()*1000)}"))
         if str(mid or "").startswith(("HELP-", "UNHELP-")) and help_muted(comp, tid if str(mid).startswith("HELP-") else ""): return
         if mid and str(mid).startswith("HELP-"):

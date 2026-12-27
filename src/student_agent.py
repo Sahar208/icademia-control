@@ -228,8 +228,7 @@ used_sos, seen_cmd_ids = set(), set()
 teacher_clk = {}          # כתובת מורה -> הפרש השעון שלו מהשעון שלנו (שעון שגוי במחשב התלמיד לא יחסום יותר פקודות)
 rx_cids = []              # מזהי הפקודות האחרונות שהגיעו אלינו – המורה רואה מזה אם הפקודות שלו מגיעות
 cmd_lock = threading.Lock()
-last_msg_text = ""
-last_msg_time = 0.0
+last_msgs = {}       # שולח -> (טקסט, זמן) של ההודעה האחרונה שלו
 last_url_opened = ""
 last_url_time = 0.0
 
@@ -302,7 +301,7 @@ overlay_lock = None
 broadcast_win = None
 broadcast_lbl = None
 pairing_badge_win = None
-active_msg_win = None
+msg_wins = {}        # שם המחשב של המורה ("" = הנהלה / לא ידוע) -> חלון ההודעה שלו
 active_name_win = None
 minimized_hwnds = []
 
@@ -662,21 +661,31 @@ def open_name_input_dialog(force=False):
         send_instant_status_ping()
     tk.Button(w, text="✅ שמור פרטים", bg="#0284c7", fg="white", font=("Arial", 11, "bold"), width=20, command=sv).pack(pady=10)
 
-def open_teacher_message_popup(text, from_admin=False):
-    global active_msg_win, last_msg_text, last_msg_time
+def msg_sender(payload):
+    """מי המורה ששלח את הפקודה: (שם המחשב שלו, השם שלו). גרסת מורה ישנה לא שולחת שם."""
+    return str(payload.get("teacher_host") or ""), " ".join(str(payload.get("teacher_name") or "").split())[:30]
+
+def open_teacher_message_popup(text, from_admin=False, sender=("", "")):
+    """חלון נפרד לכל מורה: הודעה של מורה אחד לא סוגרת הודעה של מורה אחר, והתגובה חוזרת רק למי ששלח."""
+    host, who = sender
     if not is_license_valid(): return
     now = time.time()
-    if text == last_msg_text and (now - last_msg_time) < 4.0:
+    last = last_msgs.get(host)
+    if last and text == last[0] and (now - last[1]) < 4.0:
         return
-    last_msg_text = text
-    last_msg_time = now
-    if active_msg_win is not None:
-        try:
-            if active_msg_win.winfo_exists(): active_msg_win.destroy()
+    last_msgs[host] = (text, now)
+    old = msg_wins.pop(host, None)
+    if old is not None:
+        try: old.destroy()
         except Exception: pass
-    w = tk.Toplevel(root); active_msg_win = w
-    w.title("הודעה מהמורה"); w.attributes("-topmost", True); w.geometry("420x240+350+240"); w.configure(bg="#ffffff")
-    tk.Label(w, text="📩 הודעה מהמורה:", fg="#0284c7", bg="#ffffff", font=("Arial", 13, "bold")).pack(pady=8)
+    for h, o in list(msg_wins.items()):          # חלונות שהתלמיד סגר ב-X
+        if not o.winfo_exists(): msg_wins.pop(h, None)
+    used = {getattr(o, "slot", 0) for o in msg_wins.values()}
+    w = tk.Toplevel(root); msg_wins[host] = w
+    w.slot = next(i for i in range(len(used) + 1) if i not in used)
+    x = 350 + 40 * (w.slot % 6); y = 240 + 50 * (w.slot % 6)
+    w.title(f"הודעה מהמורה {who}".strip()); w.attributes("-topmost", True); w.geometry(f"420x240+{x}+{y}"); w.configure(bg="#ffffff")
+    tk.Label(w, text=f"📩 הודעה מהמורה {who}".strip() + ":", fg="#0284c7", bg="#ffffff", font=("Arial", 13, "bold")).pack(pady=8)
     body, link = core.split_link(text) if from_admin else (text, "")      # קישור לחיץ רק בהודעות מהאדמין
     tk.Label(w, text=body, fg="#0f172a", bg="#f1f5f9", font=("Arial", 12), wraplength=380, padx=12, pady=10).pack(pady=4, fill=tk.X, padx=15)
     if link:
@@ -690,15 +699,17 @@ def open_teacher_message_popup(text, from_admin=False):
         lb.pack(pady=6)
     rep = tk.Entry(w, font=("Arial", 11), justify="right"); rep.pack(fill=tk.X, padx=20, pady=6)
     def send_rep():
-        global active_msg_win
         if rep.get().strip():
-            send_to_teacher({"type": "student_chat", "msg_id": f"{COMPUTER_NAME}-{int(time.time()*1000)}", "computer": COMPUTER_NAME, "student_name": student_name or COMPUTER_NAME, "text": rep.get().strip()}, urgent=True)
-        active_msg_win = None; w.destroy()
-    tk.Button(w, text="שלח תגובה למורה", bg="#10b981", fg="white", font=("Arial", 10, "bold"), command=send_rep).pack(pady=6)
+            pkt = {"type": "student_chat", "msg_id": f"{COMPUTER_NAME}-{int(time.time()*1000)}", "computer": COMPUTER_NAME, "student_name": student_name or COMPUTER_NAME, "text": rep.get().strip()}
+            if host: pkt.update(to_teacher=host, to_name=who)      # רק המורה הזה מציג את התגובה
+            send_to_teacher(pkt, urgent=True)
+        if msg_wins.get(host) is w: msg_wins.pop(host, None)
+        w.destroy()
+    tk.Button(w, text=f"שלח תגובה למורה {who}".strip(), bg="#10b981", fg="white", font=("Arial", 10, "bold"), command=send_rep).pack(pady=6)
     if from_admin:                               # הודעה ארוכה + קישור: החלון גדל כדי שהכפתורים לא ייחתכו
         w.update_idletasks()
         h = max(240, w.winfo_reqheight())
-        w.geometry(f"420x{h}+350+{max(0, min(240, w.winfo_screenheight() - h - 80))}")
+        w.geometry(f"420x{h}+{x}+{max(0, min(y, w.winfo_screenheight() - h - 80))}")
 
 # ---------- בקשה לאתר נוסף במבחן ----------
 site_win = None
@@ -757,12 +768,12 @@ def site_btn_click():
         exam_req.clear(); update_pill(); send_instant_status_ping()
     else: open_site_request_dialog()
 
-def exam_site_answer(rid, ok):
+def exam_site_answer(rid, ok, sender=("", "")):
     """תשובת המורה. מתקבלת רק לבקשה שעדיין פתוחה; נפתחת הכתובת שהתלמיד ביקש, לא כתובת מההודעה."""
     if not exam_req or exam_req.get("id") not in rid: return
     u = exam_req.get("url", ""); exam_req.clear()
     if not (ok and exam_guard.approve_site(u)):
-        open_teacher_message_popup("הבקשה לפתוח אתר נוסף לא אושרה. ממשיכים במבחן.")
+        open_teacher_message_popup("הבקשה לפתוח אתר נוסף לא אושרה. ממשיכים במבחן.", sender=sender)
     update_pill(); send_instant_status_ping()
 
 TEACHER_SEEN = [0.0]      # מתי המורה פנה אלינו לאחרונה ברשת המקומית
@@ -1000,9 +1011,9 @@ def handle_incoming(raw_str, sender_ip=None):
         except Exception: mins = 90
         cmd_queue.put(("START_EXAM", (payload.get("url"), mins, str(payload.get("allow", "")), str(payload.get("browser", "")), payload.get("links") is True)))
     elif cmd == "EXIT_EXAM": cmd_queue.put(("EXIT_EXAM", None))
-    elif cmd in ("EXAM_SITE_OK", "EXAM_SITE_DENY"): cmd_queue.put((cmd, [str(x) for x in (payload.get("req_ids") or [payload.get("req_id", "")])]))
+    elif cmd in ("EXAM_SITE_OK", "EXAM_SITE_DENY"): cmd_queue.put((cmd, ([str(x) for x in (payload.get("req_ids") or [payload.get("req_id", "")])], msg_sender(payload))))
     elif cmd == "EXAM_SITE_ALLOW": cmd_queue.put((cmd, str(payload.get("url", ""))))
-    elif cmd == "TEACHER_MSG" and payload.get("text"): cmd_queue.put(("ADMIN_MSG", str(payload.get("text"))[:520]) if payload.get("from_admin") else ("TEACHER_MSG", payload.get("text")))
+    elif cmd == "TEACHER_MSG" and payload.get("text"): cmd_queue.put(("ADMIN_MSG", str(payload.get("text"))[:520]) if payload.get("from_admin") else ("TEACHER_MSG", (payload.get("text"), msg_sender(payload))))
     elif cmd == "REQUEST_SCREEN":
         b64 = capture_screen_b64(480, 270)
         if b64: send_to_teacher({"type": "screen_frame", "computer": COMPUTER_NAME, "image_b64": b64}, urgent=True)
@@ -1162,11 +1173,11 @@ def process_gui():
             elif act == "UPDATE_PILL": update_pill()
             elif act == "START_EXAM": start_strict_exam(*d)
             elif act == "EXIT_EXAM": stop_strict_exam()
-            elif act in ("EXAM_SITE_OK", "EXAM_SITE_DENY"): exam_site_answer(d, act == "EXAM_SITE_OK")
+            elif act in ("EXAM_SITE_OK", "EXAM_SITE_DENY"): exam_site_answer(d[0], act == "EXAM_SITE_OK", d[1])
             elif act == "EXAM_SITE_ALLOW": exam_site_allow(d)
             elif act == "ASK_SITE": submit_site_request(d)
             elif act == "CLOSE_SITE_DIALOG": close_site_dialog()
-            elif act == "TEACHER_MSG": open_teacher_message_popup(d)
+            elif act == "TEACHER_MSG": open_teacher_message_popup(d[0], sender=d[1])
             elif act == "ADMIN_MSG": open_teacher_message_popup(d, True)
         except Exception: pass
     root.after(150, process_gui)
