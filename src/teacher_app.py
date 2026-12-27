@@ -1602,7 +1602,7 @@ def handle_incoming(raw_str, sender_ip=None):
                 if tid2: dismissed_help_tickets.add(tid2)
                 active_students[comp]["help_requested"] = False
                 active_students[comp]["help_ticket_id"] = ""
-        incoming_chats.put((st_nm, comp, txt, str(mid or "").startswith(("HELP-", "UNHELP-"))))
+        incoming_chats.put((st_nm, comp, txt, str(mid or "").startswith(("HELP-", "UNHELP-", "HBLOCK-"))))
     elif ptype == "screen_frame": live_frames[comp] = payload.get("image_b64", "")
 
 def udp_listener():

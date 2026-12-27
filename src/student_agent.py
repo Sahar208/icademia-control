@@ -2,7 +2,7 @@
 import tkinter as tk
 from tkinter import ttk, messagebox
 import socket, json, threading, time, os, sys, queue, webbrowser, ctypes, subprocess, base64, io, shutil, datetime, ssl, re, urllib.request
-import random
+import math, random
 from concurrent.futures import ThreadPoolExecutor
 import icad_core as core
 import icad_ui as ui
@@ -217,6 +217,9 @@ NET_TYPE = detect_net_type()
 help_requested = False
 help_ticket_id = ""
 help_seq = 0
+# חסימת הצקות: אחרי 3 בקשות עזרה ב-2 דקות, הלחיצה הבאה חוסמת את הכפתור ל-5 דקות. ביטול בקשה תמיד אפשרי.
+HELP_MAX, HELP_WINDOW, HELP_BLOCK = 3, 120, 300
+help_times, help_block_until, help_wait_shown = [], 0.0, 0
 broadcast_active_flag = False
 sos_challenge = str(int(time.time()) % 8999 + 1000)
 used_sos, seen_cmd_ids = set(), set()
@@ -1092,11 +1095,28 @@ def update_poll_loop():
         except Exception: pass
         time.sleep(30)
 
+def help_wait_min():
+    """כמה דקות נשארו לחסימת העזרה (0 = לא חסום). שעון פנימי, כדי ששינוי השעון במחשב לא יבטל את החסימה."""
+    return max(0, math.ceil((help_block_until - time.monotonic()) / 60))
+
+def help_look(on_lock=False):
+    """הטקסט והצבע של כפתור העזרה, בתגית ובמסך הנעול."""
+    m = 0 if help_requested else help_wait_min()
+    if m: return "⏳ עזרה שוב בעוד " + ("דקה" if m == 1 else f"{m} דקות"), "#64748b"
+    if help_requested: return ("✋ ביטול בקשת העזרה (המורה קיבל)" if on_lock else "✋ בטל עזרה"), "#dc2626"
+    return ("✋ בקש עזרה מהמורה" if on_lock else "✋ עזרה"), "#f59e0b"
+
+def help_block_tick():
+    global help_wait_shown
+    m = help_wait_min()
+    if m != help_wait_shown: help_wait_shown = m; update_pill()
+
 lock_help_btn = None
 def refresh_lock_help():
     b = lock_help_btn
     if b is None or overlay_lock is None: return
-    try: b.config(text=("✋ ביטול בקשת העזרה (המורה קיבל)" if help_requested else "✋ בקש עזרה מהמורה"), bg=("#dc2626" if help_requested else "#f59e0b"))
+    try:
+        t, bg = help_look(True); b.config(text=t, bg=bg)
     except Exception: pass
 
 _lock_tick = [0]
@@ -1121,7 +1141,7 @@ def keep_lock_on_top():
     except Exception: pass
 
 def process_gui():
-    keep_lock_on_top()
+    keep_lock_on_top(); help_block_tick()
     if _lock_tick[0] % 4 == 0: keep_pill_on_top()
     if not is_license_valid() and (overlay_lock is not None or exam_guard.active or broadcast_win is not None):
         hide_lock(); stop_strict_exam(); stop_teacher_broadcast_view(); update_pill()
@@ -1170,7 +1190,17 @@ def udp_reply_listener():
             time.sleep(0.5)
 
 def toggle_help_btn():
-    global help_requested, help_ticket_id, help_seq, pill_hidden
+    global help_requested, help_ticket_id, help_seq, pill_hidden, help_block_until
+    if not help_requested:
+        now = time.monotonic()
+        if now < help_block_until: return
+        help_times[:] = [t for t in help_times if now - t < HELP_WINDOW]
+        if len(help_times) >= HELP_MAX:
+            help_times.clear(); help_block_until = now + HELP_BLOCK
+            help_block_tick()
+            send_to_teacher({"type": "student_chat", "msg_id": f"HBLOCK-{COMPUTER_NAME}-{int(time.time()*1000)}", "computer": COMPUTER_NAME, "student_name": student_name or COMPUTER_NAME, "text": "⏳ ביקש/ה עזרה שוב ושוב, ונחסם/ה לבקשות עזרה ל-5 דקות"}, urgent=True)
+            return
+        help_times.append(now)
     help_seq += 1
     help_requested = not help_requested
     if help_requested:
@@ -1344,13 +1374,16 @@ def update_pill():
     dot = "🟢" if is_license_valid() else "🔴"
     if mini_btn is not None:
         mini_btn.config(text=("✋ ביקשת ⬆" if help_requested else f"{dot} iC ⬆"), bg="#fde68a" if help_requested else "#ffffff")
-        try: globals()["mini_help"].config(text=("✋ בטל עזרה" if help_requested else "✋ עזרה"), bg=("#dc2626" if help_requested else "#f59e0b"))
+        try:
+            t, bg = help_look(); globals()["mini_help"].config(text=t, bg=bg)
+            pill.update_idletasks()                        # הטקסט של החסימה ארוך יותר
+            pill.geometry(f"{pill.winfo_reqwidth()}x{pill.winfo_reqheight()}+{max(0, sw_init - pill.winfo_reqwidth() - 14)}+{PILL_Y}")
         except Exception: pass
+    if help_btn is not None:
+        t, bg = help_look(); help_btn.config(text=t, bg=bg)
     if pill_lbl is not None:
         pill_lbl.config(text=f"{dot} iCademiA v{AGENT_VERSION} | {str(disp)[:22]}{lk} | { ','.join(assigned_classes)[:30] }")
         fit_pill()
-    if help_btn is not None:
-        help_btn.config(text="✋ בטל עזרה" if help_requested else "✋ עזרה", bg="#dc2626" if help_requested else "#f59e0b")
 
 update_pill()
 start_student_tcp_server()
