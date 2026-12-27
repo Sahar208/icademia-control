@@ -220,6 +220,8 @@ help_seq = 0
 # חסימת הצקות: אחרי 3 בקשות עזרה ב-2 דקות, הלחיצה הבאה חוסמת את הכפתור ל-5 דקות. ביטול בקשה תמיד אפשרי.
 HELP_MAX, HELP_WINDOW, HELP_BLOCK = 3, 120, 300
 help_times, help_block_until, help_wait_shown = [], 0.0, 0
+HELP_GAP = 1.2            # מקש לחוץ (רווח חוזר כ-30 פעם בשנייה) או רצף לחיצות מהיר = לחיצה אחת
+help_last_press = -99.0
 broadcast_active_flag = False
 sos_challenge = str(int(time.time()) % 8999 + 1000)
 used_sos, seen_cmd_ids = set(), set()
@@ -1190,7 +1192,9 @@ def udp_reply_listener():
             time.sleep(0.5)
 
 def toggle_help_btn():
-    global help_requested, help_ticket_id, help_seq, pill_hidden, help_block_until
+    global help_requested, help_ticket_id, help_seq, pill_hidden, help_block_until, help_last_press
+    prev, help_last_press = help_last_press, time.monotonic()
+    if help_last_press - prev < HELP_GAP: return
     if not help_requested:
         now = time.monotonic()
         if now < help_block_until: return
