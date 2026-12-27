@@ -375,9 +375,9 @@ def start_student_tcp_server(port=CTRL_PORT):
 
 _push_busy, _push_fail = set(), {}      # מורות שפנייה אליהן עוד רצה / כתובת -> (כישלונות ברצף, מתי לנסות שוב)
 
-def _may_push(host):
-    """דיווח שוטף: לא מצטבר תור לכתובות של מורות שהמחשב שלהן כבוי. אחרי 5 כישלונות מנסים פעם ב-20 שניות."""
-    return host not in _push_busy and time.time() >= _push_fail.get(host, (0, 0))[1]
+def _may_push(host, urgent):
+    """לא מצטבר תור לכתובות של מורות שהמחשב שלהן כבוי: אחרי 5 כישלונות ברצף מנסים פעם ב-10 שניות. דיווח דחוף לא מחכה לקודם."""
+    return time.time() >= _push_fail.get(host, (0, 0))[1] and (urgent or host not in _push_busy)
 
 def _push_to_teacher(host, raw_bytes):
     try:
@@ -385,7 +385,7 @@ def _push_to_teacher(host, raw_bytes):
         if resp: _push_fail.pop(host, None)
         else:
             n = _push_fail.get(host, (0, 0))[0] + 1
-            _push_fail[host] = (n, time.time() + 20 if n >= 5 else 0)
+            _push_fail[host] = (n, time.time() + 10 if n >= 5 else 0)
     finally: _push_busy.discard(host)
     if resp: handle_incoming(resp, host)
 
@@ -414,7 +414,7 @@ def tx_worker_loop():
                 except Exception: pass
 
         for thost in list(known_teachers):
-            if thost not in ("255.255.255.255", "127.0.0.1") and (pkt.get("type") != "telemetry" or _may_push(thost)):
+            if thost not in ("255.255.255.255", "127.0.0.1") and (pkt.get("type") != "telemetry" or _may_push(thost, urgent_cloud)):
                 _push_busy.add(thost)
                 tcp_pool.submit(_push_to_teacher, thost, raw_bytes)
 

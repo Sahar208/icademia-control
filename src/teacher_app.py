@@ -965,7 +965,7 @@ discover_now, patient_now = threading.Event(), threading.Event()
 host_port = {}             # כתובת -> הפורט שענה, רק כשזה לא הפורט הרגיל
 patient_hosts = {}         # מחשבים שנמצאו רק בחיבור הסבלני: גם הפקודות אליהם מחכות יותר
 veyon_seen = {}            # כתובת -> מתי Veyon ענה שם
-patient_info = {"t": 0.0, "n": 0, "found": 0}
+patient_info = {"t": 0.0, "n": 0}
 push_pool = ThreadPoolExecutor(max_workers=48)
 scan_pool = ThreadPoolExecutor(max_workers=96)
 patient_pool = ThreadPoolExecutor(max_workers=16)
@@ -1039,7 +1039,7 @@ def recv_all(sock, limit=12 * 1024 * 1024):
     return b"".join(chunks)
 
 def tcp_exchange(host, raw_bytes, connect_timeout=1.0, io_timeout=4.0):
-    if host in patient_hosts and time.time() - host_ok.get(host, 0) < 600: connect_timeout = max(connect_timeout, 3.0)
+    if host in patient_hosts and time.time() - host_ok.get(host, 0) < 30: connect_timeout = max(connect_timeout, 3.0)
     try:
         cs = socket.create_connection((host, host_port.get(host, CTRL_PORT)), timeout=connect_timeout)
         try:
@@ -1252,8 +1252,10 @@ def patient_connect_pass():
     def _try(ip, port):
         if port == CTRL_PORT: host_port.pop(ip, None)
         else: host_port[ip] = port
-        if poll_host(ip, ping, net.PATIENT_TIMEOUT, False):
-            patient_hosts[ip] = time.time(); patient_info["found"] += 1; return True
+        # מחשב שעונה מהר הוא מחשב רגיל. המתנה ארוכה רק למי שבאמת צריך אותה, כדי שמחשב שנכבה לא יעכב את האחרים
+        patient_hosts.pop(ip, None)
+        if poll_host(ip, ping, 0.8, False): return True
+        if poll_host(ip, ping, net.PATIENT_TIMEOUT, False): patient_hosts[ip] = time.time(); return True
         host_port.pop(ip, None)
     def _opened(ip, port, sock):
         def _w():
@@ -1774,7 +1776,7 @@ def open_diag_window():
         hosts = sorted(known_student_hosts)
         name_by_ip = {i.get("lan_ip"): (i.get("student_name") or c) for c, i in active_students.items()}
         res = {}
-        with ThreadPoolExecutor(max_workers=32) as ex:
+        with ThreadPoolExecutor(max_workers=96) as ex:
             futs = {h: ex.submit(_port_state, h) for h in hosts}
             for h, f in futs.items():
                 try: res[h] = f.result(timeout=6)
@@ -1801,7 +1803,7 @@ def open_diag_window():
         add("== חיבור נוסף, בשיטה של Veyon ==", "h")
         now = time.time()
         add("סיבוב אחרון: " + (f"לפני {int(now - patient_info['t'])} שניות" if patient_info["t"] else "עוד לא הסתיים (עד כדקה וחצי מהכניסה)") + f" | כתובות: {patient_info['n']}")
-        for h in sorted(patient_hosts): add(f"{h:<16} נמצא בשיטה הזו, פורט {host_port.get(h, CTRL_PORT)}", "ok")
+        for h in sorted(set(patient_hosts) | set(host_port)): add(f"{h:<16} מחובר בשיטה הזו, פורט {host_port.get(h, CTRL_PORT)}", "ok")
         talking = {i.get("lan_ip") for i in list(active_students.values()) if now - i.get("last_seen", 0) < 60}
         only_v = sorted(h for h, t in list(veyon_seen.items()) if now - t < 1200 and h not in talking and now - host_ok.get(h, 0) > 60)
         if only_v:
