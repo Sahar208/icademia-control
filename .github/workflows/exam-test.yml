@@ -43,6 +43,8 @@ jobs:
         timeout-minutes: 1
       - run: python tests/reply_to_sender_test.py
         timeout-minutes: 2
+      - run: python tests/slow_messages_test.py
+        timeout-minutes: 2
       - run: python tests/lock_windows_test.py
         timeout-minutes: 6
 

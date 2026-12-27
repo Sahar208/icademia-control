@@ -830,10 +830,10 @@ def relay_to_peers(payload):
 
 _tel_fwd_ts = {}
 def forward_tel_to_peers(comp, payload):
-    """מעביר דיווח של תלמיד (בלי תמונה) לשאר המורות ברשת – לכל היותר פעם ב-6 שניות לכל מחשב, ומיד כשהכיתות משתנות."""
+    """מעביר דיווח של תלמיד (בלי תמונה) לשאר המורות ברשת – לכל היותר פעם ב-6 שניות לכל מחשב, ומיד כשמשהו חשוב משתנה."""
     peers = live_peer_teachers()
     if not peers: return
-    now = time.time(); cls = payload.get("classes")
+    now = time.time(); cls = (payload.get("classes"), payload.get("help_ticket_id"), payload.get("is_locked"), payload.get("exam_mode"))      # שינוי כזה מועבר מיד
     last = _tel_fwd_ts.get(comp)
     if last and now - last[0] < 6 and last[1] == cls: return
     _tel_fwd_ts[comp] = (now, cls)
@@ -844,13 +844,26 @@ def forward_tel_to_peers(comp, payload):
         try: udp_tx.sendto(raw, (ip, UDP_TEACHER_PORT))
         except Exception: pass
 
+_chat_fwd_ts = {}
 def forward_chat_to_peers(payload):
     """תגובה של תלמיד למורה אחר: לא מוצגת כאן, ומועברת הלאה למקרה שהתלמיד לא מצליח להגיע אליו ישירות."""
+    now, mid = time.time(), payload.get("msg_id")
+    if now - _chat_fwd_ts.get(mid, 0) < 1: return          # אותה הודעה מגיעה בכמה ערוצים יחד
+    if len(_chat_fwd_ts) > 500: _chat_fwd_ts.clear()
+    _chat_fwd_ts[mid] = now
     raw = json.dumps({"type": "peer_chat", "role": "teacher", "computer": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "chat": payload}, ensure_ascii=False).encode("utf-8")
     if len(raw) > 60000: return
     for ip in live_peer_teachers():
         try: udp_tx.sendto(raw, (ip, UDP_TEACHER_PORT))
         except Exception: pass
+
+def chat_ack(txt):
+    """אישור קבלה להודעת תלמיד. בלי אישור התלמיד שולח שוב."""
+    try: p = json.loads(txt)
+    except Exception: return None
+    if not isinstance(p, dict) or p.get("type") != "student_chat" or not p.get("msg_id"): return None
+    if p.get("school_symbol") and str(p["school_symbol"]) != str(SCHOOL_SYMBOL): return None
+    return {"type": "chat_ack", "msg_id": p["msg_id"], "teacher_host": TEACHER_COMP}
 
 def reply_for_student(data):
     """התשובה לתלמיד שדיווח: הפקודה האחרונה שמיועדת לו, ובשדה more – הפקודות שלפניה (סוכן ישן מתעלם מ-more)."""
@@ -1081,7 +1094,9 @@ def start_teacher_tcp_server():
                 if isinstance(req, dict) and req.get("command") == "FETCH_UPDATE":
                     serve_fetch_update(c_sock, req); return
             if data: handle_incoming(data, c_ip)
-            c_sock.sendall(reply_for_student(data).encode("utf-8"))
+            rep = reply_for_student(data)
+            if data[:200].find('"student_chat"') >= 0 and chat_ack(data): rep = json.dumps(dict(json.loads(rep), ack_host=TEACHER_COMP), ensure_ascii=False)
+            c_sock.sendall(rep.encode("utf-8"))
         except Exception: pass
         finally:
             try: c_sock.close()
@@ -1099,6 +1114,44 @@ def _push_tcp(h, b):
     resp = tcp_exchange(h, b, 1.0)
     if resp: handle_incoming(resp, h)
 
+# ---------- שידור מסך המורה: רק למחשבים שנבחרו, ורק התמונה האחרונה ----------
+comp_addrs = {}            # מחשב -> {כתובת: מתי דיווח ממנה}
+frame_pool = ThreadPoolExecutor(max_workers=40)      # נפרד מהפקודות: שידור ברשת איטית לא מעכב נעילה או הודעה
+frame_lock = threading.Lock()
+frame_now = {"id": 0, "raw": b""}
+frame_busy, frame_got = set(), {}     # frame_got: כתובת -> (טביעת התמונה האחרונה שהגיעה, מתי)
+FRAME_REPEAT = 6                      # תמונה שלא השתנתה נשלחת שוב רק פעם ב-6 שניות
+
+def frame_hosts(targets):
+    if not isinstance(targets, list) or "ALL" in targets: return set(known_student_hosts)
+    out, now = set(), time.time()
+    for c in targets:
+        ips = {ip for ip, t in list(comp_addrs.get(c, {}).items()) if now - t < 120}
+        out |= ips or {ip for ip in ((active_students.get(c) or {}).get("lan_ip"),) if _is_ipv4(ip)}
+    return out
+
+def _frame_push(h):
+    while True:
+        with frame_lock:
+            fid, raw, sig = frame_now["id"], frame_now["raw"], frame_now.get("sig")
+            got = frame_got.get(h)
+            if not raw or h not in frame_now["hosts"] or (got and got[2] == fid): frame_busy.discard(h); return
+        ok = tcp_exchange(h, raw, 1.0)
+        with frame_lock: frame_got[h] = (sig if ok else None, time.time(), fid)
+        if ok: handle_incoming(ok, h)
+
+def offer_frame(payload, raw_bytes):
+    """מחליף את התמונה הקודמת. מחשב שעוד מקבל את הקודמת יקבל אחריה ישר את האחרונה, בלי תור של תמונות ישנות."""
+    sig, now, hosts = hash(payload.get("image_b64")), time.time(), frame_hosts(payload.get("targets"))
+    with frame_lock:
+        frame_now.update(id=frame_now["id"] + 1, raw=raw_bytes, sig=sig, hosts=hosts)
+        go = [h for h in hosts if h not in frame_busy and not ((g := frame_got.get(h)) and g[0] == sig and now - g[1] < FRAME_REPEAT)]
+        frame_busy.update(go)
+    for h in go: frame_pool.submit(_frame_push, h)
+
+def stop_frames():
+    with frame_lock: frame_now["raw"] = b""; frame_got.clear()
+
 def command_tx_worker():
     global last_cmd_json
     while True:
@@ -1112,13 +1165,17 @@ def command_tx_worker():
             note_sent(payload)
             if not lan_only: relay_to_peers(payload)
         raw_bytes = raw_str.encode("utf-8")
+        if is_frame:
+            if teacher_broadcasting: offer_frame(payload, raw_bytes)
+            continue
+        if payload.get("command") in ("STOP_TEACHER_BROADCAST", "START_TEACHER_BROADCAST"): stop_frames()
         if len(raw_bytes) < 60000:
             for dst in (broadcast_targets() | set(known_student_hosts)):
                 try: udp_tx.sendto(raw_bytes, (dst, UDP_STUDENT_PORT))
                 except Exception: pass
         for shost in list(known_student_hosts):
             push_pool.submit(_push_tcp, shost, raw_bytes)
-        if not is_frame and not lan_only:
+        if not lan_only:
             push_pool.submit(cloud_post, "commands", payload)
 
 def broadcast_cmd(payload, bypass_license=False):
@@ -1507,6 +1564,7 @@ def capture_teacher_screen_b64():
     if not HAS_PIL: return ""
     try:
         img = ImageGrab.grab().resize((760, 428), Image.Resampling.BILINEAR)
+        img = img.convert("RGB").quantize(256, dither=Image.Dither.NONE)      # 256 צבעים: בערך שליש מהגודל, וגם תוכנת תלמיד ישנה יודעת להציג
         buf = io.BytesIO(); img.save(buf, format="PNG", optimize=True)
         return base64.b64encode(buf.getvalue()).decode("ascii")
     except Exception: return ""
@@ -1539,7 +1597,7 @@ def handle_incoming(raw_str, sender_ip=None):
     if payload.get("school_symbol") and str(payload.get("school_symbol")) != str(SCHOOL_SYMBOL):
         return
 
-    if payload.get("role") == "teacher" and payload.get("type") in ("class_registry", "peer_cmd", "peer_chat"):
+    if payload.get("role") == "teacher" and payload.get("type") in ("class_registry", "peer_cmd", "peer_chat", "peer_tel"):
         if payload.get("computer") == TEACHER_COMP or not SCHOOL_SYMBOL or str(payload.get("school_symbol")) != str(SCHOOL_SYMBOL): return
         pip = sender_ip or str(payload.get("ip") or "")        # גם מהענן: המורה מצרפת את הכתובת שלה ברשת
         if pip and pip != MY_TEACHER_IP and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", pip): peer_teachers[pip] = time.time()
@@ -1551,6 +1609,10 @@ def handle_incoming(raw_str, sender_ip=None):
             t = payload.get("chat")
             if isinstance(t, dict) and t.get("type") == "student_chat" and t.get("to_teacher") == TEACHER_COMP:
                 handle_incoming(json.dumps(t, ensure_ascii=False), None)
+                ack = chat_ack(json.dumps(t))              # אישור ישר לתלמיד, כדי שיפסיק לשלוח שוב
+                if ack and _is_ipv4(t.get("lan_ip")):
+                    try: udp_tx.sendto(json.dumps(ack).encode("utf-8"), (t["lan_ip"], UDP_STUDENT_PORT))
+                    except Exception: pass
             return
         if payload.get("type") == "peer_tel":       # דיווח של תלמיד שמורה אחרת קיבלה – כך כל המורות רואות את כל התלמידים ואת השיוכים שלהם
             t = payload.get("tel")
@@ -1566,18 +1628,24 @@ def handle_incoming(raw_str, sender_ip=None):
     ptype, comp = payload.get("type"), payload.get("computer")
     if not comp or payload.get("role") == "teacher": return
 
+    # דיווח דרך מורה אחרת נחוץ רק כשהתלמיד לא מגיע אליי ישירות (הדיווח הישיר טרי ומלא יותר)
+    via_peer = bool(payload.pop("_via_peer", False))
+    if via_peer and time.time() - (active_students.get(comp) or {}).get("direct_seen", 0) < 15: return
+
     # למידת רשתות: כל תלמיד שנראה (בכל ערוץ) מוסיף את כתובתו ואת תת-הרשת שלו לסריקה
     for ip in (sender_ip, payload.get("lan_ip")):
         if ip: add_known_host(ip)
 
     if ptype == "telemetry":
-        note_site_request(comp, payload.get("exam_req") if payload.get("exam_mode") else None)
+        if sender_ip: comp_addrs.setdefault(comp, {})[sender_ip] = time.time()
+        if not via_peer: note_site_request(comp, payload.get("exam_req") if payload.get("exam_mode") else None)      # בקשת קישור מוצגת אצל המורה שקיבלה אותה מהתלמיד
         inc_tid = str(payload.get("help_ticket_id", ""))
         inc_hlp = bool(payload.get("help_requested", False))
         if help_muted(comp, inc_tid if inc_hlp else ""): inc_hlp = False
 
         if inc_hlp and inc_tid and inc_tid not in dismissed_help_tickets:
             sticky_help_active[comp] = inc_tid
+        elif via_peer and not inc_hlp: sticky_help_active.pop(comp, None)      # הודעת הביטול הגיעה רק למורה האחרת
 
         is_hlp_now = comp in sticky_help_active
         cur_tid_now = sticky_help_active.get(comp, "")
@@ -1585,8 +1653,8 @@ def handle_incoming(raw_str, sender_ip=None):
         st_nm = payload.get("student_name") or comp
         prev = active_students.get(comp, {})
         new_thumb = payload.get("thumb_b64", "") or prev.get("thumb_b64", "")
-        diag = {k: prev[k] for k in ("rx", "rx_seen", "skew") if k in prev}
-        via_peer = bool(payload.pop("_via_peer", False))
+        diag = {k: prev[k] for k in ("rx", "rx_seen", "skew", "direct_seen") if k in prev}
+        if sender_ip: diag["direct_seen"] = time.time()
         if sender_ip or via_peer:                    # ברשת המקומית: הדיווח טרי – אפשר לבדוק שעון ופקודות שהגיעו
             try: diag["skew"] = float(payload.get("ts")) - time.time()
             except Exception: pass
@@ -1606,7 +1674,8 @@ def handle_incoming(raw_str, sender_ip=None):
             "thumb_b64": new_thumb, "last_seen": time.time(), "kid": str(payload.get("kid", "") or ""),
             "lic_valid": payload.get("lic_valid"), **diag
         }
-        try: note_seat(comp, payload)
+        try:
+            if not via_peer or isinstance(payload.get("lic_mark"), dict): note_seat(comp, payload)      # דרך מורה אחרת: רק מושב שכבר סומן
         except Exception: pass
         if sender_ip and not via_peer:
             try: forward_tel_to_peers(comp, payload)
@@ -1616,9 +1685,11 @@ def handle_incoming(raw_str, sender_ip=None):
             except Exception: pass
     elif ptype == "student_chat":
         mid = payload.get("msg_id")
-        if mid and mid in seen_msg_ids: return
-        if mid: seen_msg_ids.add(mid)
         to = str(payload.get("to_teacher") or "")
+        if mid and mid in seen_msg_ids:
+            if to and to != TEACHER_COMP and sender_ip: forward_chat_to_peers(payload)      # התלמיד שולח שוב = המורה שלו עוד לא אישר
+            return
+        if mid: seen_msg_ids.add(mid)
         if to and to != TEACHER_COMP:                # התלמיד ענה להודעה של מורה אחר
             if sender_ip: forward_chat_to_peers(payload)
             return
@@ -1658,7 +1729,10 @@ def udp_listener():
                 txt = d.decode("utf-8")
                 handle_incoming(txt, a[0])
                 # עונים לתלמיד לכתובת ולפורט שמהם שלח: תשובה עוברת את חומת האש שלו גם כשאי אפשר לפנות אליו ישירות
-                if txt[:300].find('"telemetry"') >= 0 and txt[:300].find('"role": "student"') >= 0:
+                if txt[:200].find('"student_chat"') >= 0 and txt[:200].find('"peer_chat"') < 0:
+                    ack = chat_ack(txt)
+                    if ack: s.sendto(json.dumps(ack).encode("utf-8"), a)
+                elif txt[:300].find('"telemetry"') >= 0 and txt[:300].find('"role": "student"') >= 0 and txt[:300].find('"peer_tel"') < 0:
                     rep = reply_for_student(txt).encode("utf-8")
                     if len(rep) < 60000: s.sendto(rep, a)
             except Exception: pass
