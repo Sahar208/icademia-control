@@ -140,6 +140,34 @@ try:
     click(*mid(button("⋯ עוד ▾"))); sent.clear(); click(*mid(row(opened[-1], "שמות")))
     ck("names command", [c for c, _ in sent] == ["ASK_NAME"], sent)
     click(*mid(button("36 מסכים"))); shot("matrix"); ck("36 screens view", G["display_mode"] == "MATRIX36")
+    # קריאות עזרה: רק מהכיתה שנבחרה, ומתלמידים בלי כיתה
+    app.update(); G["active_students"].clear(); G["sticky_help_active"].clear(); G["CURRENT_CLASS"][0] = "ח1"
+    def tel(c, cls, on=True, tid=None):
+        G["handle_incoming"](json.dumps({"type": "telemetry", "role": "student", "computer": c, "student_name": "שם " + c, "version": "29", "classes": cls,
+            "help_requested": on, "help_ticket_id": (tid or "T-" + c) if on else "", "ts": time.time()}))
+    def call(c):
+        G["handle_incoming"](json.dumps({"type": "student_chat", "msg_id": f"HELP-{c}-{time.time()}", "help_ticket_id": "T-" + c, "computer": c, "student_name": "שם " + c, "text": "✋ מבקש/ת עזרה מהמורה!"}))
+    def banner():
+        t = [w.cget("text") for w in walk(app) if isinstance(w, tk.Label) and "קריאת עזרה מתלמיד" in str(w.cget("text")) and w.winfo_ismapped()]
+        return sorted(c for c in ("MINE", "OTHER", "FREE", "NEW") if any(f"({c})" in x for x in t))
+    def log(): return " ".join(str(x) for w in walk(app) if isinstance(w, tk.Listbox) for x in w.get(0, "end"))
+    tel("MINE", ["כיתה ח'1"], False); tel("OTHER", ["ח2"], False); tel("FREE", [], False)
+    call("OTHER"); pump(1.2)
+    ck("call from another class: no alert", banner() == [], banner()); ck("call from another class: not in the log", "OTHER" not in log(), log())
+    call("MINE"); call("FREE"); tel("MINE", ["ח1"]); tel("FREE", []); tel("OTHER", ["ח2"]); pump(1.2)
+    ck("own class and unassigned are shown", banner() == ["FREE", "MINE"], banner()); ck("own call is in the log", "(MINE)" in log(), log())
+    shot("help_my_class")
+    sent.clear(); click(*mid(next(b for b in walk(app) if isinstance(b, tk.Button) and "סמן טופל" in b.cget("text") and b.winfo_ismapped()))); pump(1)
+    ck("handled clears only what was shown", len(sent) == 1 and sent[0][0] == "CLEAR_HELP" and sorted(sent[0][1]) == ["FREE", "MINE"], sent)
+    ck("the other class's call is still open", list(G["sticky_help_active"]) == ["OTHER"], G["sticky_help_active"])
+    pick = next(w for w in walk(app) if w.winfo_class() == "TCombobox" and w.get() == "ח1")
+    pick.set("ח2"); pump(1.2); ck("switching class shows its open call", banner() == ["OTHER"], banner())
+    pick.set("ח1"); pump(1.2); ck("switching back hides it", banner() == [], banner())
+    tel("OTHER", ["ח2"], False); pump(1.2); pick.set("ח2"); pump(1.2)
+    ck("a call handled by its own teacher does not come back", banner() == [], banner())
+    call("NEW"); pump(1.2); ck("unknown computer: waits for its class", banner() == [] and "NEW" not in log(), (banner(), log()))
+    tel("NEW", ["ח2"]); pump(1.2); ck("then shown to its class", banner() == ["NEW"] and "(NEW)" in log(), (banner(), log()))
+    pick.set(""); tel("OTHER", ["ח1"], tid="T2"); pump(1.2); ck("no class chosen: all calls are shown", banner() == ["NEW", "OTHER"], banner())
 except Exception:
     traceback.print_exc(); ck("no exception", False, traceback.format_exc()[-500:]); shot("error")
 print("failed:", fails)
