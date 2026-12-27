@@ -1149,7 +1149,7 @@ def note_site_request(comp, req):
     if time.time() - answered_site_reqs.get(str(req["id"]), 0) < 15: return
     if str(req["id"]) not in logged_site_reqs:
         logged_site_reqs.add(str(req["id"]))
-        incoming_chats.put(((active_students.get(comp) or {}).get("student_name") or comp, comp, "🌐 מבקש/ת לפתוח קישור במבחן: " + str(req["url"])[:200]))
+        incoming_chats.put(((active_students.get(comp) or {}).get("student_name") or comp, comp, "🌐 מבקש/ת לפתוח קישור במבחן: " + str(req["url"])[:200], False))
     if (exam_site_reqs.get(comp) or {}).get("id") != str(req["id"]): exam_site_reqs.pop(comp, None)     # בקשה חדשה נכנסת לסוף הרשימה
     exam_site_reqs[comp] = {"id": str(req["id"]), "url": str(req["url"])[:500], "note": str(req.get("note", ""))[:120]}
 
@@ -1174,6 +1174,30 @@ def _site_answered(reqs):
     for c, q in reqs.items():
         answered_site_reqs[q["id"]] = time.time()
         if (exam_site_reqs.get(c) or {}).get("id") == q["id"]: exam_site_reqs.pop(c, None)
+
+def help_is_mine(comp):
+    """האם קריאת העזרה של התלמיד שייכת לכיתה שנבחרה למעלה. None = עוד לא ידוע (התלמיד עוד לא דיווח באיזו כיתה הוא).
+    תלמיד בלי כיתה מוצג לכל מורה, כדי שהקריאה שלו לא תלך לאיבוד. כך גם כשלא נבחרה כיתה."""
+    k = norm_class(CURRENT_CLASS[0])
+    if not k: return True
+    i = active_students.get(comp) or {}
+    if i.get("no_report") and time.time() - i.get("last_seen", 0) < 10: return None
+    cl = i.get("classes") or []
+    return not cl or any(norm_class(x) == k for x in cl)
+
+def my_help_calls():
+    """הקריאות הפתוחות של הכיתה שלי. קריאה מכיתה אחרת נשמרת בשקט ותוצג אם עוברים לכיתה הזו,
+    ונמחקת כשהתלמיד כבר לא מבקש עזרה (המורה שלו טיפל) או שהמחשב נותק."""
+    mine = []
+    for c in list(sticky_help_active):
+        m = help_is_mine(c)
+        if m: mine.append(c)
+        elif m is False:
+            i = active_students.get(c) or {}
+            if not i.get("help_now", True) or time.time() - i.get("last_seen", 0) > 120:
+                sticky_help_active.pop(c, None)
+                if c in active_students: active_students[c].update(help_requested=False, help_ticket_id="")
+    return mine
 
 def clear_student_help_immediately(comp_list):
     for c in comp_list:
@@ -1539,7 +1563,7 @@ def handle_incoming(raw_str, sender_ip=None):
             "student_name": st_nm,
             "name_locked": payload.get("name_locked", False),
             "help_requested": is_hlp_now,
-            "help_ticket_id": cur_tid_now,
+            "help_ticket_id": cur_tid_now, "help_now": inc_hlp,
             "battery": payload.get("battery", 100),
             "active_window": payload.get("active_window", "שולחן עבודה"),
             "is_locked": payload.get("is_locked", False), "exam_mode": payload.get("exam_mode", False),
@@ -1565,10 +1589,11 @@ def handle_incoming(raw_str, sender_ip=None):
             if tid not in dismissed_help_tickets:
                 sticky_help_active[comp] = tid
                 if comp not in active_students:
-                    active_students[comp] = {"version": "0", "classes": [], "net_type": "קווי", "lan_ip": payload.get("lan_ip") or sender_ip or "", "student_name": st_nm, "name_locked": False, "help_requested": True, "help_ticket_id": tid, "battery": 100, "active_window": "", "is_locked": False, "exam_mode": False, "thumb_b64": "", "last_seen": time.time()}
+                    active_students[comp] = {"version": "0", "classes": [], "net_type": "קווי", "lan_ip": payload.get("lan_ip") or sender_ip or "", "student_name": st_nm, "name_locked": False, "help_requested": True, "help_ticket_id": tid, "battery": 100, "active_window": "", "is_locked": False, "exam_mode": False, "thumb_b64": "", "last_seen": time.time(), "no_report": True}
                 else:
                     active_students[comp]["help_requested"] = True
                     active_students[comp]["help_ticket_id"] = tid
+                    active_students[comp]["help_now"] = True
         elif mid and str(mid).startswith("UNHELP-"):
             old_tid = sticky_help_active.pop(comp, None)
             if old_tid: dismissed_help_tickets.add(old_tid)
@@ -1577,7 +1602,7 @@ def handle_incoming(raw_str, sender_ip=None):
                 if tid2: dismissed_help_tickets.add(tid2)
                 active_students[comp]["help_requested"] = False
                 active_students[comp]["help_ticket_id"] = ""
-        incoming_chats.put((st_nm, comp, txt))
+        incoming_chats.put((st_nm, comp, txt, str(mid or "").startswith(("HELP-", "UNHELP-", "HBLOCK-"))))
     elif ptype == "screen_frame": live_frames[comp] = payload.get("image_b64", "")
 
 def udp_listener():
@@ -2061,9 +2086,11 @@ def build_dashboard():
     floating_help_win = [None]
     floating_help_lbl = [None]
 
+    help_shown = [[]]
+
     def _dismiss_all_help_banner():
-        waiting = list(sticky_help_active.keys()) + [c for c, inf in active_students.items() if inf.get("help_requested")]
-        if waiting: clear_student_help_immediately(list(set(waiting)))
+        if help_shown[0]: clear_student_help_immediately(help_shown[0])      # רק מי שמוצג בהתראה, לא קריאות של כיתות אחרות
+        help_shown[0] = []
         help_banner.pack_forget()
         if floating_help_win[0] is not None:
             try: floating_help_win[0].destroy()
@@ -2074,7 +2101,7 @@ def build_dashboard():
     mkbtn(help_banner, "✓ סמן טופל (סגור התראה)", "#ffffff", "#92400e", _dismiss_all_help_banner, padx=10, pady=2).pack(side=tk.LEFT, padx=3)
 
     def sync_help_alert_ui():
-        waiting_comps = list(sticky_help_active.keys())
+        waiting_comps = help_shown[0] = my_help_calls()
         waiting_help = []
         for c in waiting_comps:
             inf = active_students.get(c, {})
@@ -3244,9 +3271,14 @@ def build_dashboard():
         sync_help_alert_ui()
         sync_site_requests_ui()
 
+        wait_chats = []
         while not incoming_chats.empty():
-            sn, cp, tx = incoming_chats.get()
+            sn, cp, tx, is_help = m_ = incoming_chats.get()
+            if is_help and not help_is_mine(cp):
+                if help_is_mine(cp) is None: wait_chats.append(m_)
+                continue
             chat_lb.insert(0, f"[{time.strftime('%H:%M:%S')}] {sn} ({cp}): {tx}")
+        for m_ in wait_chats: incoming_chats.put(m_)
         vis = get_vis()
         view_count_lbl.config(text=rtl(f"({len(vis)} מתוך {len(active_students)})"))
         saved = tr.selection()
