@@ -6,6 +6,7 @@ import concurrent.futures, webbrowser
 import random
 from concurrent.futures import ThreadPoolExecutor
 import icad_core as core
+import icad_net as net
 import icad_ui as ui
 from icad_menu import PopMenu, IconLabel, split_icon, icon, icon_px, rtl
 
@@ -960,9 +961,14 @@ def pending_resend_loop():
             except Exception: pass
 host_ok, host_fail = {}, {}
 scan_info = {"msg": "מתחיל סריקה…", "targets": 0, "cursor": 0}
-discover_now = threading.Event()
+discover_now, patient_now = threading.Event(), threading.Event()
+host_port = {}             # כתובת -> הפורט שענה, רק כשזה לא הפורט הרגיל
+patient_hosts = {}         # מחשבים שנמצאו רק בחיבור הסבלני: גם הפקודות אליהם מחכות יותר
+veyon_seen = {}            # כתובת -> מתי Veyon ענה שם
+patient_info = {"t": 0.0, "n": 0, "found": 0}
 push_pool = ThreadPoolExecutor(max_workers=48)
 scan_pool = ThreadPoolExecutor(max_workers=96)
+patient_pool = ThreadPoolExecutor(max_workers=16)
 
 udp_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 try: udp_tx.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -1033,8 +1039,9 @@ def recv_all(sock, limit=12 * 1024 * 1024):
     return b"".join(chunks)
 
 def tcp_exchange(host, raw_bytes, connect_timeout=1.0, io_timeout=4.0):
+    if host in patient_hosts and time.time() - host_ok.get(host, 0) < 600: connect_timeout = max(connect_timeout, 3.0)
     try:
-        cs = socket.create_connection((host, CTRL_PORT), timeout=connect_timeout)
+        cs = socket.create_connection((host, host_port.get(host, CTRL_PORT)), timeout=connect_timeout)
         try:
             cs.settimeout(io_timeout)
             cs.sendall(raw_bytes)
@@ -1232,6 +1239,55 @@ def veyon_mesh_discovery_loop():
             pass
         cycle += 1
         time.sleep(2.5)
+
+def patient_connect_pass():
+    """סיבוב אחד בשיטה של Veyon, על כל כתובת שלא ענתה לאחרונה: כמה שניות המתנה, בפורט שלנו ובפורט של Veyon."""
+    now = time.time()
+    todo = [h for h in list(dict.fromkeys(list(known_student_hosts) + build_scan_targets())) if now - host_ok.get(h, 0) > 60]
+    patient_info["n"] = len(todo)
+    if not todo: patient_info["t"] = now; return
+    cur = patient_info.get("cursor", 0) % len(todo); todo = (todo[cur:] + todo[:cur])[:1024]
+    patient_info["cursor"] = cur + len(todo)
+    ping = json.dumps({"command": "PING_STUDENT", "teacher_ip": MY_TEACHER_IP, "teacher_host": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "ts": now}).encode("utf-8")
+    def _try(ip, port):
+        if port == CTRL_PORT: host_port.pop(ip, None)
+        else: host_port[ip] = port
+        if poll_host(ip, ping, net.PATIENT_TIMEOUT, False):
+            patient_hosts[ip] = time.time(); patient_info["found"] += 1; return True
+        host_port.pop(ip, None)
+    def _opened(ip, port, sock):
+        def _w():
+            try:
+                veyon = port == net.VEYON_PORT and net.is_veyon(sock)
+            finally: sock.close()
+            if veyon: veyon_seen[ip] = time.time()
+            # הפורט הרגיל קודם: בנוסף נפנה רק אם הוא לא ענה
+            elif port == CTRL_PORT or time.time() - host_ok.get(ip, 0) > 60: _try(ip, port)
+        patient_pool.submit(_w)
+    net.probe([(h, CTRL_PORT) for h in todo], _opened)
+    time.sleep(1.0)
+    net.probe([(h, net.VEYON_PORT) for h in todo if now - host_ok.get(h, 0) > 60 and now - veyon_seen.get(h, 0) > 600], _opened)
+    patient_info["t"] = time.time()
+
+def patient_connect_loop():
+    """רץ לצד הסריקה המהירה ולא מאט אותה."""
+    n = 0
+    time.sleep(6)
+    while True:
+        try: patient_connect_pass()
+        except Exception: pass
+        n += 1
+        patient_now.wait(15 if n < 4 else 120); patient_now.clear()
+
+def cloud_hello_loop():
+    """"אני כאן" בענן, פעם ב-4 דקות: תלמיד ברשת אחרת לומד מזה את כתובת המורה ופונה אליה בעצמו, כמו תלמיד קווי.
+    נשלח לחדר הפתוח, כי תלמיד שעוד לא קיבל מפתח קורא רק אותו. כל גרסאות הסוכן כבר מבינות את ההודעה."""
+    while True:
+        try:
+            if SCHOOL_SYMBOL and _is_ipv4(MY_TEACHER_IP) and not MY_TEACHER_IP.startswith(("127.", "169.254.")):
+                _ntfy_post(current_cloud_room("commands"), wrap_cloud_msg({"command": "PING_STUDENT", "teacher_ip": MY_TEACHER_IP, "school_symbol": SCHOOL_SYMBOL, "ts": time.time()}))
+        except Exception: pass
+        time.sleep(240)
 
 def _poll_rooms(rooms):
     url = core.cloud_poll_url(rooms, "100s")          # בקשה אחת לכל החדרים
@@ -1544,7 +1600,7 @@ def handle_incoming(raw_str, sender_ip=None):
             "active_window": payload.get("active_window", "שולחן עבודה"),
             "is_locked": payload.get("is_locked", False), "exam_mode": payload.get("exam_mode", False),
             "thumb_b64": new_thumb, "last_seen": time.time(), "kid": str(payload.get("kid", "") or ""),
-            "lic_valid": payload.get("lic_valid"), **diag
+            "lic_valid": payload.get("lic_valid"), "port2": str(payload.get("port2") or ""), **diag
         }
         try: note_seat(comp, payload)
         except Exception: pass
@@ -1656,7 +1712,7 @@ def open_network_dialog():
         if n not in net_cfg["manual"]:
             net_cfg["manual"].append(n); save_net_cfg()
         if n in net_cfg["learned"]: net_cfg["learned"].remove(n); save_net_cfg()
-        discover_now.set(); _fill()
+        discover_now.set(); patient_now.set(); _fill()
     def _remove():
         sel = lb.curselection()
         if not sel: return
@@ -1667,7 +1723,7 @@ def open_network_dialog():
         if item.startswith("🧠") and val in net_cfg["learned"]: net_cfg["learned"].remove(val)
         save_net_cfg(); _fill()
     def _scan_now():
-        discover_now.set(); scan_info["msg"] = "סריקה מיידית התחילה…"; app.after(1500, _fill)
+        discover_now.set(); patient_now.set(); scan_info["msg"] = "סריקה מיידית התחילה…"; app.after(1500, _fill)
     def _clear_hosts():
         if messagebox.askyesno("איפוס", "למחוק את רשימת המחשבים הידועים? (הם יתגלו מחדש בסריקה)"):
             known_student_hosts.clear(); save_student_hosts(); _fill()
@@ -1679,9 +1735,9 @@ def open_network_dialog():
     mkbtn(bf, "🩺 אבחון", "#ede9fe", "#5b21b6", lambda: open_diag_window(), padx=10, pady=5).pack(side=tk.LEFT, padx=3)
 
 # ---------- דיאלוג אבחון ----------
-def _port_state(host, timeout=1.2):
+def _port_state(host, timeout=3.0):       # ב-Windows סירוב מגיע רק אחרי כ-2 שניות
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.settimeout(timeout)
-    try: err = s.connect_ex((host, CTRL_PORT))
+    try: err = s.connect_ex((host, host_port.get(host, CTRL_PORT)))
     except Exception: err = -1
     finally:
         try: s.close()
@@ -1742,7 +1798,19 @@ def open_diag_window():
         if o["REFUSED"] or s_["REFUSED"]:
             add("REFUSED = המחשב חי והרשת פתוחה, אבל StudentAgent לא רץ שם. הרץ install_silent.bat כמנהל.", "warn")
         add("")
-        add("הערה: Veyon (11100) ו-iCademiA (44557) לא מתנגשים יותר.")
+        add("== חיבור נוסף, בשיטה של Veyon ==", "h")
+        now = time.time()
+        add("סיבוב אחרון: " + (f"לפני {int(now - patient_info['t'])} שניות" if patient_info["t"] else "עוד לא הסתיים (עד כדקה וחצי מהכניסה)") + f" | כתובות: {patient_info['n']}")
+        for h in sorted(patient_hosts): add(f"{h:<16} נמצא בשיטה הזו, פורט {host_port.get(h, CTRL_PORT)}", "ok")
+        talking = {i.get("lan_ip") for i in list(active_students.values()) if now - i.get("last_seen", 0) < 60}
+        only_v = sorted(h for h, t in list(veyon_seen.items()) if now - t < 1200 and h not in talking and now - host_ok.get(h, 0) > 60)
+        if only_v:
+            add(f"ב-{len(only_v)} מחשבים Veyon עונה ו-iCademiA לא: " + ", ".join(only_v[:12]) + (" …" if len(only_v) > 12 else ""), "bad")
+            add("כלומר הרשת מגיעה אליהם. להריץ שם install_silent.bat כמנהל; אם זה לא עוזר, הרשת חוסמת את פורט " + str(CTRL_PORT) + ".", "warn")
+        redo = sorted((i.get("student_name") or c) for c, i in list(active_students.items()) if i.get("port2") == "norule")
+        if redo: add(f"ב-{len(redo)} מחשבי תלמידים הפורט הנוסף (11100) עוד לא פתוח. אם הם מתחברים כרגיל אין צורך לעשות כלום; כדי לפתוח אותו מריצים שם install_silent.bat כמנהל.")
+        add("")
+        add("הערה: iCademiA עובד בפורט 44557. בפורט של Veyon (11100) הוא משתמש רק במחשב תלמיד ש-Veyon לא מותקן בו.")
         state["lines"] = L
     def _start():
         state["lines"] = None
@@ -3403,6 +3471,8 @@ def do_login(e=None):
         threading.Thread(target=update_loop, daemon=True).start()
         threading.Thread(target=teacher_heartbeat_loop, daemon=True).start()
         threading.Thread(target=veyon_mesh_discovery_loop, daemon=True).start()
+        threading.Thread(target=patient_connect_loop, daemon=True).start()
+        threading.Thread(target=cloud_hello_loop, daemon=True).start()
         threading.Thread(target=cloud_telemetry_poll_loop, daemon=True).start()
         threading.Thread(target=class_registry_share_loop, daemon=True).start()
         threading.Thread(target=pending_resend_loop, daemon=True).start()

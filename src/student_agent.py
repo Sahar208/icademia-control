@@ -5,6 +5,7 @@ import socket, json, threading, time, os, sys, queue, webbrowser, ctypes, subpro
 import random
 from concurrent.futures import ThreadPoolExecutor
 import icad_core as core
+import icad_net as net
 import icad_ui as ui
 from icad_exam import ExamGuard, KeyHook, LockGuard, Policies, save_json, set_taskbar, lock_key_blocked, open_url_in, page_key
 
@@ -333,17 +334,25 @@ def build_status_dict(include_thumb=True):
         "lock_ago": round(time.time() - (lock_since if overlay_lock is not None else lock_released), 1),
         "lic_mark": lic_mark, "lic_valid": is_license_valid(), "kid": CK.kid(),
         "thumb_b64": cached_thumb() if include_thumb else "",
-        "ts": time.time(), "rx": rx_cids[-8:]
+        "port2": port2_state[0], "ts": time.time(), "rx": rx_cids[-8:]
     }
 
-def start_student_tcp_server():
+port2_state = [""]        # הפורט הנוסף (של Veyon): ok / veyon / norule, מוצג למורה באבחון
+
+def start_second_port():
+    """בנוסף לפורט שלנו: האזנה גם בפורט של Veyon, שיש רשתות שמעבירות רק אותו מהרשת הקווית לאלחוטית."""
+    st = net.second_port_state(DATA_DIR)
+    if st == "ok" and not start_student_tcp_server(net.VEYON_PORT): st = "busy"
+    port2_state[0] = st
+
+def start_student_tcp_server(port=CTRL_PORT):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         # בכוונה בלי SO_REUSEADDR: ב-Windows הוא מאפשר לגנוב פורט מתוכנה אחרת
-        s.bind(("0.0.0.0", CTRL_PORT))
+        s.bind(("0.0.0.0", port))
         s.listen(20)
     except Exception:
-        return
+        s.close(); return False
     def _handle_client(c_sock, c_ip):
         try:
             c_sock.settimeout(3.5)
@@ -362,9 +371,22 @@ def start_student_tcp_server():
             except Exception:
                 time.sleep(0.2)
     threading.Thread(target=_accept_loop, daemon=True).start()
+    return True
+
+_push_busy, _push_fail = set(), {}      # מורות שפנייה אליהן עוד רצה / כתובת -> (כישלונות ברצף, מתי לנסות שוב)
+
+def _may_push(host):
+    """דיווח שוטף: לא מצטבר תור לכתובות של מורות שהמחשב שלהן כבוי. אחרי 5 כישלונות מנסים פעם ב-20 שניות."""
+    return host not in _push_busy and time.time() >= _push_fail.get(host, (0, 0))[1]
 
 def _push_to_teacher(host, raw_bytes):
-    resp = tcp_exchange(host, raw_bytes, 1.0)
+    try:
+        resp = tcp_exchange(host, raw_bytes, 1.0)
+        if resp: _push_fail.pop(host, None)
+        else:
+            n = _push_fail.get(host, (0, 0))[0] + 1
+            _push_fail[host] = (n, time.time() + 20 if n >= 5 else 0)
+    finally: _push_busy.discard(host)
     if resp: handle_incoming(resp, host)
 
 def tx_worker_loop():
@@ -392,7 +414,8 @@ def tx_worker_loop():
                 except Exception: pass
 
         for thost in list(known_teachers):
-            if thost not in ("255.255.255.255", "127.0.0.1"):
+            if thost not in ("255.255.255.255", "127.0.0.1") and (pkt.get("type") != "telemetry" or _may_push(thost)):
+                _push_busy.add(thost)
                 tcp_pool.submit(_push_to_teacher, thost, raw_bytes)
 
         now = time.time()
@@ -1354,6 +1377,7 @@ def update_pill():
 
 update_pill()
 start_student_tcp_server()
+threading.Thread(target=start_second_port, daemon=True).start()
 threading.Thread(target=udp_listener, daemon=True).start()
 threading.Thread(target=udp_reply_listener, daemon=True).start()
 threading.Thread(target=tx_worker_loop, daemon=True).start()
