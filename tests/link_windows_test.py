@@ -2,7 +2,7 @@
 """בדיקת החיבור הנוסף (הפורט של Veyon) על Windows אמיתי: StudentAgent.exe בנוי, מותקן עם install_silent.bat.
 רץ ב-GitHub Actions (exam-test.yml). לא להריץ על מחשב עבודה: מתקין את הסוכן ומשנה כללי חומת אש.
 שימוש: link_windows_test.py <תיקייה עם StudentAgent.exe ו-install_silent.bat>"""
-import json, os, socket, subprocess, sys, time
+import json, os, socket, subprocess, sys, tempfile, time
 sys.stdout.reconfigure(encoding="utf-8")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 import icad_net as net
@@ -12,7 +12,11 @@ fails = []
 def ck(name, ok, extra=""):
     print(f"::{'notice' if ok else 'error'} title={'PASS' if ok else 'FAIL'}::{name} {'' if ok else str(extra)[:600]}".replace("\n", " "), flush=True)
     if not ok: fails.append(name)
-def sh(cmd): return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, shell=isinstance(cmd, str), timeout=120)
+def sh(cmd):
+    """הפלט לקובץ ולא לצינור: הסוכן שההתקנה מפעילה יורש את הצינור, וההמתנה לא הייתה נגמרת."""
+    with tempfile.TemporaryFile() as f:
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=f, shell=isinstance(cmd, str), timeout=120)
+        f.seek(0); r.stdout = f.read(); return r
 def rule(name): return sh(["netsh", "advfirewall", "firewall", "show", "rule", "name=" + name, "verbose"])
 def ask(port, t=3):
     try:
