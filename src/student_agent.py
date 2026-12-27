@@ -456,7 +456,8 @@ def _send_chat(r):
     first, r["n"] = r["n"] == 0, r["n"] + 1
     r["next"] = time.monotonic() + CHAT_RETRY[min(r["n"], len(CHAT_RETRY)) - 1]
     for h in list(known_teachers):
-        if h != "127.0.0.1" and h not in r["ips"] and (first or teacher_due(h)): chat_pool.submit(_push_chat, h, raw, mid)
+        near = r["next"] - teacher_seen_at.get(h, -999) < 90              # נשמעה עכשיו ברשת: מנסים אותה בכל סיבוב
+        if h != "127.0.0.1" and h not in r["ips"] and (first or near or teacher_due(h)): chat_pool.submit(_push_chat, h, raw, mid)
 
 def chat_retry_loop():
     while True:
