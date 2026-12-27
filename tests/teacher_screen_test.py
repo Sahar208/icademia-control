@@ -171,6 +171,24 @@ try:
     call("NEW"); pump(1.2); ck("unknown computer: waits for its class", banner() == [] and "NEW" not in log(), (banner(), log()))
     tel("NEW", ["ח2"]); pump(1.2); ck("then shown to its class", banner() == ["NEW"] and "(NEW)" in log(), (banner(), log()))
     pick.set(""); tel("OTHER", ["ח1"], tid="T2"); pump(1.2); ck("no class chosen: all calls are shown", banner() == ["NEW", "OTHER"], banner())
+
+    # מחשב בגרסה ישנה ששולח קריאות בלי הפסקה, כל אחת עם מזהה אחר
+    G["sticky_help_active"].clear(); G["active_students"].clear(); pick.set("ח1"); tel("MINE", ["ח1"], False); tel("FREE", [], False)
+    def flood(n, tag):
+        for i in range(n):
+            t = f"{tag}{i}"
+            tel("MINE", ["ח1"], tid=t)
+            G["handle_incoming"](json.dumps({"type": "student_chat", "msg_id": "HELP-MINE-" + t, "help_ticket_id": t, "computer": "MINE", "student_name": "x", "text": "flood-line"}))
+            tel("MINE", ["ח1"], False)
+            G["handle_incoming"](json.dumps({"type": "student_chat", "msg_id": "UNHELP-MINE-" + t, "help_ticket_id": "", "computer": "MINE", "student_name": "x", "text": "flood-off"}))
+    flood(300, "a"); tel("MINE", ["ח1"], tid="a-last"); pump(1.2)
+    ck("flood: no alert", banner() == [], banner())
+    ck("flood: one explanation in the log", log().count("בלי הפסקה") == 1 and log().count("flood-line") <= 6, (log().count("בלי הפסקה"), log().count("flood-line")))
+    ck("flood: the computer itself stays on the board", "MINE" in G["active_students"] and not G["active_students"]["MINE"]["help_requested"])
+    tel("FREE", [], tid="free-2"); pump(1.2); ck("flood: other students still get through", banner() == ["FREE"], banner())
+    G["help_mute_until"]["MINE"] = time.time() + 5; flood(10, "b"); ck("flood goes on: the mute is extended", G["help_mute_until"]["MINE"] > time.time() + 200)
+    G["help_mute_until"]["MINE"] = 0; G["help_seen"]["MINE"].clear(); tel("MINE", ["ח1"], tid="real"); pump(1.2)
+    ck("after the mute a real call is shown", banner() == ["FREE", "MINE"], banner())
 except Exception:
     traceback.print_exc(); ck("no exception", False, traceback.format_exc()[-500:]); shot("error")
 print("failed:", fails)

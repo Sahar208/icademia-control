@@ -34,6 +34,12 @@ def shot(name):
     except Exception as e: print("shot", e)
 
 G["set_pill_collapsed"](False); pump()
+# מקש רווח לחוץ על הכפתור: כמו המחשב ששלח אלפי קריאות
+G["help_btn"].focus_force(); pump()
+for _ in range(60): G["help_btn"].event_generate("<Key-space>"); pump(.03)
+ck("a held key is one press", kinds() == ["HELP"] and G["help_seq"] == 1, (kinds(), G["help_seq"]))
+pump(1.3); press(); ck("and then it can be cancelled", kinds() == ["HELP", "UNHELP"], kinds())
+sent.clear(); G["help_times"].clear(); G["HELP_GAP"] = 0
 for _ in range(3): press(); press()                     # שלוש בקשות, כל אחת בוטלה
 ck("three calls go through", kinds() == ["HELP", "UNHELP"] * 3, kinds())
 sent.clear(); press()

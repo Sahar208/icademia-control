@@ -1175,6 +1175,27 @@ def _site_answered(reqs):
         answered_site_reqs[q["id"]] = time.time()
         if (exam_site_reqs.get(c) or {}).get("id") == q["id"]: exam_site_reqs.pop(c, None)
 
+HELP_FLOOD, HELP_FLOOD_SECS, HELP_MUTE = 6, 120, 300
+help_seen, help_mute_until = {}, {}      # תלמיד -> {מזהה קריאה: מתי הגיעה} / עד מתי הקריאות שלו מושתקות
+help_flood_lock = threading.Lock()
+
+def help_muted(comp, tid):
+    """מחשב ששולח קריאות בלי הפסקה (מקש לחוץ בגרסה ישנה, או הודעות ישנות שנערמו אצלו): יותר מ-6 קריאות שונות ב-2 דקות
+    משתיקות אותו עד 5 דקות אחרי שזה נפסק. סוכן חדש שולח לכל היותר 3, כך שתלמיד רגיל לא מגיע לכאן."""
+    now = time.time()
+    with help_flood_lock:
+        seen = {t: at for t, at in help_seen.get(comp, {}).items() if now - at < HELP_FLOOD_SECS}
+        if tid: seen.setdefault(tid, now)
+        help_seen[comp] = seen
+        was = now < help_mute_until.get(comp, 0)
+        if tid and len(seen) > HELP_FLOOD: help_mute_until[comp] = now + HELP_MUTE
+        muted = now < help_mute_until.get(comp, 0)
+    if muted and not was:
+        sticky_help_active.pop(comp, None)
+        if comp in active_students: active_students[comp].update(help_requested=False, help_ticket_id="", help_now=False)
+        incoming_chats.put(((active_students.get(comp) or {}).get("student_name") or comp, comp, "⏳ המחשב שולח קריאות עזרה בלי הפסקה. הקריאות ממנו מושתקות עד 5 דקות אחרי שזה ייפסק", True))
+    return muted
+
 def help_is_mine(comp):
     """האם קריאת העזרה של התלמיד שייכת לכיתה שנבחרה למעלה. None = עוד לא ידוע (התלמיד עוד לא דיווח באיזו כיתה הוא).
     תלמיד בלי כיתה מוצג לכל מורה, כדי שהקריאה שלו לא תלך לאיבוד. כך גם כשלא נבחרה כיתה."""
@@ -1539,6 +1560,7 @@ def handle_incoming(raw_str, sender_ip=None):
         note_site_request(comp, payload.get("exam_req") if payload.get("exam_mode") else None)
         inc_tid = str(payload.get("help_ticket_id", ""))
         inc_hlp = bool(payload.get("help_requested", False))
+        if help_muted(comp, inc_tid if inc_hlp else ""): inc_hlp = False
 
         if inc_hlp and inc_tid and inc_tid not in dismissed_help_tickets:
             sticky_help_active[comp] = inc_tid
@@ -1584,8 +1606,9 @@ def handle_incoming(raw_str, sender_ip=None):
         if mid: seen_msg_ids.add(mid)
         st_nm = payload.get("student_name") or comp
         txt = payload.get("text", "")
+        tid = str(payload.get("help_ticket_id", f"HT-{comp}-{int(time.time()*1000)}"))
+        if str(mid or "").startswith(("HELP-", "UNHELP-")) and help_muted(comp, tid if str(mid).startswith("HELP-") else ""): return
         if mid and str(mid).startswith("HELP-"):
-            tid = str(payload.get("help_ticket_id", f"HT-{comp}-{int(time.time()*1000)}"))
             if tid not in dismissed_help_tickets:
                 sticky_help_active[comp] = tid
                 if comp not in active_students:
