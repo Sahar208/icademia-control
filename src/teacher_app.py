@@ -1203,6 +1203,12 @@ def _undone(payload, comp):
     with recent_cmds_lock: later = [p for _, p in recent_cmds if back and p.get("command") == back and p.get("ts", 0) >= payload.get("ts", 0)]
     return any(not isinstance(p.get("targets"), list) or comp in p["targets"] or "ALL" in p["targets"] for p in later)
 
+def _confirmed(payload, comp):
+    """האם המחשב אישר בדיווח שלו שהפקודה הגיעה. לשמוע אותו לא מספיק: יש רשתות שבהן הדיווח עובר והפקודה לא."""
+    i = active_students.get(comp) or {}
+    if "rx" not in i or payload.get("command") in NO_RX_CMDS: return direct_ago(comp) <= CLOUD_WAIT      # אין אישור מסוג זה
+    return str(payload.get("cmd_id"))[-14:] in i["rx"]
+
 def cloud_backup(payload):
     if payload.get("command") == "REQUEST_SCREEN": return      # מסכים עוברים רק ברשת המקומית
     tg = payload.get("targets")
@@ -1212,8 +1218,8 @@ def cloud_backup(payload):
     near = [c for c in tg if c not in far]
     if not near: return
     def check():
-        """מי שלא נשמע ישירות מאז השליחה: הקשר נפל בדיוק עכשיו, והפקודה יוצאת גם בענן. אצל מי שקיבל, פקודה כפולה מסוננת."""
-        lost = [c for c in near if direct_ago(c) > CLOUD_WAIT and not _undone(payload, c)]
+        """מי שלא אישר תוך 5 שניות מקבל את הפקודה גם בענן. אם היא בכל זאת הגיעה, הכפולה מסוננת אצלו."""
+        lost = [c for c in near if not _confirmed(payload, c) and not _undone(payload, c)]
         if lost: cloud_pool.submit(cloud_post, "commands", dict(payload, targets=lost))
     t = threading.Timer(CLOUD_WAIT, check); t.daemon = True; t.start()
 

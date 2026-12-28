@@ -142,6 +142,8 @@ def teacher():
     A["d2"]["direct_seen"] = time.time() - 3; cloud.clear(); G["broadcast_cmd"]({"command": "LOCK", "targets": ["d2"]}); time.sleep(.3)
     A["d2"]["direct_seen"] = time.time() - 60; G["broadcast_cmd"]({"command": "UNLOCK", "targets": ["d2"]}); time.sleep(1.8)
     ck("a lock that was released meanwhile is not sent late", [c for c, _ in cloud] == ["UNLOCK"], cloud)
+    A["d1"]["rx"] = []; alive("d1"); cloud.clear(); G["broadcast_cmd"]({"command": "LOCK", "targets": ["d1", "d2"]}); time.sleep(.5); A["d2"]["rx"] = [G["last_sent"]["d2"][0]]; time.sleep(.5); alive("d1"); time.sleep(.9)
+    ck("heard directly but did not confirm the command: the cloud backs it up", [x for x in cloud if x[1] == ["d1"]] == [("LOCK", ["d1"])], cloud)
     A["far"].update(exam_mode=True); A["d1"].update(is_locked=True); alive("d1"); A["home"].update(is_locked=True)
     ck("a sign of life is needed only for a held computer that is cloud-only", G["held_without_lane"]() == ["far"], G["held_without_lane"]())
     A["far"]["lane_seen"] = time.time(); ck("not when the fast lane works", G["held_without_lane"]() == [])
