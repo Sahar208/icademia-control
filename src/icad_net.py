@@ -50,9 +50,41 @@ def net_family(ip):
     if len(p) != 4 or not all(x.isdigit() for x in p) or p[0] == "127" or p[:2] == ["169", "254"]: return ""
     return ".".join(p[:2] if p[0] in ("10", "172") else p[:3])
 
+HOME_10 = ("10.0", "10.1", "10.10", "10.100")      # טווחי 10 שנתבים ביתיים בארץ נותנים
+
+def org_family(ip):
+    """כמו net_family, אבל רק לטווח שמזהה ארגון (למשל 10.57). ‎192.168 ודומיו נמצאים בכל בית, ולכן לא מזהים כלום."""
+    f = net_family(ip)
+    return f if f.startswith("10.") and f not in HOME_10 else ""
+
+def same_place(ip1, net1, ip2, net2):
+    """האם שני מחשבים באותו בית ספר: יוצאים לאינטרנט מאותו מקום (מזהה מהממסר), או באותו טווח של הארגון."""
+    if is_phone_net(ip1) or is_phone_net(ip2): return False
+    return bool(net1 and net1 == net2) or bool(org_family(ip1) and org_family(ip1) == org_family(ip2))
+
+def gateway_mac():
+    """כתובת החומרה של הנתב שאליו המחשב מחובר, או "" כשאין / לא ידוע. כך מזהים שזו אותה רשת ביתית, גם כשהטווח זהה בכל בית."""
+    try:
+        import ctypes
+        api = ctypes.windll.iphlpapi; row = (ctypes.c_ulong * 14)(); mac = (ctypes.c_ubyte * 8)(); n = ctypes.c_ulong(8)
+        if api.GetBestRoute(0x08080808, 0, ctypes.byref(row)) or not row[3]: return ""      # row[3] = dwForwardNextHop
+        if api.SendARP(row[3], 0, ctypes.byref(mac), ctypes.byref(n)) or n.value != 6 or not any(mac): return ""
+        return bytes(mac[:6]).hex()
+    except Exception: return ""
+
+def home_like(ip, mac):
+    """האם הרשת יכולה להיות נתב ביתי. נקודה חמה של טלפון לא: אייפון ואנדרואיד בטווחים הקבועים, ולרוב עם כתובת חומרה אקראית (הסיבית השנייה דלוקה)."""
+    return bool(mac and net_family(ip)) and not int(mac[:2], 16) & 2 and not org_family(ip) and not is_phone_net(ip) \
+        and not str(ip).startswith(("192.168.43.", "192.168.49.", "192.168.137."))
+
+# מותר גם כשהתלמיד לא בבית הספר: רק דברים שמשחררים את המחשב, ורישום לכיתה. כל השאר הוא שליטה, והיא רק בבית הספר
+ANYWHERE = ("UNLOCK", "EXIT_EXAM", "STOP_TEACHER_BROADCAST", "CLEAR_HELP", "DISMISS_PAIRING", "ASSIGN_CLASS", "UNASSIGN_CLASS", "CLEAR_CLASSES",
+            "SET_NAME", "PING_STUDENT", "OTA_UPDATE", "LICENSE_MARK", "LICENSE_UNMARK")
+
 class SchoolNets:
     """מי מהתלמידים יצא מרשת בית הספר. רשת נחשבת של בית הספר אם תלמיד הגיע ממנה ישירות למורה, או אם נראו בה 3 מחשבים.
-    where(): "phone" = נקודה חמה של אייפון, "other" = המחשב היה היום ברשת בית הספר ועבר לרשת אחרת, "" = הכל רגיל או שאין לדעת."""
+    where(): "phone" = נקודה חמה של אייפון, "other" = המחשב היה היום ברשת בית הספר ועבר לרשת אחרת,
+    "home" = ברשת שאינה של בית הספר ולא נראה היום בבית הספר, "" = הכל רגיל או שאין לדעת."""
     MANY = 3
     def __init__(self): self.direct, self.comps = set(), {}
     def note(self, comp, ip, direct):
@@ -60,12 +92,17 @@ class SchoolNets:
         if not f or is_phone_net(ip): return
         self.comps.setdefault(f, set()).add(comp)
         if direct: self.direct.add(f)
-    def is_school(self, f, own=()): return f in self.direct or f in own or len(self.comps.get(f, ())) >= self.MANY
-    def where(self, comp, ip, own=()):
+    def is_school(self, f, own=()): return f in self.direct or f in own or (f.startswith("10.") and f not in HOME_10 and len(self.comps.get(f, ())) >= self.MANY)
+    def where(self, comp, ip, own=(), mine="", theirs=""):
+        """mine / theirs: מזהי הרשת מהממסר, של המורה ושל התלמיד."""
         f = net_family(ip)
-        if not f or self.is_school(f, own): return ""
+        if not f: return ""
         if is_phone_net(ip): return "phone"
-        return "other" if any(comp in list(c) and self.is_school(k, own) for k, c in list(self.comps.items())) else ""
+        if mine and mine == theirs: return ""
+        far = bool(mine and theirs) and not org_family(ip)      # 192.168.1 של הבית נראה כמו 192.168.1 של בית הספר: המזהה מכריע
+        if self.is_school(f, own) and not far: return ""
+        if any(comp in list(c) and self.is_school(k, own) for k, c in list(self.comps.items()) if k != f): return "other"
+        return "home" if far or not org_family(ip) else ""
 
 def is_veyon(sock, wait=1.0):
     """Veyon (פרוטוקול VNC) מציג את עצמו ראשון: "RFB ...". הסוכן שלנו שותק עד שפונים אליו."""

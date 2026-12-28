@@ -121,8 +121,9 @@ class WS:
 class Lane:
     """מחזיק את החיבור ברקע. rooms() = החדרים להאזנה עכשיו. on_lines([שורה]) = אותה צורה כמו תשובת הסקר.
     want() = האם הערוץ נחוץ כרגע. on_open = אחרי כל התחברות (להשלים מה שהוחמץ)."""
-    def __init__(self, base, rooms, on_lines, want=lambda: True, on_open=None, ctx=None, headers=None):
+    def __init__(self, base, rooms, on_lines, want=lambda: True, on_open=None, ctx=None, headers=None, on_net=None):
         self.base, self.rooms, self.on_lines, self.want, self.on_open = base, rooms, on_lines, want, on_open
+        self.on_net = on_net            # מזהה הרשת שהממסר רואה, לפני כל הודעה אחרת בחיבור
         self.ctx, self.headers, self.ws, self.fails, self.err = ctx, headers or {}, None, 0, ""
 
     def start(self):
@@ -142,7 +143,7 @@ class Lane:
 
     def _session(self):
         rooms = self.rooms()
-        ws = WS(self.base().rstrip("/") + "/ws?rooms=" + urllib.parse.quote(",".join(rooms)), self.ctx, headers=self.headers)
+        ws = WS(self.base().rstrip("/") + "/ws?rooms=" + urllib.parse.quote(",".join(rooms)) + ("&net=1" if self.on_net else ""), self.ctx, headers=self.headers)
         t0 = heard = pinged = time.monotonic()
         try:
             self.ws = ws
@@ -157,7 +158,9 @@ class Lane:
                 m = ws.recv(2.0)
                 if m is None: continue
                 heard = time.monotonic()
-                if m != "pong": self.on_lines(m.split("\n"))
+                if m.startswith('{"event":"net"'):
+                    if self.on_net: self.on_net(json.loads(m).get("net"))
+                elif m != "pong": self.on_lines(m.split("\n"))
         finally:
             self.ws = None; ws.close()
 

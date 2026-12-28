@@ -131,7 +131,7 @@ try:
     book.want.clear(); ck("teacher app reopened: learns the lock from the student", wait(lambda: (book.state(COMP) or {}).get("on"), 15), book.want)
     teacher("UNLOCK"); wait(lambda: not locked()); time.sleep(3); online[0] = False
     teacher("LOCK"); wait(locked); time.sleep(2); kill()
-    d = json.load(open(STATE)); d["seen"] -= 31 * 60; json.dump(d, open(STATE, "w"))
+    d = json.load(open(STATE)); d["seen"] -= 61 * 60; json.dump(d, open(STATE, "w"))
     start(); time.sleep(8)
     ck("no teacher around: computer that was off for long starts open, without restrictions", not locked() and policies() == orig and taskbar(), policies())
     teacher("LOCK"); wait(locked); time.sleep(2); kill(); shutil.rmtree(DATA)
