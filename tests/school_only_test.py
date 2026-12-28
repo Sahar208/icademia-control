@@ -36,7 +36,7 @@ def rules():
 def student():
     G = load("student_agent.py", "root.mainloop()"); q = G["cmd_queue"]; n = [0]
     G["detect_net_type"] = lambda: "Wi-Fi"; ran = []
-    G["power_now"] = ran.append
+    real_power, G["power_now"] = G["power_now"], ran.append
     def goto(ip, nid=""): G["get_my_lan_ip"] = lambda: ip; G["core"].note_net(nid); G["TEACHER_SEEN"][0] = 0.0; G["refresh_net_info"]()
     def send(cmd, ip=None, **k):
         while not q.empty(): q.get()
@@ -64,10 +64,10 @@ def student():
     goto("10.57.139.3"); G["_away"][0] = time.monotonic() - 500; G["release_if_left_school"](); ck("a computer that stays at school stays locked", q.empty() and G["overlay_lock"] is not None)
     G["hide_lock"]()
     if sys.platform == "win32":      # Windows אמיתי: הפקודה התקבלה אם יש כיבוי ממתין שאפשר לבטל
-        H = load("student_agent.py", "root.mainloop()"); H["POWER_DELAY"] = 500
+        G["POWER_DELAY"] = 500
         for f in ("/r", "/s"):
-            H["power_now"](f); rc = subprocess.run(["shutdown", "/a"], capture_output=True).returncode
-            ck(f"Windows accepted {f}", rc == 0 and not H["power_err"][0], (rc, H["power_err"])); time.sleep(1)
+            real_power(f); rc = subprocess.run(["shutdown", "/a"], capture_output=True).returncode
+            ck(f"Windows accepted {f}", rc == 0 and not G["power_err"][0], (rc, G["power_err"])); time.sleep(1)
 
 def teacher():
     G = load("teacher_app.py", "app.mainloop()"); G["SCHOOL_SYMBOL"] = "9"; G["MY_TEACHER_IP"] = "10.57.132.254"; now = time.time(); shown = []
@@ -91,5 +91,5 @@ def teacher():
 {"rules": rules, "student": student, "teacher": teacher}[sys.argv[1]]() if len(sys.argv) > 1 else None
 if len(sys.argv) == 1:
     for part in ("rules", "student", "teacher"):
-        if subprocess.run([sys.executable, os.path.abspath(__file__), part]).returncode: fails.append(part)
-print("failed:", fails, flush=True); sys.stdout.flush(); os._exit(1 if fails else 0)
+        if subprocess.run([sys.executable, os.path.abspath(__file__), part]).returncode != 10: fails.append(part)      # 10 = הגיע עד הסוף. התוכנה יכולה לצאת לבד עם 0
+print("failed:", fails, flush=True); sys.stdout.flush(); os._exit(1 if fails else 10 if len(sys.argv) > 1 else 0)
