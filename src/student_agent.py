@@ -343,7 +343,7 @@ def build_status_dict(include_thumb=True):
         "lock_ago": round(time.time() - (lock_since if overlay_lock is not None else lock_released), 1),
         "lic_mark": lic_mark, "lic_valid": is_license_valid(), "kid": CK.kid(),
         "thumb_b64": cached_thumb() if include_thumb else "",
-        "port2": port2_state[0], "ts": time.time(), "rx": rx_cids[-8:]
+        "port2": port2_state[0], "net": core.net_id(), "power_err": power_err[0], "ts": time.time(), "rx": rx_cids[-8:]
     }
 
 port2_state = [""]        # הפורט הנוסף (של Veyon): ok / veyon / norule, מוצג למורה באבחון
@@ -491,8 +491,32 @@ def drop_help_chats():
 def refresh_net_info():
     global MY_LAN_IP, NET_TYPE
     old, MY_LAN_IP = MY_LAN_IP, get_my_lan_ip()
-    if net.net_family(old) != net.net_family(MY_LAN_IP): TEACHER_SEEN[0] = 0.0      # עברנו רשת: הערוץ המהיר נפתח מיד. מורה שעדיין מגיעה אלינו תירשם שוב תוך שניות
+    if net.net_family(old) != net.net_family(MY_LAN_IP): TEACHER_SEEN[0] = 0.0; lane_here[0] = -1e9      # עברנו רשת: הערוץ המהיר נפתח מיד. מורה שעדיין מגיעה אלינו תירשם שוב תוך שניות
     NET_TYPE = detect_net_type()
+
+# ---------- שליטה רק בבית הספר ----------
+lane_here = [-1e9]         # מתי שמענו בענן מורה שנמצאת באותו בית ספר
+last_school = [-1e9]       # מתי היינו לאחרונה בבית הספר (מאז שהמחשב נדלק)
+RECENT_SCHOOL = 2 * 3600   # מי שיצא מהרשת באמצע היום ממשיך לדווח, כדי שהמורה תקבל התרעה. מי שבבית לא מדווח בערוץ המהיר
+
+def at_school(payload):
+    """האם פקודה שהגיעה מהענן נשלחה ממורה שנמצאת איתנו בבית הספר. מורה שפנתה אלינו ברשת המקומית תמיד נחשבת."""
+    ip = get_my_lan_ip()
+    if net.net_family(ip) != net.net_family(MY_LAN_IP): refresh_net_info()
+    ok = teacher_near() or net.same_place(ip, core.net_id(), payload.get("teacher_ip"), str(payload.get("net") or ""))
+    if ok: last_school[0] = time.monotonic()
+    return ok
+
+_away = [None]
+def release_if_left_school():
+    """מחשב שננעל בבית הספר והגיע לרשת אחרת משתחרר לבד אחרי 2 דקות: בבית אין שליטה, וגם אין מי שישחרר."""
+    here, now = net.net_family(MY_LAN_IP), time.monotonic()
+    held = overlay_lock is not None or broadcast_active_flag or broadcast_win is not None
+    if not (held and here and lock_net and here != lock_net) or teacher_near() or now - lane_here[0] < 100: _away[0] = None; return
+    if _away[0] is None: _away[0] = now
+    elif now - _away[0] >= 110:
+        _away[0] = None
+        cmd_queue.put(("UNLOCK", None)); cmd_queue.put(("STOP_BROADCAST", None))
 
 def net_info_loop():
     """כתובת, סוג הרשת ושמות מורה ידניים: פעולות איטיות, מחוץ למסלול השליחה."""
@@ -501,7 +525,7 @@ def net_info_loop():
             try: _remember_teacher(socket.gethostbyname(nm))
             except Exception: pass
         time.sleep(30)
-        try: refresh_net_info()
+        try: refresh_net_info(); release_if_left_school()
         except Exception: pass
 
 def _next_tx(last_status):
@@ -644,7 +668,10 @@ def _lane_lines(lines):
             if p.get("type") == "chat_ack":
                 if COMPUTER_NAME in (p.get("targets") or []): note_chat_ack(str(p.get("msg_id")), "lane", str(p.get("teacher_host") or ""))
                 continue
-            if p.get("teacher_ip"): lane_teacher[0] = time.monotonic()
+            if p.get("teacher_ip"):
+                now = time.monotonic()
+                if at_school(p): lane_here[0] = lane_teacher[0] = now
+                elif now - last_school[0] < RECENT_SCHOOL: lane_teacher[0] = now
             if p.get("command") == "PING_STUDENT" and p.get("lane"):
                 teacher_clk[str(p.get("teacher_ip"))] = float(p["ts"]) - time.time()       # הודעה חיה: כך שעון לא מכוון לא פוסל פקודות
                 continue      # רק "אני מקשיבה": הדיווח הבא יוצא לפי _lane_status
@@ -655,7 +682,7 @@ def _lane_lines(lines):
 def start_lane():
     global lane
     lane = icad_lane.Lane(lambda: core.relay_bases()[0], lambda: _cmd_rooms()[2] if SCHOOL_SYMBOL else [], _lane_lines,
-                          want=lambda: bool(SCHOOL_SYMBOL) and not teacher_near(), on_open=_poll_now.set, ctx=_ssl_ctx, headers=PLAIN_HEADERS).start()
+                          want=lambda: bool(SCHOOL_SYMBOL) and not teacher_near(), on_open=_poll_now.set, ctx=_ssl_ctx, headers=PLAIN_HEADERS, on_net=core.note_net).start()
 
 def cloud_command_poll_loop():
     time.sleep(random.random() * 30)       # פיזור: לא כל הכיתה פונה לענן באותה שנייה
@@ -723,12 +750,13 @@ LOCK_OFF_MAX = 30 * 60         # מחשב שהיה כבוי יותר מזה לא
 LOCK_AGE_MAX = 4 * 3600        # וגם נעילה שהתחילה לפני יותר מזה לא חוזרת – שלא יישאר מחשב נעול בלי מורה
 AGENT_START = time.time()
 lock_since = 0.0
+lock_net = ""                  # באיזו רשת המחשב היה כשננעל
 lock_released = 0.0            # השחרור האחרון (מורה, SOS, אדמין) – נעילה שקדמה לו לא חוזרת
 try: lock_released = float(json.loads(open(LOCK_FILE, encoding="utf-8").read()).get("released", 0))
 except Exception: pass
 
 def save_lock_state():
-    try: save_json(LOCK_FILE, {"on": overlay_lock is not None, "since": lock_since, "seen": time.time(), "released": lock_released})
+    try: save_json(LOCK_FILE, {"on": overlay_lock is not None, "net": lock_net, "since": lock_since, "seen": time.time(), "released": lock_released})
     except Exception: pass
 
 def apply_lock_state(on, ts):
@@ -744,18 +772,21 @@ def replayed_lock(payload):
 
 def resume_lock():
     """בעליית הסוכן: מחזיר נעילה שנקטעה בהפעלה מחדש או בסגירת התוכנה."""
+    global lock_net
     try:
         st = json.loads(open(LOCK_FILE, encoding="utf-8").read())
         since, seen = float(st["since"]), float(st["seen"])
     except Exception: return
+    lock_net = str(st.get("net") or "")
     now = time.time()
     if st.get("on") and now - seen <= LOCK_OFF_MAX and now - since <= LOCK_AGE_MAX: show_lock(since)
     # אחרת עולה פתוח, ואם המורה עדיין מחזיקה אותו נעול – הנעילה חוזרת כשהוא מתחבר אליה
 
 def show_lock(since=None):
-    global overlay_lock, sos_challenge, lock_since
+    global overlay_lock, sos_challenge, lock_since, lock_net
     if not is_license_valid() or overlay_lock is not None: return
     lock_since = since or time.time()
+    if not since or not lock_net: lock_net = net.net_family(MY_LAN_IP) or lock_net       # נעילה שחזרה אחרי הדלקה שומרת את הרשת המקורית
     sos_challenge = str(int(time.time()) % 8999 + 1000)
     overlay_lock = tk.Toplevel(root)
     save_lock_state()                      # מיד: גם כיבוי באותו רגע לא מבטל את הנעילה
@@ -1030,6 +1061,22 @@ def _power_cmd_once(cid):
         except Exception: return False      # לא נשמר = אי אפשר למנוע לולאה, עדיף לא לבצע
     return True
 
+POWER_DELAY = 3
+power_err = [""]           # Windows סירב לכבות או להפעיל מחדש: המורה רואה את זה בלוח
+
+def power_now(flag):
+    """כיבוי (/s) או הפעלה מחדש (/r). אם Windows מסרב, ניסיון שני בדרך אחרת, ואם גם הוא נכשל המורה יודעת."""
+    power_err[0], rc = "", -1
+    exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "shutdown.exe")
+    try: rc = subprocess.run([exe, flag, "/f", "/t", str(POWER_DELAY)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WIN, timeout=20).returncode
+    except Exception: pass
+    if rc in (0, 1115, 1190): return               # 1115 / 1190 = כיבוי כבר בדרך
+    try:
+        rc2 = subprocess.run(["powershell", "-NoProfile", "-Command", ("Restart" if flag == "/r" else "Stop") + "-Computer -Force -ErrorAction Stop"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WIN, timeout=40).returncode
+    except Exception: rc2 = -1
+    if rc2 != 0: power_err[0] = str(rc); send_instant_status_ping()
+
 def handle_incoming(raw_str, sender_ip=None):
     global SCHOOL_NAME, SCHOOL_SYMBOL, student_name, name_locked, pill_hidden, help_requested, help_ticket_id, help_seq, broadcast_active_flag, lic_mark, last_url_opened, last_url_time
     try: payload = json.loads(raw_str)
@@ -1067,7 +1114,7 @@ def handle_incoming(raw_str, sender_ip=None):
     # מורים נלמדים רק מהודעות שנראות כמו הודעת מורה (לא מכל מי שנוקש על הפורט)
     if payload.get("teacher_ip") or payload.get("command"):
         _remember_teacher(sender_ip)
-        if sender_ip: TEACHER_SEEN[0] = time.time(); teacher_seen_at[sender_ip] = time.monotonic()
+        if sender_ip: TEACHER_SEEN[0] = time.time(); teacher_seen_at[sender_ip] = last_school[0] = time.monotonic()
     if payload.get("teacher_ip") and payload.get("teacher_host"): teacher_names[str(payload["teacher_ip"])] = str(payload["teacher_host"])
     for k_host in (payload.get("teacher_ip"), payload.get("teacher_host")):
         _remember_teacher(k_host)
@@ -1148,6 +1195,8 @@ def handle_incoming(raw_str, sender_ip=None):
         SCHOOL_NAME = payload.get("school_name")
         try: open(SCHOOL_NAME_FILE, "w", encoding="utf-8").write(SCHOOL_NAME)
         except Exception: pass
+
+    if not sender_ip and c0 not in net.ANYWHERE and not at_school(payload): return      # מהענן, והמחשב לא בבית הספר: אין שליטה
 
     cid = payload.get("cmd_id")
     # מניעת "הפעלה חוזרת" של פקודה ישנה (למשל LOCK שנשארה בתשובת המורה)
@@ -1249,9 +1298,9 @@ def handle_incoming(raw_str, sender_ip=None):
         b64 = capture_screen_b64(480, 270)
         if b64: send_to_teacher({"type": "screen_frame", "computer": COMPUTER_NAME, "image_b64": b64}, urgent=True)
     elif cmd == "SHUTDOWN":
-        if _power_cmd_once(cid): run_hidden("shutdown /s /t 3")
+        if _power_cmd_once(cid): threading.Thread(target=power_now, args=("/s",), daemon=True).start()
     elif cmd == "RESTART":
-        if _power_cmd_once(cid): run_hidden("shutdown /r /t 3")
+        if _power_cmd_once(cid): threading.Thread(target=power_now, args=("/r",), daemon=True).start()
 
 # ---------------------------------------------------------------------
 #  עדכון אוטומטי של סוכן התלמיד

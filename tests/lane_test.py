@@ -43,4 +43,10 @@ s.ws.close(); assert until(lambda: len(opened) == 2, 15), "no reconnect"
 post(CMD2, "אחרי ניתוק"); assert until(lambda: "אחרי ניתוק" in texts(stu))
 bad = icad_lane.Lane(lambda: B + "/nothing", lambda: [CMD], stu.extend).start()        # ממסר ישן בלי הערוץ: לא נופל, פשוט אין ערוץ
 assert until(lambda: bad.err, 10) and not bad.up and not bad.publish(TEL, "x")
+# מזהה הרשת: שני מחשבים מאותו מקום מקבלים אותו מזהה, גם בערוץ וגם בסקר, ולקוח ישן לא מקבל הודעה נוספת
+nets = []
+a = icad_lane.Lane(lambda: B, lambda: [CMD], stu.extend, on_net=nets.append).start(); b = icad_lane.Lane(lambda: B, lambda: [TEL], tea.extend, on_net=nets.append).start()
+hdr = urllib.request.urlopen(f"{B}/{TEL}/json?poll=1&since=1h", timeout=5).headers.get("X-Icad-Net")
+assert until(lambda: len(nets) == 2, 12) and nets[0] == nets[1] == hdr and len(hdr) == 16, (nets, hdr)
+assert not any('"event":"net"' in l for l in stu + tea)
 print("fast lane OK")

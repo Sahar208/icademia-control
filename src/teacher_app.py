@@ -799,6 +799,11 @@ RECENT_CMD_SECS = 120
 # כיבוי / הפעלה מחדש נשארים בתשובות לתלמידים זמן קצר בלבד: מחשב בגרסה ישנה שכבר עלה מחדש היה מקבל אותם שוב ונכבה שוב
 POWER_CMDS = ("SHUTDOWN", "RESTART")
 POWER_CMD_SECS = 20
+# סוכן מ-23.12 ואילך זוכר בדיסק מה כבר ביצע, ולכן אפשר לחכות לו: מחשב שמתעדכן או מתחבר עכשיו מקבל את הפקודה כשהוא חוזר
+POWER_WAIT_SECS, POWER_SAFE_VER = 90, (29, 261223, 1000)
+
+def power_secs(comp):
+    return POWER_WAIT_SECS if core.vtuple((active_students.get(comp) or {}).get("version", "0")) >= POWER_SAFE_VER else POWER_CMD_SECS
 
 def _stale_power(p, now):
     try: return p.get("command") in POWER_CMDS and now - float(p.get("ts") or 0) > POWER_CMD_SECS
@@ -876,8 +881,9 @@ def reply_for_student(data):
     except Exception: top = {}
     if not comp: return "{}" if _stale_power(top, now) else last_cmd_json
     if _stale_power(top, now): top = {}
+    pw = power_secs(comp)
     with recent_cmds_lock:
-        items = [p for t, p in recent_cmds if now - t <= (POWER_CMD_SECS if p.get("command") in POWER_CMDS else RECENT_CMD_SECS)]
+        items = [p for t, p in recent_cmds if now - t <= (pw if p.get("command") in POWER_CMDS else RECENT_CMD_SECS)]
     mine = []
     for p in items:
         tg = p.get("targets")
@@ -914,6 +920,7 @@ def note_sent(payload):
 def student_issue(comp, inf):
     """סיבה שמחשב שרואים לא מקבל פקודות (או "" אם הכל תקין)."""
     if inf.get("lic_valid") is False: return "⚠️ אין רישיון במחשב התלמיד"
+    if inf.get("power_err"): return "⚠️ Windows סירב לכבות / להפעיל מחדש"
     if "rx" not in inf:
         sk = inf.get("skew")
         if sk is not None and abs(sk) > 290: return f"⚠️ שעון המחשב שגוי ({int(sk // 60)} דק') – צריך עדכון"
@@ -1160,31 +1167,57 @@ def offer_frame(payload, raw_bytes):
 def stop_frames():
     with frame_lock: frame_now["raw"] = b""; frame_got.clear()
 
-def command_tx_worker():
+def register_cmd(payload):
+    """מיד בלחיצה, לפני התור: תלמיד שפונה אלינו עכשיו מקבל את הפקודה בתשובה, גם אם השליחה ברשת מתעכבת."""
     global last_cmd_json
+    if payload.get("command") == "TEACHER_SCREEN_FRAME" or payload.get("_reg"): return
+    last_cmd_json = json.dumps({k: v for k, v in payload.items() if k != "_lan_only"}, ensure_ascii=False)
+    _remember_cmd(json.loads(last_cmd_json)); note_sent(payload)
+    payload["_reg"] = 1
+
+direct_pool = ThreadPoolExecutor(max_workers=24)       # למחשבים שנבחרו: לא מחכה בתור אחרי כתובות של מחשבים כבויים
+cloud_pool = ThreadPoolExecutor(max_workers=4)
+udp_pool = ThreadPoolExecutor(max_workers=1)
+
+def target_hosts(targets):
+    """כתובות המחשבים שנבחרו, אם כולם מוכרים. "כולם" = ריק."""
+    if not isinstance(targets, list) or "ALL" in targets: return []
+    out, now = [], time.time()
+    for c in targets:
+        ips = [ip for ip, t in list(comp_addrs.get(c, {}).items()) if now - t < 120]
+        lip = (active_students.get(c) or {}).get("lan_ip", "")
+        if _is_ipv4(lip) and not lip.startswith("127."): ips.append(lip)
+        out += [ip for ip in ips if ip not in out]
+    return out
+
+def _udp_cmd(raw_bytes, hosts):
+    for dst in hosts:
+        try: udp_tx.sendto(raw_bytes, (dst, UDP_STUDENT_PORT))
+        except Exception: pass
+
+def command_tx_worker():
     while True:
         payload = cmd_tx_queue.get()
+        register_cmd(payload); payload.pop("_reg", None)
         lan_only = bool(payload.pop("_lan_only", False))
         raw_str = json.dumps(payload, ensure_ascii=False)
         is_frame = payload.get("command") == "TEACHER_SCREEN_FRAME"
-        if not is_frame:
-            last_cmd_json = raw_str
-            _remember_cmd(payload)
-            note_sent(payload)
-            if not lan_only: relay_to_peers(payload)
+        if not is_frame and not lan_only: relay_to_peers(payload)
         raw_bytes = raw_str.encode("utf-8")
         if is_frame:
             if teacher_broadcasting: offer_frame(payload, raw_bytes)
             continue
         if payload.get("command") in ("STOP_TEACHER_BROADCAST", "START_TEACHER_BROADCAST"): stop_frames()
+        first = target_hosts(payload.get("targets"))
+        live = bool(first) and payload.get("command") == "REQUEST_SCREEN"      # חוזרת כל שנייה וחצי: רק למחשב עצמו, לא לכל הכתובות
         if len(raw_bytes) < 60000:
-            for dst in (broadcast_targets() | set(known_student_hosts)):
-                try: udp_tx.sendto(raw_bytes, (dst, UDP_STUDENT_PORT))
-                except Exception: pass
+            _udp_cmd(raw_bytes, first)                       # כאן ולא ברקע: נעילה ושחרור צמודים יוצאים לפי הסדר
+            if not live: udp_pool.submit(_udp_cmd, raw_bytes, (broadcast_targets() | set(known_student_hosts)) - set(first))
+        for shost in first: direct_pool.submit(_push_tcp, shost, raw_bytes)
         for shost in list(known_student_hosts):
-            push_pool.submit(_push_tcp, shost, raw_bytes)
+            if shost not in first and not live: push_pool.submit(_push_tcp, shost, raw_bytes)
         if not lan_only:
-            push_pool.submit(cloud_post, "commands", payload)
+            cloud_pool.submit(cloud_post, "commands", payload)
 
 def broadcast_cmd(payload, bypass_license=False):
     st, c0 = teacher_state(), payload.get("command")
@@ -1204,6 +1237,14 @@ def broadcast_cmd(payload, bypass_license=False):
                 messagebox.showwarning("אין מושב", "המחשבים שנבחרו אינם כלולים במספר המושבים ברישיון.")
                 return False
             payload["targets"] = ok_t
+    if not bypass_license and c0 not in net.ANYWHERE and isinstance(payload.get("targets"), list) and "ALL" not in payload["targets"]:
+        tg = payload["targets"]
+        near = [c for c in tg if not off_school(c, active_students.get(c) or {})]       # מחוץ לבית הספר אין שליטה
+        if tg and not near:
+            if c0 != "REQUEST_SCREEN": messagebox.showinfo("לא בבית הספר", "המחשב לא מחובר לרשת של בית הספר, ולכן אי אפשר לשלוט בו." if len(tg) == 1 else "המחשבים שנבחרו לא מחוברים לרשת של בית הספר, ולכן אי אפשר לשלוט בהם.")
+            return False
+        payload["targets"] = near
+    payload["net"] = core.net_id()
     payload["cmd_id"] = f"cmd-{int(time.time()*1000)}-{id(payload)%999}"
     payload["ts"] = time.time()
     payload["school_symbol"] = SCHOOL_SYMBOL
@@ -1211,7 +1252,7 @@ def broadcast_cmd(payload, bypass_license=False):
     payload["teacher_ip"] = MY_TEACHER_IP
     payload["teacher_host"] = TEACHER_COMP
     if c0 in ("TEACHER_MSG", "EXAM_SITE_DENY"): payload["teacher_name"] = TEACHER_NAME      # התלמיד רואה ממי ההודעה ועונה רק לו
-    note_pending_cls(payload)
+    note_pending_cls(payload); register_cmd(payload)
     try: cmd_tx_queue.put_nowait(payload)
     except Exception: pass
     return True
@@ -1399,7 +1440,7 @@ def cloud_hello_loop():
     while True:
         try:
             if SCHOOL_SYMBOL and _is_ipv4(MY_TEACHER_IP) and not MY_TEACHER_IP.startswith(("127.", "169.254.")):
-                _ntfy_post(current_cloud_room("commands"), wrap_cloud_msg({"command": "PING_STUDENT", "teacher_ip": MY_TEACHER_IP, "school_symbol": SCHOOL_SYMBOL, "ts": time.time()}))
+                _ntfy_post(current_cloud_room("commands"), wrap_cloud_msg({"command": "PING_STUDENT", "teacher_ip": MY_TEACHER_IP, "school_symbol": SCHOOL_SYMBOL, "net": core.net_id(), "ts": time.time()}))
         except Exception: pass
         time.sleep(240)
 
@@ -1505,23 +1546,23 @@ def lane_hello_loop():
     """"אני מקשיבה", פעם בחצי דקה: רק אז התלמידים שולחים דיווחים חיים."""
     while True:
         if _is_ipv4(MY_TEACHER_IP):
-            lane_publish("commands", {"command": "PING_STUDENT", "lane": 1, "teacher_ip": MY_TEACHER_IP, "teacher_host": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "ts": time.time()})
+            lane_publish("commands", {"command": "PING_STUDENT", "lane": 1, "teacher_ip": MY_TEACHER_IP, "teacher_host": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "net": core.net_id(), "ts": time.time()})
         _lane_hello.wait(30); _lane_hello.clear()
 
 def start_lane():
     global lane
     lane = icad_lane.Lane(lambda: core.relay_bases()[0], lambda: secret_rooms("telemetry") + cloud_rooms("telemetry") if SCHOOL_SYMBOL else [], _lane_lines,
-                          want=lambda: bool(SCHOOL_SYMBOL), on_open=_lane_hello.set, ctx=_ssl_ctx, headers=PLAIN_HEADERS).start()
+                          want=lambda: bool(SCHOOL_SYMBOL), on_open=_lane_hello.set, ctx=_ssl_ctx, headers=PLAIN_HEADERS, on_net=core.note_net).start()
     threading.Thread(target=lane_hello_loop, daemon=True).start()
 
 school_nets = net.SchoolNets()
 
 def off_school(comp, inf):
-    """"phone" / "other" כשהתלמיד יצא מרשת בית הספר, אחרת "". מי שמגיע אלינו ישירות נמצא ברשת, לא משנה מה הכתובת שלו."""
+    """"phone" / "other" כשהתלמיד יצא מרשת בית הספר, "home" כשהוא ברשת אחרת ולא היה היום בבית הספר, אחרת "". מי שמגיע אלינו ישירות נמצא ברשת, לא משנה מה הכתובת שלו."""
     now = time.time()
     if now - inf.get("direct_seen", 0) < 60 or now - inf.get("last_seen", 0) > 660: return ""      # 660: בלי הערוץ המהיר יש דיווח רק פעם ב-10 דקות
     own = {net.net_family(MY_TEACHER_IP)} | {net.net_family(n.split("/")[0]) for n in net_cfg["manual"]}
-    return school_nets.where(comp, inf.get("lan_ip"), own)
+    return school_nets.where(comp, inf.get("lan_ip"), own, core.net_id(), inf.get("net", ""))
 
 def is_online(i, secs):
     """דיווח בתוך secs שניות. מי שמדווח רק בערוץ המהיר מדווח לעיתים רחוקות יותר."""
@@ -1793,7 +1834,7 @@ def handle_incoming(raw_str, sender_ip=None, lane=False):
             "active_window": payload.get("active_window", "שולחן עבודה"),
             "is_locked": payload.get("is_locked", False), "exam_mode": payload.get("exam_mode", False),
             "thumb_b64": new_thumb, "last_seen": time.time(), "kid": str(payload.get("kid", "") or ""),
-            "lic_valid": payload.get("lic_valid"), "port2": str(payload.get("port2") or ""), **diag
+            "lic_valid": payload.get("lic_valid"), "port2": str(payload.get("port2") or ""), "net": str(payload.get("net") or ""), "power_err": str(payload.get("power_err") or ""), **diag
         }
         try:
             if not via_peer or isinstance(payload.get("lic_mark"), dict): note_seat(comp, payload)      # דרך מורה אחרת: רק מושב שכבר סומן
@@ -2452,22 +2493,13 @@ def build_dashboard():
     def _off_ok():
         off_ack.update(off_now[0]); off_banner.pack_forget()
 
-    def _off_lock():
-        tgs = get_targets_of(off_now[0])
-        if tgs: broadcast_cmd({"command": "LOCK", "targets": tgs})
-
     mkbtn(off_banner, "✓ הבנתי", "#ffffff", "#0f766e", _off_ok, padx=10, pady=2).pack(side=tk.LEFT, padx=3)
-    mkbtn(off_banner, "🔒 נעל אותם", "#ffffff", "#0f766e", _off_lock, padx=10, pady=2).pack(side=tk.LEFT, padx=3)
-
-    def get_targets_of(comps):
-        lic = licensed_set()
-        return [c for c in comps if c in lic]
 
     def sync_off_school_ui(off, vis):
         """off = כל מי שמחוץ לרשת. בהתראה רק מי שמוצג בלוח, כדי שמורה לא תקבל התראות על כיתה אחרת."""
         back = {c for c in off_known | off_ack if c not in off and time.time() - active_students.get(c, {}).get("last_seen", 0) < 60}
         off_known.difference_update(back); off_ack.difference_update(back)          # חזר לרשת: יציאה נוספת תתריע שוב
-        show = off_now[0] = sorted(c for c in off if c in vis and c not in off_ack)
+        show = off_now[0] = sorted(c for c in off if off[c] != "home" and c in vis and c not in off_ack)
         if not show:
             if off_banner.winfo_ismapped(): off_banner.pack_forget()
             return
@@ -3590,7 +3622,7 @@ def build_dashboard():
             elif student_issue(c, inf): state_s = student_issue(c, inf)
             elif inf.get("is_locked"): state_s = "🔒 נעול"
             elif inf.get("exam_mode"): state_s = "🛡️ מבחן"
-            elif c in off: state_s = "📱 ברשת של טלפון" if off[c] == "phone" else "📱 ברשת אחרת"
+            elif c in off: state_s = {"phone": "📱 ברשת של טלפון", "home": "לא בבית הספר"}.get(off[c], "📱 ברשת אחרת")
             else: state_s = "🟢 פתוח"
             state_s = state_s.replace("\ufe0f", "")        # Windows מצייר את הסימן הנלווה כרווח ריק
             vals = (f"{inf.get('student_name') or c}{lk_s}{hlp_s}", c, inf.get("lan_ip", ""), f"{net_ic} {net_v}", f"🔋 {bat_v}%", ",".join(inf.get("classes", [])), inf.get("active_window", ""), state_s)
@@ -3656,12 +3688,12 @@ def build_dashboard():
             foot = f"{'📶' if is_wifi else '🔌'} {inf.get('lan_ip','') or net_v}  ·  🔋{bat_v}%" + ("" if is_on else "  ·  ⚫ לא מחובר")
             if lf_font.measure(foot) > card_w - 4:      # אין מקום להכל – משאירים את העיקר: "לא מחובר" או כתובת מלאה
                 foot = (inf.get("lan_ip", "") or net_v) if is_on else "⚫ לא מחובר"
-            if c in off and is_on: foot = "📱 רשת של טלפון" if off[c] == "phone" else "📱 רשת אחרת"
+            if c in off and is_on: foot = {"phone": "📱 רשת של טלפון", "home": "לא בבית הספר"}.get(off[c], "📱 רשת אחרת")
             w["lf"].config(text=fit_text(foot, lf_font, card_w - 4), fg=bat_col)
             b64 = inf.get("thumb_b64", "")
             off_txt = ""
             if c in off and now - inf.get("thumb_seen", 0) > 60:      # אין תמונה עדכנית: במקום תמונה ישנה ומטעה מציגים באיזו תוכנה התלמיד
-                b64, off_txt = "", ("ברשת של טלפון" if off[c] == "phone" else "מחוץ לרשת בית הספר") + "\n" + (_off_app(inf) or "אין תמונת מסך")
+                b64, off_txt = "", ("ברשת של טלפון" if off[c] == "phone" else "מחוץ לרשת בית הספר") + "\n" + ((_off_app(inf) if off[c] != "home" else "") or "אין תמונת מסך")
             has_seat = c in lic_set
             key = (b64, inf.get("is_locked"), inf.get("exam_mode"), is_on, card_w, card_h, has_seat, off_txt)
             if key != w.get("key"):

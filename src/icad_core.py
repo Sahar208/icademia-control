@@ -1049,6 +1049,11 @@ def start_relay_updater(get_base, cache_path):
             time.sleep(3600)
     threading.Thread(target=loop, daemon=True).start()
 
+# מזהה הרשת שהממסר נתן לנו: מחשבים שיוצאים לאינטרנט מאותו מקום (אותו בית ספר) מקבלים אותו מזהה. ריק = לא ידוע
+_net_id = [""]
+def net_id(): return _net_id[0]
+def note_net(v): _net_id[0] = str(v or "")[:32]
+
 class _Body:
     def __init__(self, b): self._b = b
     def read(self, n=-1): return self._b if n is None or n < 0 else self._b[:n]
@@ -1076,7 +1081,7 @@ def cloud_urlopen(req, timeout=5, context=None):
                 body, hdrs = r.read(), r.headers
             if body.lstrip()[:1] == b"<":
                 raise IOError("blocked by network filter")              # דף חסימה של מסנן תוכן
-            note_server_date(hdrs)
+            note_server_date(hdrs); note_net(hdrs.get("X-Icad-Net"))
             _relay["bad"].pop(b, None)
             return _Body(body)
         except urllib.error.HTTPError as e:
