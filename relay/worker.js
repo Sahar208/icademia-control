@@ -1,10 +1,14 @@
 // iCademiA cloud relay: ממסר ענן קטן בכתובת של בית התוכנה, במקום ntfy.sh הציבורי.
 // תואם לחלק של ntfy שהתוכנות משתמשות בו: POST /<topic>, ו-GET /<t1,t2,...>/json?poll=1&since=25s
+// ערוץ מהיר: GET /ws?rooms=<t1,t2,...> פותח WebSocket. כל הודעה שמתפרסמת בחדר נשלחת אליו מיד, באותה צורה כמו בסקר.
+//   הלקוח שולח {"sub":[חדרים]} להחלפת חדרים, {"pub":חדר,"m":תוכן} להודעה חיה שלא נשמרת, ו-"ping" (נענה בלי להעיר את הממסר).
 // ההודעות נשמרות 12 שעות ב-Durable Object אחד (SQLite). רק שמות חדרים של iCademiA מתקבלים.
 const TOPIC = /^(ic274_[0-9A-Za-z]{0,16}_(telemetry|commands)_\d{1,9}|ic280_lic_[0-9A-Za-z]{1,16}|ic5_[0-9a-f]{24})$/;
-const KEEP = 12 * 3600, MAX_BODY = 4096, MAX_TOPICS = 200, MAX_ROWS = 2000;
+const KEEP = 12 * 3600, MAX_BODY = 4096, MAX_TOPICS = 200, MAX_ROWS = 2000, MAX_WS_ROOMS = 8, WS_PER_MIN = 120;
 const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "*", "Cache-Control": "no-store" };
 const txt = (s, status = 200, type = "text/plain; charset=utf-8") => new Response(s, { status, headers: { ...CORS, "Content-Type": type } });
+
+const newId = () => crypto.randomUUID().replace(/-/g, "").slice(0, 12);
 
 function parseSince(v, now) {
   if (!v) return now - 30;
@@ -26,6 +30,8 @@ function limited(req) {
   return ++e.n > RL_LIMIT;
 }
 
+const wsRooms = a => Array.isArray(a) ? [...new Set(a)].filter(t => typeof t === "string" && TOPIC.test(t)).slice(0, MAX_WS_ROOMS) : [];
+
 export default {
   async fetch(req, env) {
     if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
@@ -41,6 +47,12 @@ export default {
       return hub.fetch("https://hub/pub", { method: "POST", body: JSON.stringify({ topic, message: body }) });
     }
     if (req.method === "GET") {
+      if (path === "/ws") {
+        if ((req.headers.get("Upgrade") || "").toLowerCase() !== "websocket") return txt("websocket only", 426);
+        const rooms = wsRooms((url.searchParams.get("rooms") || "").split(","));
+        if (!rooms.length) return txt("bad topic", 404);
+        return hub.fetch("https://hub/ws?rooms=" + rooms.join(","), { headers: { Upgrade: "websocket" } });
+      }
       const m = /^\/([^/]+)\/json$/.exec(path);
       if (!m) return txt("not found", 404);
       const topics = [...new Set(decodeURIComponent(m[1]).split(","))].filter(t => TOPIC.test(t)).slice(0, MAX_TOPICS);
@@ -58,13 +70,44 @@ export class Hub {
     this.state = state; this.sql = state.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS m (id TEXT PRIMARY KEY, topic TEXT NOT NULL, time INTEGER NOT NULL, message TEXT NOT NULL)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS m_tt ON m (topic, time)");
+    this.rate = new WeakMap();
+    // בזמן שקט הממסר "ישן" והחיבורים נשארים פתוחים: בלי זה המכסה החינמית הייתה נגמרת
+    this.state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
+  push(topic, message, id, time, from) {
+    const line = JSON.stringify({ id, time, event: "message", topic, message });
+    for (const ws of this.state.getWebSockets()) {
+      if (ws === from) continue;
+      try { if ((ws.deserializeAttachment() || []).includes(topic)) ws.send(line); } catch (e) { }
+    }
+  }
+  webSocketMessage(ws, data) {
+    const now = Date.now();
+    let r = this.rate.get(ws);
+    if (!r || now - r.t > 60000) { r = { t: now, n: 0 }; this.rate.set(ws, r); }
+    if (++r.n > WS_PER_MIN) { if (r.n > WS_PER_MIN * 5) ws.close(1008, "too many"); return; }
+    if (typeof data !== "string" || data.length > MAX_BODY * 2) return;
+    let d; try { d = JSON.parse(data); } catch (e) { return; }
+    if (d && d.sub) { const rooms = wsRooms(d.sub); if (rooms.length) ws.serializeAttachment(rooms); return; }
+    if (d && typeof d.pub === "string" && TOPIC.test(d.pub) && typeof d.m === "string" && new TextEncoder().encode(d.m).length <= MAX_BODY)
+      this.push(d.pub, d.m, newId(), Math.floor(now / 1000), ws);
+  }
+  webSocketClose(ws) { try { ws.close(); } catch (e) { } }
+  webSocketError(ws) { try { ws.close(); } catch (e) { } }
   async fetch(req) {
-    const u = new URL(req.url), d = await req.json(), now = Math.floor(Date.now() / 1000);
+    const u = new URL(req.url), now = Math.floor(Date.now() / 1000);
+    if (u.pathname === "/ws") {
+      const [client, server] = Object.values(new WebSocketPair());
+      this.state.acceptWebSocket(server);
+      server.serializeAttachment(u.searchParams.get("rooms").split(","));
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    const d = await req.json();
     if (u.pathname === "/pub") {
-      const id = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+      const id = newId();
       this.sql.exec("INSERT INTO m (id, topic, time, message) VALUES (?, ?, ?, ?)", id, d.topic, now, d.message);
       if (!(await this.state.storage.getAlarm())) await this.state.storage.setAlarm(Date.now() + 3600 * 1000);
+      this.push(d.topic, d.message, id, now, null);
       return txt(JSON.stringify({ id, time: now, event: "message", topic: d.topic }), 200, "application/json");
     }
     const ph = d.topics.map(() => "?").join(",");

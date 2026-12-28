@@ -2,7 +2,7 @@ name: exam-test
 # בדיקת מצב מבחן על Windows אמיתי עם Edge. לא בונה ולא משחרר גרסה.
 on:
   pull_request:
-    paths: ["src/**", "tests/**", "installers/**", ".github/workflows/exam-test.yml"]
+    paths: ["src/**", "tests/**", "installers/**", "relay/**", ".github/workflows/exam-test.yml"]
   workflow_dispatch:
 
 permissions:
@@ -96,3 +96,18 @@ jobs:
         shell: cmd
       - run: python tests/link_windows_test.py pkg
         timeout-minutes: 6
+
+  # הערוץ המהיר בענן: הממסר האמיתי רץ מקומית, ושני לקוחות מתחברים אליו
+  lane:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: npm i --no-save --silent miniflare@4
+      - run: |
+          node tests/relay_local.mjs 8799 &
+          python tests/lane_test.py http://127.0.0.1:8799
+        timeout-minutes: 2
