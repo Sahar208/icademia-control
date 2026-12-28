@@ -830,6 +830,65 @@ def relay_to_peers(payload):
         try: udp_tx.sendto(raw, (ip, UDP_TEACHER_PORT))
         except Exception: pass
 
+# ---------- גשר: מורה שהרשת לא מעבירה אליה תלמידים מקבלת אותם, עם המסכים, דרך מורה אחרת שכן מגיעה אליהם ----------
+WANT_SECS = 20
+peer_want = {}             # כתובת מורה -> (מתי, המחשבים שהיא לא מגיעה אליהם ישירות)
+peer_watch = {}            # (כתובת מורה, מחשב) -> מתי ביקשה לאחרונה מסך חי
+
+def unreached():
+    """תלמידים שמדווחים, אבל לא ישירות אליי."""
+    now = time.time()
+    return sorted(c for c, i in list(active_students.items()) if now - i.get("last_seen", 0) < LANE_SECS and now - i.get("direct_seen", 0) > 15)
+
+def peer_want_loop():
+    last, sent = None, 0.0
+    while True:
+        time.sleep(1)
+        try:
+            peers, comps = live_peer_teachers(), unreached()
+            if not peers or not comps or not SCHOOL_SYMBOL or (comps == last and time.time() - sent < 6): continue
+            last, sent = comps, time.time()
+            raw = json.dumps({"type": "peer_want", "role": "teacher", "computer": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "comps": comps[:400]}, ensure_ascii=False).encode("utf-8")
+            for ip in peers:
+                try: udp_tx.sendto(raw, (ip, UDP_TEACHER_PORT))
+                except Exception: pass
+        except Exception: pass
+
+def wanted_by(ip):
+    t, comps = peer_want.get(ip, (0, ()))
+    return comps if time.time() - t < WANT_SECS else ()
+
+def bridge_cmd(ip, cmd):
+    """פקודה של מורה שלא מגיעה לתלמידים האלה: נדחפת אליהם מיד, ולא רק כשהם ידווחו לי."""
+    tg, now = cmd.get("targets"), time.time()
+    comps = [c for c in wanted_by(ip) if not isinstance(tg, list) or c in tg or "ALL" in tg]
+    if cmd.get("command") == "REQUEST_SCREEN":
+        for c in comps: peer_watch[(ip, c)] = now
+    raw = json.dumps(cmd, ensure_ascii=False).encode("utf-8")
+    for c in comps:
+        for h, t in list(comp_addrs.get(c, {}).items()):
+            if now - t < 60: push_pool.submit(_push_tcp, h, raw)
+
+def bridge_frame(comp, b64):
+    """מסך חי שהגיע אליי עובר גם למורה שביקשה אותו."""
+    to = [ip for (ip, c), t in list(peer_watch.items()) if c == comp and time.time() - t < 8]
+    if to and b64: push_pool.submit(_send_peer_frame, to, comp, b64)
+
+def _send_peer_frame(ips, comp, b64):
+    def pack(x): return json.dumps({"type": "peer_frame", "role": "teacher", "computer": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "comp": comp, "image_b64": x}).encode("utf-8")
+    for ip in ips:
+        if tcp_exchange(ip, pack(b64), 1.0): continue
+        try:                                             # הפורט חסום אצלה: תמונה קטנה יותר, בערוץ שבו מגיעים הדיווחים
+            raw = pack(b64)
+            if HAS_PIL and len(raw) > 58000:
+                img = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
+                for size, colors in (((480, 270), 32), ((320, 180), 32), ((320, 180), 8)):
+                    buf = io.BytesIO(); img.resize(size, Image.Resampling.BILINEAR).quantize(colors, dither=Image.Dither.NONE).save(buf, format="PNG", optimize=True)
+                    raw = pack(base64.b64encode(buf.getvalue()).decode("ascii"))
+                    if len(raw) <= 58000: break
+            if len(raw) <= 58000: udp_tx.sendto(raw, (ip, UDP_TEACHER_PORT))
+        except Exception: pass
+
 _tel_fwd_ts = {}
 def forward_tel_to_peers(comp, payload):
     """מעביר דיווח של תלמיד (בלי תמונה) לשאר המורות ברשת – לכל היותר פעם ב-6 שניות לכל מחשב, ומיד כשמשהו חשוב משתנה."""
@@ -842,8 +901,12 @@ def forward_tel_to_peers(comp, payload):
     t = {k: v for k, v in payload.items() if k not in ("thumb_b64",)}
     raw = json.dumps({"type": "peer_tel", "role": "teacher", "computer": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "tel": t}, ensure_ascii=False).encode("utf-8")
     if len(raw) > 60000: return
+    full = raw
+    if payload.get("thumb_b64"):                         # התמונה רק למי שאין לה דרך אחרת לקבל אותה
+        full = json.dumps({"type": "peer_tel", "role": "teacher", "computer": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "tel": payload}, ensure_ascii=False).encode("utf-8")
+        if len(full) > 60000: full = raw
     for ip in peers:
-        try: udp_tx.sendto(raw, (ip, UDP_TEACHER_PORT))
+        try: udp_tx.sendto(full if comp in wanted_by(ip) else raw, (ip, UDP_TEACHER_PORT))
         except Exception: pass
 
 _chat_fwd_ts = {}
@@ -1183,7 +1246,9 @@ def command_tx_worker():
                 except Exception: pass
         for shost in list(known_student_hosts):
             push_pool.submit(_push_tcp, shost, raw_bytes)
-        if not lan_only:
+        if payload.get("command") == "REQUEST_SCREEN":        # נשלחת כל שנייה וחצי: רק חי, בלי להישמר בענן
+            if not lan_only: push_pool.submit(lane_publish, "commands", payload)
+        elif not lan_only:
             push_pool.submit(cloud_post, "commands", payload)
 
 def broadcast_cmd(payload, bypass_license=False):
@@ -1500,13 +1565,57 @@ def _lane_lines(lines):
         except Exception: pass
 
 _lane_hello = threading.Event()
+board_seen = [0.0]         # מתי לוח המסכים היה פתוח לאחרונה (לא ממוזער)
+_img_keys = {}             # מפתח זמני של תלמיד -> מפתח התמונות שלו
+
+def my_grant():
+    """האישור החתום של המחשב הזה מהאדמין. בלעדיו תלמיד לא שולח תמונות בענן."""
+    g = CK.grant()
+    return g if isinstance(g, dict) and XPUB in str(g.get("payload", "")) else None
+
+def lane_view():
+    """התלמידים שמוצגים עכשיו ומגיעים רק בערוץ המהיר."""
+    if time.time() - board_seen[0] > 15: return []
+    k = norm_class(CURRENT_CLASS[0]); out = []
+    for c in unreached():
+        i = active_students.get(c) or {}
+        cl = i.get("classes") or []
+        if time.time() - i.get("lane_seen", 0) < LANE_SECS and (not k or not cl or any(norm_class(x) == k for x in cl)): out.append(c)
+    return out[:60]
+
+def lane_image(p):
+    """תמונה חיה מהענן: מפוענחת רק אם היא הוצפנה למחשב הזה. JPEG הופך ל-PNG כי זה מה שהחלונות יודעים להציג."""
+    comp, kind, e = str(p.get("computer")), str(p.get("kind")), str(p.get("e"))
+    if p.get("to") != XPUB or comp not in active_students or not HAS_PIL: return
+    if time.time() - active_students[comp].get("direct_seen", 0) < 15: return
+    key = _img_keys.get(e)
+    if key is None:
+        if len(_img_keys) > 500: _img_keys.clear()
+        eb = bytes.fromhex(e)
+        key = _img_keys[e] = core.image_key(core.x25519(XSK, eb), bytes.fromhex(XPUB), eb)
+    jpg, _n = core.open_sealed(key, str(p.get("d")), f"{SCHOOL_SYMBOL}|{comp}|{kind}")
+    if not jpg: return
+    img = Image.open(io.BytesIO(jpg), formats=("JPEG",))
+    if img.size not in ((480, 270), (160, 90)): return
+    if kind == "thumb": img = img.convert("RGB").resize((128, 72), Image.Resampling.BILINEAR)
+    buf = io.BytesIO(); img.save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    if kind == "live": live_frames[comp] = b64
+    else: active_students[comp].update(thumb_b64=b64, thumb_seen=time.time())
 
 def lane_hello_loop():
-    """"אני מקשיבה", פעם בחצי דקה: רק אז התלמידים שולחים דיווחים חיים."""
+    """"אני מקשיבה", פעם בחצי דקה או כשהתלמידים המוצגים משתנים: רק אז התלמידים שולחים דיווחים ותמונות חיים."""
+    last, sent = None, 0.0
     while True:
-        if _is_ipv4(MY_TEACHER_IP):
-            lane_publish("commands", {"command": "PING_STUDENT", "lane": 1, "teacher_ip": MY_TEACHER_IP, "teacher_host": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "ts": time.time()})
-        _lane_hello.wait(30); _lane_hello.clear()
+        try:
+            g = my_grant(); view = lane_view() if g else []
+            if _is_ipv4(MY_TEACHER_IP) and (view != last or time.time() - sent >= 30 or _lane_hello.is_set()):
+                _lane_hello.clear(); last, sent = view, time.time()
+                msg = {"command": "PING_STUDENT", "lane": 1, "teacher_ip": MY_TEACHER_IP, "teacher_host": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "ts": time.time()}
+                if g: msg.update(grant=g, view=view)
+                lane_publish("commands", msg)
+        except Exception: pass
+        _lane_hello.wait(3)
 
 def start_lane():
     global lane
@@ -1622,6 +1731,14 @@ def seats_packets():
         yield {"type": "seats", "role": "teacher", "computer": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL,
                "seats": {c: [a, b] for c, a, b in items[i:i + 40]}, "ts": time.time()}
 
+def net_summary():
+    """מספרים בלבד, כדי שאפשר יהיה להבין מרחוק למה מורה לא מגיעה לתלמידים: כתובות מוכרות, עונות, מגיעות ישירות / בערוץ המהיר / דרך מורה אחרת, ורק Veyon עונה."""
+    now = time.time(); st = list(active_students.values())
+    return {"known": len(known_student_hosts), "answer": sum(1 for t in list(host_ok.values()) if now - t < 60),
+            "direct": sum(1 for i in st if now - i.get("direct_seen", 0) < 60), "lane": sum(1 for i in st if now - i.get("lane_seen", 0) < LANE_SECS),
+            "seen": sum(1 for i in st if now - i.get("last_seen", 0) < 60), "veyon": sum(1 for h, t in list(veyon_seen.items()) if now - t < 1200 and now - host_ok.get(h, 0) > 60),
+            "grant": bool(my_grant()), "up": bool(lane and lane.up)}
+
 def teacher_heartbeat_loop():
     last_tick = time.time(); last_report = 0.0
     while True:
@@ -1649,7 +1766,7 @@ def teacher_heartbeat_loop():
             _now = time.time(); _on = [i for i in list(active_students.values()) if _now - i.get("last_seen", 0) < 60]
             pkt["tstate"] = teacher_state()
             pkt.update({"st_locked": sum(1 for i in _on if i.get("is_locked")), "st_exam": sum(1 for i in _on if i.get("exam_mode")),
-                        "st_help": sum(1 for i in _on if i.get("help_requested")), "cur_class": str(CURRENT_CLASS[0] or "")[:30],
+                        "st_help": sum(1 for i in _on if i.get("help_requested")), "cur_class": str(CURRENT_CLASS[0] or "")[:30], "net": net_summary(),
                         "classes": sorted({str(c)[:24] for c in school_class_names() + list(classes_list or []) if str(c).strip()})[:60]})
             # הודעת ענן מעל 4KB הופכת לקובץ מצורף שלא נקרא: מקצרים (רשימת המושבים המלאה נשלחת גם בחבילות "seats")
             if cloud_too_big(pkt): pkt["classes"] = pkt["classes"][:15]
@@ -1715,13 +1832,26 @@ def handle_incoming(raw_str, sender_ip=None, lane=False):
     if payload.get("school_symbol") and str(payload.get("school_symbol")) != str(SCHOOL_SYMBOL):
         return
 
-    if payload.get("role") == "teacher" and payload.get("type") in ("class_registry", "peer_cmd", "peer_chat", "peer_tel"):
+    if payload.get("role") == "teacher" and payload.get("type") in ("class_registry", "peer_cmd", "peer_chat", "peer_tel", "peer_want", "peer_frame"):
         if payload.get("computer") == TEACHER_COMP or not SCHOOL_SYMBOL or str(payload.get("school_symbol")) != str(SCHOOL_SYMBOL): return
         pip = sender_ip or str(payload.get("ip") or "")        # גם מהענן: המורה מצרפת את הכתובת שלה ברשת
-        if pip and pip != MY_TEACHER_IP and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", pip): peer_teachers[pip] = time.time()
+        if pip and pip != MY_TEACHER_IP and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", pip):
+            if time.time() - peer_teachers.get(pip, 0) > 900: CLASS_REG_SHARE.set()      # מורה שרק הצטרפה: עונים לה מיד, כדי שגם היא תכיר אותי
+            peer_teachers[pip] = time.time()
         if payload.get("type") == "peer_cmd":
             c = payload.get("cmd")
-            if isinstance(c, dict) and c.get("command") and c.get("command") != "TEACHER_SCREEN_FRAME": _remember_cmd(c)
+            if isinstance(c, dict) and c.get("command") and c.get("command") != "TEACHER_SCREEN_FRAME":
+                _remember_cmd(c)
+                if sender_ip: bridge_cmd(sender_ip, c)
+            return
+        if payload.get("type") == "peer_want":
+            if sender_ip and isinstance(payload.get("comps"), list):
+                new = {str(c) for c in payload["comps"][:400]}
+                for c in new - set(wanted_by(sender_ip)): _tel_fwd_ts.pop(c, None)       # התמונה הראשונה יוצאת בדיווח הבא, בלי לחכות
+                peer_want[sender_ip] = (time.time(), new)
+            return
+        if payload.get("type") == "peer_frame":
+            if payload.get("comp") in active_students and payload.get("image_b64"): live_frames[payload["comp"]] = str(payload["image_b64"])
             return
         if payload.get("type") == "peer_chat":      # תגובת תלמיד שהגיעה למורה אחר. מוצגת רק אם היא מיועדת אליי
             t = payload.get("chat")
@@ -1745,6 +1875,9 @@ def handle_incoming(raw_str, sender_ip=None, lane=False):
 
     ptype, comp = payload.get("type"), payload.get("computer")
     if not comp or payload.get("role") == "teacher": return
+    if ptype == "lane_img":
+        if lane: lane_image(payload)
+        return
 
     # דיווח דרך מורה אחרת נחוץ רק כשהתלמיד לא מגיע אליי ישירות (הדיווח הישיר טרי ומלא יותר)
     via_peer = bool(payload.pop("_via_peer", False))
@@ -1838,7 +1971,9 @@ def handle_incoming(raw_str, sender_ip=None, lane=False):
                 active_students[comp]["help_requested"] = False
                 active_students[comp]["help_ticket_id"] = ""
         incoming_chats.put((st_nm, comp, txt, str(mid or "").startswith(("HELP-", "UNHELP-", "HBLOCK-"))))
-    elif ptype == "screen_frame": live_frames[comp] = payload.get("image_b64", "")
+    elif ptype == "screen_frame":
+        live_frames[comp] = payload.get("image_b64", "")
+        if sender_ip: bridge_frame(comp, live_frames[comp])
 
 def udp_listener():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -3528,6 +3663,7 @@ def build_dashboard():
 
     def _refresh_body():
         now = time.time()
+        if app.state() != "iconic": board_seen[0] = now
         online = {c for c, i in active_students.items() if is_online(i, 20)}
         n_wifi = sum(1 for c in online if "Wi-Fi" in active_students[c].get("net_type", ""))
         n_wired = len(online) - n_wifi
@@ -3663,7 +3799,8 @@ def build_dashboard():
             if c in off and now - inf.get("thumb_seen", 0) > 60:      # אין תמונה עדכנית: במקום תמונה ישנה ומטעה מציגים באיזו תוכנה התלמיד
                 b64, off_txt = "", ("ברשת של טלפון" if off[c] == "phone" else "מחוץ לרשת בית הספר") + "\n" + (_off_app(inf) or "אין תמונת מסך")
             has_seat = c in lic_set
-            key = (b64, inf.get("is_locked"), inf.get("exam_mode"), is_on, card_w, card_h, has_seat, off_txt)
+            by_cloud = is_on and not b64 and now - inf.get("lane_seen", 0) < LANE_SECS and not my_grant()
+            key = (b64, by_cloud, inf.get("is_locked"), inf.get("exam_mode"), is_on, card_w, card_h, has_seat, off_txt)
             if key != w.get("key"):
                 w["key"] = key
                 cvs = w["cv"]; cvs.delete("all")
@@ -3677,7 +3814,7 @@ def build_dashboard():
                     cvs.create_image(card_w//2, card_h//2 - 26, image=icon(app, "📱", 20))
                     cvs.create_text(card_w//2, card_h//2 + 8, text="\n".join(rtl(x) for x in off_txt.split("\n")), fill="#5eead4", font=("Segoe UI", 9, "bold"), justify="center", width=card_w - 8)
                 elif not drawn:
-                    cvs.create_text(card_w//2, card_h//2, text="⏳ ממתין לתמונה", fill="#64748b", font=("Segoe UI", 9))
+                    cvs.create_text(card_w//2, card_h//2, text="☁️ מחובר בענן\nלתמונה: לאשר את\nהמורה באדמין" if by_cloud else "⏳ ממתין לתמונה", fill="#64748b", font=("Segoe UI", 9), justify="center")
                 if inf.get("is_locked"):
                     cvs.create_rectangle(0, 0, card_w, card_h, fill="#0f172a", stipple="gray50", outline="")
                     cvs.create_rectangle(0, card_h-20, card_w, card_h, fill=C["locked"], outline="")
@@ -3742,6 +3879,8 @@ def do_login(e=None):
         start_lane()
         threading.Thread(target=cloud_telemetry_poll_loop, daemon=True).start()
         threading.Thread(target=class_registry_share_loop, daemon=True).start()
+        threading.Thread(target=peer_want_loop, daemon=True).start()
+        CLASS_REG_SHARE.set()
         threading.Thread(target=pending_resend_loop, daemon=True).start()
         login_f.destroy(); build_dashboard()
     else: messagebox.showerror("שגיאה", "סיסמה שגויה")

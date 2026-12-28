@@ -932,6 +932,13 @@ def load_or_create_xkey(path):
         pass
     return sk, x25519(sk, _X_BASE).hex()
 
+def new_xkey():
+    sk = secrets.token_bytes(32)
+    return sk, x25519(sk, _X_BASE)
+
+def image_key(shared, tpub, epub):
+    return _hm(shared, b"icad-image|" + tpub + epub)
+
 class CloudKey:
     """מפתח הענן לכל סמל מוסד, נשמר עם האישור החתום שממנו הגיע (כדי להעביר אותו לתלמידים)."""
     def __init__(self, path, pub_hex, symbol_fn):
@@ -979,6 +986,13 @@ class CloudKey:
         if not isinstance(p, dict) or p.get("kind") != "key_grant": return None
         sym = str(self.sym() or "")
         return p if sym and str(p.get("sym")) == sym else None
+
+    def approved_teacher(self, blob):
+        """המפתח הציבורי של מורה שהאדמין אישר בחתימה לבית הספר הזה, או None. רק לו מצפינים תמונות מסך שעוברות בענן."""
+        p = self._check(blob)
+        try: t = bytes.fromhex(p["tpub"]) if p else b""
+        except Exception: return None
+        return t if len(t) == 32 else None
 
     def accept_grant(self, blob, tsk, tpub_hex):
         """מורה: אישור שנשלח אליו מהאדמין."""
