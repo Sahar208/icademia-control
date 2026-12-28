@@ -507,13 +507,16 @@ def at_school(payload):
     if ok: last_school[0] = time.monotonic()
     return ok
 
+LEFT_SCHOOL_FREE = 90 * 60   # ארוך משיעור כפול: מעבר לנקודה חמה של טלפון באמצע שיעור לא משחרר מנעילה
+school_seen = [time.time()]    # מתי היינו לאחרונה בבית הספר, לפי השעון: גם הזמן שבו המחשב ישן נספר
 _away = [None]
 def release_if_left_school():
-    """מחשב שננעל בבית הספר והגיע לרשת אחרת משתחרר לבד אחרי 2 דקות: בבית אין שליטה, וגם אין מי שישחרר."""
+    """מחשב שננעל בבית הספר ונלקח הביתה משתחרר לבד 90 דקות אחרי שיצא: בבית אין שליטה, וגם אין מי שישחרר. מבחן לא נעצר כאן."""
     here, now = net.net_family(MY_LAN_IP), time.monotonic()
+    if teacher_near() or now - lane_here[0] < 100 or (here and here == lock_net): school_seen[0] = time.time()
     held = overlay_lock is not None or broadcast_active_flag or broadcast_win is not None
-    if not (held and here and lock_net and here != lock_net) or teacher_near() or now - lane_here[0] < 100: _away[0] = None; return
-    if _away[0] is None: _away[0] = now
+    if not (held and here) or time.time() - school_seen[0] < LEFT_SCHOOL_FREE: _away[0] = None; return
+    if _away[0] is None: _away[0] = now          # עוד 2 דקות: מחשב שהתעורר בבית הספר צריך רגע להתחבר לרשת
     elif now - _away[0] >= 110:
         _away[0] = None
         cmd_queue.put(("UNLOCK", None)); cmd_queue.put(("STOP_BROADCAST", None))
@@ -772,21 +775,19 @@ def replayed_lock(payload):
 
 def resume_lock():
     """בעליית הסוכן: מחזיר נעילה שנקטעה בהפעלה מחדש או בסגירת התוכנה."""
-    global lock_net
     try:
         st = json.loads(open(LOCK_FILE, encoding="utf-8").read())
         since, seen = float(st["since"]), float(st["seen"])
     except Exception: return
-    lock_net = str(st.get("net") or "")
     now = time.time()
-    if st.get("on") and now - seen <= LOCK_OFF_MAX and now - since <= LOCK_AGE_MAX: show_lock(since)
+    if st.get("on") and now - seen <= LOCK_OFF_MAX and now - since <= LOCK_AGE_MAX: show_lock(since, str(st.get("net") or ""))
     # אחרת עולה פתוח, ואם המורה עדיין מחזיקה אותו נעול – הנעילה חוזרת כשהוא מתחבר אליה
 
-def show_lock(since=None):
+def show_lock(since=None, at=""):
     global overlay_lock, sos_challenge, lock_since, lock_net
     if not is_license_valid() or overlay_lock is not None: return
     lock_since = since or time.time()
-    if not since or not lock_net: lock_net = net.net_family(MY_LAN_IP) or lock_net       # נעילה שחזרה אחרי הדלקה שומרת את הרשת המקורית
+    lock_net = at or net.net_family(MY_LAN_IP) or lock_net       # at: נעילה שחזרה אחרי הדלקה שומרת את הרשת המקורית
     sos_challenge = str(int(time.time()) % 8999 + 1000)
     overlay_lock = tk.Toplevel(root)
     save_lock_state()                      # מיד: גם כיבוי באותו רגע לא מבטל את הנעילה

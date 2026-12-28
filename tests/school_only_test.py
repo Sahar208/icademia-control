@@ -54,14 +54,23 @@ def student():
     goto("10.27.13.9", "s"); ck("other school range, same exit: controls", "LOCK" in send("LOCK", net="s"))
     goto("192.168.1.137", "h"); ck("a teacher on the local network always controls", "LOCK" in send("LOCK", ip="192.168.1.5"))
     send("RESTART", ip="192.168.1.5"); time.sleep(.2); ck("restart reaches Windows once", ran == ["/r"], ran)
-    # ננעל בבית הספר והגיע הביתה
-    goto("10.57.139.3"); G["show_lock"](); G["root"].update(); goto("192.168.1.137", "h")
-    while not q.empty(): q.get()
-    G["release_if_left_school"](); early = q.empty(); G["_away"][0] = time.monotonic() - 111; G["release_if_left_school"]()
-    ck("a computer locked at school is freed at home after 2 minutes", early and not q.empty() and q.get()[0] == "UNLOCK")
-    goto("10.57.140.8"); G["release_if_left_school"](); G["_away"][0] is None or fails.append("away")
-    while not q.empty(): q.get()
-    goto("10.57.139.3"); G["_away"][0] = time.monotonic() - 500; G["release_if_left_school"](); ck("a computer that stays at school stays locked", q.empty() and G["overlay_lock"] is not None)
+    # ננעל בבית הספר: טלפון באמצע שיעור לא משחרר, הביתה כן
+    def left(minutes):
+        """מה קורה למחשב הנעול כשעברו כך וכך דקות מאז שהיה בבית הספר, וגם 2 הדקות של הבדיקה החוזרת."""
+        while not q.empty(): q.get()
+        G["school_seen"][0] = time.time() - minutes * 60; G["_away"][0] = None; G["release_if_left_school"]()
+        early = not q.empty(); G["_away"][0] = G["_away"][0] and time.monotonic() - 111; G["release_if_left_school"]()
+        return "early" if early else q.get()[0] if not q.empty() else ""
+    goto("10.57.139.3"); G["show_lock"](); G["root"].update()
+    goto("172.20.10.4", "p"); ck("a phone hotspot in class does not free a locked computer", (left(3), left(80)) == ("", ""))
+    goto("192.168.1.137", "h"); ck("a computer locked at school is freed at home after 90 minutes", (left(80), left(91)) == ("", "UNLOCK"))
+    goto("10.57.139.3"); ck("a computer that stays at school stays locked", left(500) == "" and G["overlay_lock"] is not None)
+    goto("172.20.10.4", "p"); ck("the time starts again after being back at school", left(80) == "" and time.time() - G["school_seen"][0] > 4000)
+    G["hide_lock"](); G["resume_lock"](); goto("10.57.139.3"); G["show_lock"](); goto("172.20.10.4", "p")
+    since = G["lock_since"]; G["overlay_lock"].destroy(); G["overlay_lock"] = None; G["resume_lock"]()
+    ck("a restart on a hotspot keeps the lock and the school network", G["overlay_lock"] is not None and G["lock_since"] == since and G["lock_net"] == "10.57", G["lock_net"])
+    G["hide_lock"](); G["exam_guard"].active = True; ck("an exam is not ended by leaving the network", left(500) == ""); G["exam_guard"].active = False
+    G["show_lock"]()
     G["hide_lock"]()
     if sys.platform == "win32":      # Windows אמיתי: הפקודה התקבלה אם יש כיבוי ממתין שאפשר לבטל
         G["POWER_DELAY"] = 500
