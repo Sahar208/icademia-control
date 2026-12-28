@@ -62,6 +62,26 @@ def same_place(ip1, net1, ip2, net2):
     if is_phone_net(ip1) or is_phone_net(ip2): return False
     return bool(net1 and net1 == net2) or bool(org_family(ip1) and org_family(ip1) == org_family(ip2))
 
+def lesson_time(t):
+    """שעות הלימודים (מ-Sahar, 28.12.2026): א'-ה' 8:00-13:40, ו' עד 13:00. שבת אין."""
+    t = time.localtime(t); m = t.tm_hour * 60 + t.tm_min
+    return t.tm_wday != 5 and 8 * 60 <= m < (13 * 60 if t.tm_wday == 4 else 13 * 60 + 40)      # tm_wday: 0 = שני, 4 = שישי, 5 = שבת
+
+def gateway_mac():
+    """כתובת החומרה של הנתב שאליו המחשב מחובר, או "" כשאין / לא ידוע. כך מזהים שזו אותה רשת ביתית, גם כשהטווח זהה בכל בית."""
+    try:
+        import ctypes
+        api = ctypes.windll.iphlpapi; row = (ctypes.c_ulong * 14)(); mac = (ctypes.c_ubyte * 8)(); n = ctypes.c_ulong(8)
+        if api.GetBestRoute(0x08080808, 0, ctypes.byref(row)) or not row[3]: return ""      # row[3] = dwForwardNextHop
+        if api.SendARP(row[3], 0, ctypes.byref(mac), ctypes.byref(n)) or n.value != 6 or not any(mac): return ""
+        return bytes(mac[:6]).hex()
+    except Exception: return ""
+
+def home_like(ip, mac):
+    """האם הרשת יכולה להיות נתב ביתי. נקודה חמה של טלפון לא: אייפון ואנדרואיד בטווחים הקבועים, ולרוב עם כתובת חומרה אקראית (הסיבית השנייה דלוקה)."""
+    return bool(mac and net_family(ip)) and not int(mac[:2], 16) & 2 and not org_family(ip) and not is_phone_net(ip) \
+        and not str(ip).startswith(("192.168.43.", "192.168.49.", "192.168.137."))
+
 # מותר גם כשהתלמיד לא בבית הספר: רק דברים שמשחררים את המחשב, ורישום לכיתה. כל השאר הוא שליטה, והיא רק בבית הספר
 ANYWHERE = ("UNLOCK", "EXIT_EXAM", "STOP_TEACHER_BROADCAST", "CLEAR_HELP", "DISMISS_PAIRING", "ASSIGN_CLASS", "UNASSIGN_CLASS", "CLEAR_CLASSES",
             "SET_NAME", "PING_STUDENT", "OTA_UPDATE", "LICENSE_MARK", "LICENSE_UNMARK")

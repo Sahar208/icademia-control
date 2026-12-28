@@ -54,24 +54,47 @@ def student():
     goto("10.27.13.9", "s"); ck("other school range, same exit: controls", "LOCK" in send("LOCK", net="s"))
     goto("192.168.1.137", "h"); ck("a teacher on the local network always controls", "LOCK" in send("LOCK", ip="192.168.1.5"))
     send("RESTART", ip="192.168.1.5"); time.sleep(.2); ck("restart reaches Windows once", ran == ["/r"], ran)
-    # ננעל בבית הספר: טלפון באמצע שיעור לא משחרר, הביתה כן
-    def left(minutes):
+    # נעילה מבית הספר: מה משחרר אותה ומה לא. השעה והנתב מדומים, כל השאר אמיתי
+    real_clock, real_mac = G["core"].cloud_time, N.gateway_mac
+    LESSON, NOON, EVENING = (time.mktime((2026, 12, 28, h, m, 0, 0, 0, -1)) for h, m in ((10, 0), (14, 30), (20, 0)))
+    ck("school hours", [N.lesson_time(time.mktime((2026, 12, d, h, m, 0, 0, 0, -1))) for d, h, m in ((28, 7, 59), (28, 8, 0), (31, 13, 39), (31, 13, 40), (25, 12, 59), (25, 13, 0), (26, 10, 0), (27, 10, 0))]
+        == [False, True, True, False, True, False, False, True])
+    def at(t, mac=""): G["core"].cloud_time = lambda: t; N.gateway_mac = lambda: mac
+    def left(minutes, age=60):
         """מה קורה למחשב הנעול כשעברו כך וכך דקות מאז שהיה בבית הספר, וגם 2 הדקות של הבדיקה החוזרת."""
         while not q.empty(): q.get()
-        G["school_seen"][0] = time.time() - minutes * 60; G["_away"][0] = None; G["release_if_left_school"]()
-        early = not q.empty(); G["_away"][0] = G["_away"][0] and time.monotonic() - 111; G["release_if_left_school"]()
-        return "early" if early else q.get()[0] if not q.empty() else ""
-    goto("10.57.139.3"); G["show_lock"](); G["root"].update()
-    goto("172.20.10.4", "p"); ck("a phone hotspot in class does not free a locked computer", (left(3), left(80)) == ("", ""))
-    goto("192.168.1.137", "h"); ck("a computer locked at school is freed at home after 90 minutes", (left(80), left(91)) == ("", "UNLOCK"))
-    goto("10.57.139.3"); ck("a computer that stays at school stays locked", left(500) == "" and G["overlay_lock"] is not None)
-    goto("172.20.10.4", "p"); ck("the time starts again after being back at school", left(80) == "" and time.time() - G["school_seen"][0] > 4000)
-    G["hide_lock"](); G["resume_lock"](); goto("10.57.139.3"); G["show_lock"](); goto("172.20.10.4", "p")
-    since = G["lock_since"]; G["overlay_lock"].destroy(); G["overlay_lock"] = None; G["resume_lock"]()
-    ck("a restart on a hotspot keeps the lock and the school network", G["overlay_lock"] is not None and G["lock_since"] == since and G["lock_net"] == "10.57", G["lock_net"])
-    G["hide_lock"](); G["exam_guard"].active = True; ck("an exam is not ended by leaving the network", left(500) == ""); G["exam_guard"].active = False
-    G["show_lock"]()
-    G["hide_lock"]()
+        G["lock_since"] = time.time() - age; G["school_seen"][0] = time.time() - minutes * 60; G["_away"][0] = None; G["release_if_left_school"]()
+        if not q.empty(): return "now"
+        G["_away"][0] = G["_away"][0] and time.monotonic() - 111; G["release_if_left_school"]()
+        return "later" if not q.empty() else ""
+    ROUTER, PHONE = "0c8063aabbcc", "7ae1c2aabbcc"
+    goto("10.57.139.3"); at(LESSON); G["show_lock"](); G["root"].update()
+    goto(""); ck("no network in school hours: stays locked", (left(3), left(300)) == ("", ""))
+    goto("172.20.10.4", "p"); ck("phone hotspot in school hours: stays locked", (left(3), left(300)) == ("", ""))
+    goto("192.168.137.4", "p"); ck("unknown network in school hours: only after 90 minutes", (left(80), left(91)) == ("", "later"))
+    goto(""); at(NOON); ck("no network after school hours: after 30 minutes", (left(20), left(31)) == ("", "later"))
+    goto("172.20.10.4", "p"); ck("phone after school hours: after 30 minutes", (left(20), left(31)) == ("", "later"))
+    goto("10.57.139.3"); ck("still at school after hours: stays locked", left(500) == "" and G["overlay_lock"] is not None)
+    at(LESSON); goto(""); ck("a lock from another day ends at once", left(3, 86400) == "now")
+    # לומדים את הרשת של הבית בערב, וילד חולה לא נשאר נעול בבוקר
+    P = G["places"]; at(EVENING, ROUTER); G["last_school"][0] = -1e9
+    goto("172.20.10.4", "p"); left(0); goto("10.57.139.3", "s"); left(0); goto("192.168.1.7", "s"); P["schools"][:] = ["s"]; left(0); at(EVENING, PHONE); goto("10.1.2.3", "p"); left(0)
+    ck("a phone and the school are not learned as a home", P["homes"] == [], P)
+    at(EVENING, ROUTER); goto("192.168.1.137", "h"); left(0); ck("the home router is learned in the evening", P["homes"] == [ROUTER], P)
+    at(LESSON, ROUTER); ck("known home in school hours: released at once", left(3) == "now")
+    at(LESSON, "0c8063000000"); ck("another router with the same address range is not the home", left(3) == "")
+    def reboot(off=60, days=0):
+        """הסוכן נסגר ועולה מחדש. off = כמה שניות היה כבוי."""
+        G["hide_lock"](); G["show_lock"](); st = json.load(open(G["LOCK_FILE"], encoding="utf-8")); st["seen"] -= off; st["since"] -= days * 86400
+        G["overlay_lock"].destroy(); G["overlay_lock"] = None; json.dump(st, open(G["LOCK_FILE"], "w", encoding="utf-8")); G["resume_lock"]()
+        return G["overlay_lock"] is not None
+    goto("10.57.139.3"); G["hide_lock"](); G["show_lock"](); goto("")
+    if time.localtime().tm_hour + time.localtime().tm_min / 60 > 0.1: ck("restart with no network: locked again", reboot() and reboot(40 * 60))
+    ck("off for more than 90 minutes, or a lock from yesterday: opens", not reboot(91 * 60) and not reboot(60, 1))
+    goto("192.168.1.137", "h"); at(LESSON, ROUTER); ck("restart at home: opens", not reboot())
+    goto(""); G["hide_lock"](); G["exam_guard"].active = True; ck("an exam is not ended by leaving the network", left(500) == ""); G["exam_guard"].active = False
+    G["core"].cloud_time, N.gateway_mac = real_clock, real_mac
+    if sys.platform == "win32": m = N.gateway_mac(); ck("Windows gives the router's address", len(m) == 12, m)
     if sys.platform == "win32":      # Windows אמיתי: הפקודה התקבלה אם יש כיבוי ממתין שאפשר לבטל
         G["POWER_DELAY"] = 500
         for f in ("/r", "/s"):

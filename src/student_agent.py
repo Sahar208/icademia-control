@@ -65,6 +65,7 @@ CLASSES_FILE = os.path.join(DATA_DIR, "assigned_classes.json")
 NAME_FILE = os.path.join(DATA_DIR, "student_name.txt")
 NAME_LOCK_FILE = os.path.join(DATA_DIR, "name_locked.txt")
 POWER_IDS_FILE = os.path.join(DATA_DIR, "power_cmd_ids.json")   # פקודות כיבוי/הפעלה מחדש שכבר בוצעו
+PLACES_FILE = os.path.join(DATA_DIR, "places.json")            # באילו רשתות המחשב היה: בית ובית ספר
 LOCK_FILE = os.path.join(DATA_DIR, "lock_state.json")           # המסך נעול כרגע – כדי שהנעילה תחזור אחרי הפעלה מחדש
 PILL_HIDE_FILE = os.path.join(DATA_DIR, "pill_hidden.txt")
 SCHOOL_NAME_FILE = os.path.join(DATA_DIR, "school_name.txt")
@@ -507,19 +508,48 @@ def at_school(payload):
     if ok: last_school[0] = time.monotonic()
     return ok
 
-LEFT_SCHOOL_FREE = 90 * 60   # ארוך משיעור כפול: מעבר לנקודה חמה של טלפון באמצע שיעור לא משחרר מנעילה
+# מתי נעילה נגמרת לבד. בלי אינטרנט, במצב טיסה או ברשת של טלפון היא נשארת עד סוף הלימודים. בבית אף אחד לא נעול.
+LEFT_SCHOOL_FREE = 90 * 60     # ברשת אחרת שאינה טלפון: כנראה הבית, והזמן ארוך משיעור כפול
+AFTER_HOURS_FREE = 30 * 60     # אחרי שעות הלימודים. לא מיד, כי יש בתי ספר שלומדים עד מאוחר יותר
 school_seen = [time.time()]    # מתי היינו לאחרונה בבית הספר, לפי השעון: גם הזמן שבו המחשב ישן נספר
+places = {"homes": [], "schools": []}      # נתבים ביתיים (כתובת חומרה) ומזהי הרשת של בית הספר. נשמר רק במחשב הזה
+try: places.update({k: [str(x) for x in v][-20:] for k, v in json.loads(open(PLACES_FILE, encoding="utf-8").read()).items() if k in places})
+except Exception: pass
 _away = [None]
+
+def _note_place(kind, v):
+    if v and v not in places[kind]:
+        places[kind] = (places[kind] + [v])[-20:]
+        try: save_json(PLACES_FILE, places)
+        except Exception: pass
+
+def at_home(mac=None):
+    """רשת ביתית שהמחשב הזה כבר היה בה מחוץ לשעות הלימודים."""
+    mac = net.gateway_mac() if mac is None else mac
+    return mac in places["homes"] and net.home_like(MY_LAN_IP, mac) and not (core.net_id() and core.net_id() in places["schools"])
+
+def lock_day_over():
+    return time.localtime(core.cloud_time())[:3] != time.localtime(lock_since + core.cloud_time() - time.time())[:3]
+
 def release_if_left_school():
-    """מחשב שננעל בבית הספר ונלקח הביתה משתחרר לבד 90 דקות אחרי שיצא: בבית אין שליטה, וגם אין מי שישחרר. מבחן לא נעצר כאן."""
-    here, now = net.net_family(MY_LAN_IP), time.monotonic()
-    if teacher_near() or now - lane_here[0] < 100 or (here and here == lock_net): school_seen[0] = time.time()
-    held = overlay_lock is not None or broadcast_active_flag or broadcast_win is not None
-    if not (held and here) or time.time() - school_seen[0] < LEFT_SCHOOL_FREE: _away[0] = None; return
-    if _away[0] is None: _away[0] = now          # עוד 2 דקות: מחשב שהתעורר בבית הספר צריך רגע להתחבר לרשת
-    elif now - _away[0] >= 110:
-        _away[0] = None
-        cmd_queue.put(("UNLOCK", None)); cmd_queue.put(("STOP_BROADCAST", None))
+    """מחשב שננעל בבית הספר ונלקח הביתה משתחרר לבד. מבחן לא נעצר כאן."""
+    here, now, t = net.net_family(MY_LAN_IP), time.monotonic(), core.cloud_time()
+    near = teacher_near() or now - lane_here[0] < 100
+    if near: _note_place("schools", core.net_id())
+    mac, lessons = net.gateway_mac(), net.lesson_time(t)
+    if not near and not lessons and core.net_id() and core.net_id() not in places["schools"] and now - last_school[0] > RECENT_SCHOOL and net.home_like(MY_LAN_IP, mac):
+        _note_place("homes", mac)                # core.net_id: הממסר ענה, ולכן גם השעה נכונה
+    home = not near and at_home(mac)
+    if near or (here and here == lock_net and not home): school_seen[0] = time.time()
+    if not (overlay_lock is not None or broadcast_active_flag or broadcast_win is not None): _away[0] = None; return
+    gone = time.time() - school_seen[0]
+    if not (home or (overlay_lock is not None and lock_day_over())):
+        ok = gone >= AFTER_HOURS_FREE if not lessons else gone >= LEFT_SCHOOL_FREE and here and not net.is_phone_net(MY_LAN_IP)
+        if not ok: _away[0] = None; return
+        if _away[0] is None: _away[0] = now      # עוד 2 דקות: מחשב שהתעורר בבית הספר צריך רגע להתחבר לרשת
+        if now - _away[0] < 110: return
+    _away[0] = None
+    cmd_queue.put(("UNLOCK", None)); cmd_queue.put(("STOP_BROADCAST", None))
 
 def net_info_loop():
     """כתובת, סוג הרשת ושמות מורה ידניים: פעולות איטיות, מחוץ למסלול השליחה."""
@@ -749,8 +779,7 @@ def stop_teacher_broadcast_view():
         except Exception: pass
         broadcast_win = None; broadcast_lbl = None
 
-LOCK_OFF_MAX = 30 * 60         # מחשב שהיה כבוי יותר מזה לא ננעל בעצמו (שיעור אחר / למחרת), רק אם המורה אומרת
-LOCK_AGE_MAX = 4 * 3600        # וגם נעילה שהתחילה לפני יותר מזה לא חוזרת – שלא יישאר מחשב נעול בלי מורה
+LOCK_OFF_MAX = 90 * 60         # מחשב שהיה כבוי יותר מזה (שיעור כפול) לא ננעל בעצמו, רק אם המורה אומרת. וגם נעילה מיום אחר לא חוזרת
 AGENT_START = time.time()
 lock_since = 0.0
 lock_net = ""                  # באיזו רשת המחשב היה כשננעל
@@ -759,7 +788,7 @@ try: lock_released = float(json.loads(open(LOCK_FILE, encoding="utf-8").read()).
 except Exception: pass
 
 def save_lock_state():
-    try: save_json(LOCK_FILE, {"on": overlay_lock is not None, "net": lock_net, "since": lock_since, "seen": time.time(), "released": lock_released})
+    try: save_json(LOCK_FILE, {"on": overlay_lock is not None, "net": lock_net, "since": lock_since, "seen": time.time(), "school": school_seen[0], "released": lock_released})
     except Exception: pass
 
 def apply_lock_state(on, ts):
@@ -780,7 +809,9 @@ def resume_lock():
         since, seen = float(st["since"]), float(st["seen"])
     except Exception: return
     now = time.time()
-    if st.get("on") and now - seen <= LOCK_OFF_MAX and now - since <= LOCK_AGE_MAX: show_lock(since, str(st.get("net") or ""))
+    if st.get("on") and now - seen <= LOCK_OFF_MAX and time.localtime(now)[:3] == time.localtime(since)[:3] and not at_home():
+        school_seen[0] = float(st.get("school") or seen)
+        show_lock(since, str(st.get("net") or ""))
     # אחרת עולה פתוח, ואם המורה עדיין מחזיקה אותו נעול – הנעילה חוזרת כשהוא מתחבר אליה
 
 def show_lock(since=None, at=""):
