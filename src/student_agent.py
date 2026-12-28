@@ -6,6 +6,7 @@ import math, random
 from concurrent.futures import ThreadPoolExecutor
 import icad_core as core
 import icad_net as net
+import icad_lane
 import icad_ui as ui
 from icad_exam import ExamGuard, KeyHook, LockGuard, Policies, save_json, set_taskbar, lock_key_blocked, open_url_in, page_key
 
@@ -515,6 +516,7 @@ def tx_worker_loop():
             if kind == "CHAT":
                 if item["pkt"]["msg_id"] in chats_out:
                     _send_chat(item)
+                    if not teacher_near(): _lane_send(item["pkt"])
                     if item["n"] == 1: _cloud_offer(item["pkt"], True)
                 continue
             if kind == "FRAME":
@@ -530,6 +532,7 @@ def tx_worker_loop():
                 raw_tcp = json.dumps(dict(pkt, thumb_b64=cached_thumb()), ensure_ascii=False).encode("utf-8")
             _udp_send(raw); _push_all(raw_tcp, "status")
             _cloud_offer(pkt, kind == "STATUS")
+            _lane_status(pkt, kind == "STATUS")
         except Exception: time.sleep(0.2)
 
 # הענן נשלח ברקע: אינטרנט איטי לא עוצר את הרשת המקומית
@@ -569,39 +572,97 @@ def _poll_cmd_rooms(rooms):
     url = core.cloud_poll_url(rooms, "960s")          # בקשה אחת לכל החדרים
     return core.cloud_urlopen(urllib.request.Request(url, headers=PLAIN_HEADERS), timeout=4.5, context=_ssl_ctx).read().decode("utf-8", errors="ignore").splitlines()
 
+_cloud_seen, _cloud_nonces, _cloud_rx_lock = set(), set(), threading.Lock()
+
+def _cmd_rooms():
+    """(מפתח, חדרים סודיים, כל החדרים) של הפקודות, עכשיו."""
+    K, w = CK.key(), int(core.cloud_time() // 600)
+    sec = [core.secret_room(K, SCHOOL_SYMBOL, "commands", w - b) for b in (0, 1)] if K else []
+    return K, sec, sec + cloud_rooms("commands")
+
+def _cloud_line(ln, K, sec):
+    """הודעה אחת מחדר הפקודות, מהסקר או מהערוץ המהיר. מחזיר את התוכן אם היא חדשה ומותרת."""
+    if not ln.strip(): return None
+    ev = json.loads(ln)
+    eid = ev.get("id")
+    msg, room = ev.get("message", "") or "", ev.get("topic", "")
+    with _cloud_rx_lock:
+        if not eid or eid in _cloud_seen: return None
+        _cloud_seen.add(eid)
+        if len(_cloud_seen) > 4000: _cloud_seen.clear(); _cloud_seen.add(eid)
+        if room in sec:
+            if not msg.startswith("ICAD_ENC:"): return None
+            pt, nonce = core.open_sealed(K, msg, room)
+            if not pt or nonce in _cloud_nonces: return None         # הודעה מזויפת או שידור חוזר
+            if len(_cloud_nonces) > 4000: _cloud_nonces.clear()
+            _cloud_nonces.add(nonce)
+            return pt.decode("utf-8", errors="ignore")
+    m = unwrap_cloud_msg(msg)
+    if m and K:
+        try:
+            if json.loads(m).get("command") not in PUBLIC_OK_WITH_KEY: return None      # יש מפתח: פקודה לא מוצפנת לא מתקבלת
+        except Exception: return None
+    return m
+
+# ---------- הערוץ המהיר: כשאין מורה שמגיע אלינו ברשת המקומית ----------
+lane = None
+lane_teacher = [-1e9]      # מתי מורה פנתה אלינו לאחרונה בערוץ
+_lane_st = {"last": -1e9, "dirty": False, "sig": None}
+_poll_now = threading.Event()
+
+def _lane_send(pkt):
+    """דיווח או הודעה חיים למורה, בלי תמונת מסך ובלי שמירה בענן. מוצפן בדיוק כמו הדיווח הרגיל."""
+    if lane is None or not lane.up or not SCHOOL_SYMBOL: return False
+    try:
+        K = CK.key()
+        if K:
+            room = core.secret_room(K, SCHOOL_SYMBOL, "telemetry", int(core.cloud_time() // 600))
+            return lane.publish(room, core.seal(K, cloud_body(pkt)[9:], room))
+        return lane.publish(cloud_room("telemetry"), cloud_body(pkt).decode("utf-8"))
+    except Exception: return False
+
+def _lane_status(pkt, changed):
+    """שינוי נשלח מיד (לכל היותר פעם ב-2 שניות), אחרת פעם ב-25 שניות, ורק כשמורה מקשיבה."""
+    now, sig = time.monotonic(), [pkt.get(k) for k in ("is_locked", "exam_mode", "classes", "student_name", "help_requested", "rx")]
+    if changed or sig != _lane_st["sig"]: _lane_st["dirty"] = True
+    if teacher_near() or now - lane_teacher[0] > 100: return
+    if now - _lane_st["last"] < (1.8 if _lane_st["dirty"] else 25): return
+    if _lane_send(pkt): _lane_st.update(last=now, dirty=False, sig=sig)
+
+def _lane_lines(lines):
+    K, sec, _ = _cmd_rooms()
+    for ln in lines:
+        try:
+            m = _cloud_line(ln, K, sec)
+            if not m: continue
+            p = json.loads(m)
+            if p.get("type") == "chat_ack":
+                if COMPUTER_NAME in (p.get("targets") or []): note_chat_ack(str(p.get("msg_id")), "lane", str(p.get("teacher_host") or ""))
+                continue
+            if p.get("teacher_ip"): lane_teacher[0] = time.monotonic()
+            if p.get("command") == "PING_STUDENT" and p.get("lane"):
+                teacher_clk[str(p.get("teacher_ip"))] = float(p["ts"]) - time.time()       # הודעה חיה: כך שעון לא מכוון לא פוסל פקודות
+                continue      # רק "אני מקשיבה": הדיווח הבא יוצא לפי _lane_status
+            handle_incoming(m)
+            if p.get("command"): threading.Timer(0.4, send_instant_status_ping).start()       # המורה רואה מיד שהפקודה בוצעה
+        except Exception: pass
+
+def start_lane():
+    global lane
+    lane = icad_lane.Lane(lambda: core.relay_bases()[0], lambda: _cmd_rooms()[2] if SCHOOL_SYMBOL else [], _lane_lines,
+                          want=lambda: bool(SCHOOL_SYMBOL) and not teacher_near(), on_open=_poll_now.set, ctx=_ssl_ctx, headers=PLAIN_HEADERS).start()
+
 def cloud_command_poll_loop():
-    seen_ids, seen_nonces = set(), set()
     time.sleep(random.random() * 30)       # פיזור: לא כל הכיתה פונה לענן באותה שנייה
     while True:
-        K = CK.key()
-        w = int(core.cloud_time() // 600)
-        sec = [core.secret_room(K, SCHOOL_SYMBOL, "commands", w - b) for b in (0, 1)] if K else []
+        _poll_now.clear()
         try:
-            for ln in _poll_cmd_rooms(sec + cloud_rooms("commands")):
-                if not ln.strip(): continue
-                ev = json.loads(ln)
-                eid = ev.get("id")
-                if not eid or eid in seen_ids: continue
-                seen_ids.add(eid)
-                msg, room = ev.get("message", "") or "", ev.get("topic", "")
-                if room in sec:
-                    if not msg.startswith("ICAD_ENC:"): continue
-                    pt, nonce = core.open_sealed(K, msg, room)
-                    if not pt or nonce in seen_nonces: continue          # הודעה מזויפת או שידור חוזר
-                    seen_nonces.add(nonce)
-                    handle_incoming(pt.decode("utf-8", errors="ignore"))
-                else:
-                    m = unwrap_cloud_msg(msg)
-                    if not m: continue
-                    if K:
-                        try: c0 = json.loads(m).get("command")
-                        except Exception: continue
-                        if c0 not in PUBLIC_OK_WITH_KEY: continue           # יש מפתח: פקודה לא מוצפנת לא מתקבלת
-                    handle_incoming(m)
+            K, sec, rooms = _cmd_rooms()
+            for ln in _poll_cmd_rooms(rooms):
+                m = _cloud_line(ln, K, sec)
+                if m: handle_incoming(m)
         except Exception: pass
-        if len(seen_ids) > 4000: seen_ids.clear()
-        if len(seen_nonces) > 4000: seen_nonces.clear()
-        time.sleep(900 if teacher_near() else 300)       # פקודות מהענן (רישיון, עדכון): כל 15 דקות כשיש מורה, כל 5 בלי. פקודות המורה בכיתה מגיעות ברשת המקומית מיד
+        _poll_now.wait(900 if teacher_near() else 300)       # פקודות מהענן (רישיון, עדכון): כל 15 דקות כשיש מורה, כל 5 בלי. פקודות המורה בכיתה מגיעות ברשת המקומית מיד
 
 def send_to_teacher(payload, urgent=True):
     payload["lan_ip"] = MY_LAN_IP
@@ -1573,6 +1634,7 @@ threading.Thread(target=udp_reply_listener, daemon=True).start()
 for _fn in (tx_worker_loop, chat_retry_loop, net_info_loop, cloud_report_loop): threading.Thread(target=_fn, daemon=True).start()
 core.start_relay_updater(_update_base, os.path.join(DATA_DIR, "relay.json"))
 threading.Thread(target=cloud_command_poll_loop, daemon=True).start()
+start_lane()
 threading.Thread(target=hotkey_watcher, daemon=True).start()
 threading.Thread(target=update_poll_loop, daemon=True).start()
 lock_hook = KeyHook(lambda: overlay_lock is not None, blocker=lock_key_blocked)

@@ -7,6 +7,7 @@ import random
 from concurrent.futures import ThreadPoolExecutor
 import icad_core as core
 import icad_net as net
+import icad_lane
 import icad_ui as ui
 from icad_menu import PopMenu, IconLabel, split_icon, icon, icon_px, rtl
 
@@ -1431,9 +1432,38 @@ def admin_backlog_poll():
             if p.get("role") == "teachers": handle_admin_cmd(p)
         except Exception: pass
 
+_cloud_seen, _cloud_rx_lock = set(), threading.Lock()
+
+def _cloud_line(ln, K, sec, live=False):
+    """הודעה אחת מחדר הדיווחים, מהסקר (live=False) או מהערוץ המהיר."""
+    if not ln.strip(): return
+    ev = json.loads(ln)
+    eid = ev.get("id")
+    with _cloud_rx_lock:
+        if not eid or eid in _cloud_seen: return
+        if len(_cloud_seen) > 4000: _cloud_seen.clear()
+        _cloud_seen.add(eid)
+    msg, room = ev.get("message", "") or "", ev.get("topic", "")
+    if room in sec:
+        if not msg.startswith("ICAD_ENC:"): return
+        pt, _n = core.open_sealed(K, msg, room)
+        m = pt.decode("utf-8", errors="ignore") if pt else None
+    else:
+        m = unwrap_cloud_msg(msg)
+    if not m: return
+    cloud_state["rx"] += 1
+    if '"ADMIN_CMD"' in m:                         # פקודה מהאדמין (שחרור נעילה / הודעה)
+        if K and room not in sec: return             # יש מפתח: מהאדמין מתקבל רק מוצפן
+        try: handle_admin_cmd(json.loads(m))
+        except Exception: pass
+        return
+    handle_incoming(m, lane=live)
+    if live and '"student_chat"' in m:
+        ack = chat_ack(m)
+        if ack: lane_publish("commands", dict(ack, targets=[json.loads(m).get("computer")]))
+
 def cloud_telemetry_poll_loop():
     """תלמידים שמדווחים לענן (למשל כשאינם ברשת של המורה). פעם בדקה, בבקשה אחת – כדי לא לחרוג ממכסת הענן."""
-    seen_ids = set()
     try: admin_backlog_poll()
     except Exception as e: cloud_state["err"] = str(e)[:90]
     while True:
@@ -1442,31 +1472,52 @@ def cloud_telemetry_poll_loop():
         try:
             lines = _poll_rooms(sec + cloud_rooms("telemetry"))
             cloud_state["poll_ok"] = time.time()
-            for ln in lines:
-                if not ln.strip(): continue
-                ev = json.loads(ln)
-                eid = ev.get("id")
-                if not eid or eid in seen_ids: continue
-                seen_ids.add(eid)
-                msg, room = ev.get("message", "") or "", ev.get("topic", "")
-                if room in sec:
-                    if not msg.startswith("ICAD_ENC:"): continue
-                    pt, _n = core.open_sealed(K, msg, room)
-                    m = pt.decode("utf-8", errors="ignore") if pt else None
-                else:
-                    m = unwrap_cloud_msg(msg)
-                if m:
-                    cloud_state["rx"] += 1
-                    if '"ADMIN_CMD"' in m:                         # פקודה מהאדמין (שחרור נעילה / הודעה)
-                        if K and room not in sec: continue           # יש מפתח: מהאדמין מתקבל רק מוצפן
-                        try: handle_admin_cmd(json.loads(m))
-                        except Exception: pass
-                        continue
-                    handle_incoming(m)
+            for ln in lines: _cloud_line(ln, K, sec)
         except Exception as e:
             cloud_state["err"] = str(e)[:90]
-        if len(seen_ids) > 4000: seen_ids.clear()
         time.sleep(60)
+
+# ---------- הערוץ המהיר: תלמידים שהרשת לא מעבירה אליהם. הפקודות עצמן יוצאות כרגיל ב-cloud_post, והממסר מוסר אותן מיד ----------
+lane = None
+LANE_SECS = 75             # תלמיד בערוץ מדווח פעם ב-25 שניות, לכן הוא נחשב מחובר קצת יותר זמן
+
+def lane_publish(suffix, payload):
+    """הודעה חיה שלא נשמרת בענן. אותם כללי הצפנה כמו cloud_post."""
+    if lane is None or not lane.up or not SCHOOL_SYMBOL: return
+    try:
+        K = CK.key()
+        if K:
+            room = core.secret_room(K, SCHOOL_SYMBOL, suffix, int(core.cloud_time() // 600))
+            lane.publish(room, core.seal(K, json.dumps(payload, ensure_ascii=False).encode("utf-8"), room))
+        if not K or payload.get("command") == "PING_STUDENT" or students_without_key():
+            lane.publish(current_cloud_room(suffix), wrap_cloud_msg(payload).decode("utf-8"))
+    except Exception: pass
+
+def _lane_lines(lines):
+    K, sec = CK.key(), secret_rooms("telemetry")
+    for ln in lines:
+        try: _cloud_line(ln, K, sec, live=True)
+        except Exception: pass
+
+_lane_hello = threading.Event()
+
+def lane_hello_loop():
+    """"אני מקשיבה", פעם בחצי דקה: רק אז התלמידים שולחים דיווחים חיים."""
+    while True:
+        if _is_ipv4(MY_TEACHER_IP):
+            lane_publish("commands", {"command": "PING_STUDENT", "lane": 1, "teacher_ip": MY_TEACHER_IP, "teacher_host": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "ts": time.time()})
+        _lane_hello.wait(30); _lane_hello.clear()
+
+def start_lane():
+    global lane
+    lane = icad_lane.Lane(lambda: core.relay_bases()[0], lambda: secret_rooms("telemetry") + cloud_rooms("telemetry") if SCHOOL_SYMBOL else [], _lane_lines,
+                          want=lambda: bool(SCHOOL_SYMBOL), on_open=_lane_hello.set, ctx=_ssl_ctx, headers=PLAIN_HEADERS).start()
+    threading.Thread(target=lane_hello_loop, daemon=True).start()
+
+def is_online(i, secs):
+    """דיווח בתוך secs שניות. מי שמדווח רק בערוץ המהיר מדווח לעיתים רחוקות יותר."""
+    ago = time.time() - i.get("last_seen", 0)
+    return ago < secs or (ago < LANE_SECS and i.get("lane_seen", 0) >= i.get("last_seen", 0) - 1)
 
 # ---------- פקודות מהאדמין: מגיעות בענן (כל דקה) ומועברות לתלמידים ברשת המקומית ----------
 # הודעות שכבר הוצגו נשמרות בקובץ, כדי שהודעה לא תקפוץ שוב אחרי פתיחה מחדש של התוכנה
@@ -1531,7 +1582,7 @@ def usage_tick(dt):
         rec = _usage["days"].setdefault(day, {"m": 0, "s": 0, "c": {}})
         rec["m"] += dt
         now = time.time()
-        online = [i for i in list(active_students.values()) if now - i.get("last_seen", 0) < 25]
+        online = [i for i in list(active_students.values()) if is_online(i, 25)]
         if online: rec["s"] += dt
         cls = CURRENT_CLASS[0]
         n = sum(1 for i in online if cls in (i.get("classes") or []))
@@ -1627,7 +1678,7 @@ def capture_teacher_screen_b64():
         return base64.b64encode(buf.getvalue()).decode("ascii")
     except Exception: return ""
 
-def handle_incoming(raw_str, sender_ip=None):
+def handle_incoming(raw_str, sender_ip=None, lane=False):
     global teacher_broadcasting
     try: payload = json.loads(raw_str)
     except Exception: return
@@ -1688,7 +1739,7 @@ def handle_incoming(raw_str, sender_ip=None):
 
     # דיווח דרך מורה אחרת נחוץ רק כשהתלמיד לא מגיע אליי ישירות (הדיווח הישיר טרי ומלא יותר)
     via_peer = bool(payload.pop("_via_peer", False))
-    if via_peer and time.time() - (active_students.get(comp) or {}).get("direct_seen", 0) < 15: return
+    if (via_peer or (lane and ptype == "telemetry")) and time.time() - (active_students.get(comp) or {}).get("direct_seen", 0) < 15: return
 
     # למידת רשתות: כל תלמיד שנראה (בכל ערוץ) מוסיף את כתובתו ואת תת-הרשת שלו לסריקה
     for ip in (sender_ip, payload.get("lan_ip")):
@@ -1711,9 +1762,10 @@ def handle_incoming(raw_str, sender_ip=None):
         st_nm = payload.get("student_name") or comp
         prev = active_students.get(comp, {})
         new_thumb = payload.get("thumb_b64", "") or prev.get("thumb_b64", "")
-        diag = {k: prev[k] for k in ("rx", "rx_seen", "skew", "direct_seen") if k in prev}
+        diag = {k: prev[k] for k in ("rx", "rx_seen", "skew", "direct_seen", "lane_seen") if k in prev}
+        if lane: diag["lane_seen"] = time.time()
         if sender_ip: diag["direct_seen"] = time.time()
-        if sender_ip or via_peer:                    # ברשת המקומית: הדיווח טרי – אפשר לבדוק שעון ופקודות שהגיעו
+        if sender_ip or via_peer or lane:            # ברשת המקומית או בערוץ המהיר: הדיווח טרי – אפשר לבדוק שעון ופקודות שהגיעו
             try: diag["skew"] = float(payload.get("ts")) - time.time()
             except Exception: pass
             lock_book.seen(comp, payload)
@@ -1946,7 +1998,7 @@ def open_diag_window():
         now = time.time()
         add("סיבוב אחרון: " + (f"לפני {int(now - patient_info['t'])} שניות" if patient_info["t"] else "עוד לא הסתיים (עד כדקה וחצי מהכניסה)") + f" | כתובות: {patient_info['n']}")
         for h in sorted(set(patient_hosts) | set(host_port)): add(f"{h:<16} מחובר בשיטה הזו, פורט {host_port.get(h, CTRL_PORT)}", "ok")
-        talking = {i.get("lan_ip") for i in list(active_students.values()) if now - i.get("last_seen", 0) < 60}
+        talking = {i.get("lan_ip") for i in list(active_students.values()) if now - i.get("last_seen", 0) < 60 and now - i.get("lane_seen", 0) > 75}
         only_v = sorted(h for h, t in list(veyon_seen.items()) if now - t < 1200 and h not in talking and now - host_ok.get(h, 0) > 60)
         if only_v:
             add(f"ב-{len(only_v)} מחשבים Veyon עונה ו-iCademiA לא: " + ", ".join(only_v[:12]) + (" …" if len(only_v) > 12 else ""), "bad")
@@ -3424,7 +3476,7 @@ def build_dashboard():
 
     def _refresh_body():
         now = time.time()
-        online = {c for c, i in active_students.items() if now - i.get("last_seen", 0) < 20}
+        online = {c for c, i in active_students.items() if is_online(i, 20)}
         n_wifi = sum(1 for c in online if "Wi-Fi" in active_students[c].get("net_type", ""))
         n_wired = len(online) - n_wifi
         app.title(f"iCademiA Control v{TEACHER_VERSION} - עמדת מורה (מחוברים: {len(online)} | חבילות ענן 443: {cloud_state['rx']})" + {"suspended": " · ⛔ הושהה על ידי מנהל המערכת", "limited": " · ⚠️ מוגבל על ידי מנהל המערכת"}.get(teacher_state(), ""))
@@ -3624,6 +3676,7 @@ def do_login(e=None):
         threading.Thread(target=veyon_mesh_discovery_loop, daemon=True).start()
         threading.Thread(target=patient_connect_loop, daemon=True).start()
         threading.Thread(target=cloud_hello_loop, daemon=True).start()
+        start_lane()
         threading.Thread(target=cloud_telemetry_poll_loop, daemon=True).start()
         threading.Thread(target=class_registry_share_loop, daemon=True).start()
         threading.Thread(target=pending_resend_loop, daemon=True).start()
