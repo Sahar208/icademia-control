@@ -2475,7 +2475,7 @@ def build_dashboard():
             i = active_students.get(c, {}); win = _off_app(i)
             return (i.get("student_name") or c) + (f" ({win})" if win else "")
         txt = ", ".join(one(c) for c in show[:3]) + (f" ועוד {len(show) - 3}" if len(show) > 3 else "")
-        off_banner_lbl.config(text="📱 " + ("יצא מרשת בית הספר: " if len(show) == 1 else "יצאו מרשת בית הספר: ") + txt)
+        off_banner_lbl.config(text="📱 \u202b" + ("יצא מרשת בית הספר: " if len(show) == 1 else "יצאו מרשת בית הספר: ") + txt + "\u202c")      # שם תוכנה באנגלית באמצע: בלי הסימנים האלה Windows הופך את סדר השמות
         if not off_banner.winfo_ismapped(): off_banner.pack(fill=tk.X, pady=1)
         if set(show) - off_known: app.bell()
         off_known.update(show)
@@ -3656,7 +3656,7 @@ def build_dashboard():
             foot = f"{'📶' if is_wifi else '🔌'} {inf.get('lan_ip','') or net_v}  ·  🔋{bat_v}%" + ("" if is_on else "  ·  ⚫ לא מחובר")
             if lf_font.measure(foot) > card_w - 4:      # אין מקום להכל – משאירים את העיקר: "לא מחובר" או כתובת מלאה
                 foot = (inf.get("lan_ip", "") or net_v) if is_on else "⚫ לא מחובר"
-            if c in off and is_on: foot = ("📱 רשת של טלפון" if off[c] == "phone" else "📱 רשת אחרת") + f"  ·  🔋{bat_v}%"
+            if c in off and is_on: foot = "📱 רשת של טלפון" if off[c] == "phone" else "📱 רשת אחרת"
             w["lf"].config(text=fit_text(foot, lf_font, card_w - 4), fg=bat_col)
             b64 = inf.get("thumb_b64", "")
             off_txt = ""
