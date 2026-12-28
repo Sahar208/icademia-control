@@ -522,7 +522,7 @@ def tx_worker_loop():
             if kind == "FRAME":
                 frame_pending.clear()
                 raw = json.dumps(frame_slot[0], ensure_ascii=False).encode("utf-8")
-                _udp_send(raw, broadcast=False); _push_all(raw, "frame")
+                _udp_send(raw, broadcast=False); _push_all(raw, "frame"); _lane_image("live")
                 continue
             last_status = now = time.monotonic()
             pkt = build_status_dict(include_thumb=kind == "IDLE" and teacher_near())
@@ -533,6 +533,7 @@ def tx_worker_loop():
             _udp_send(raw); _push_all(raw_tcp, "status")
             _cloud_offer(pkt, kind == "STATUS")
             _lane_status(pkt, kind == "STATUS")
+            _lane_image("thumb")
         except Exception: time.sleep(0.2)
 
 # הענן נשלח ברקע: אינטרנט איטי לא עוצר את הרשת המקומית
@@ -610,6 +611,43 @@ lane_teacher = [-1e9]      # מתי מורה פנתה אלינו לאחרונה 
 _lane_st = {"last": -1e9, "dirty": False, "sig": None}
 _poll_now = threading.Event()
 
+# ---------- תמונות מסך בערוץ המהיר: חיות בלבד, לא נשמרות, ומוצפנות כך שרק מורה שהאדמין אישר בחתימה יכולה לפתוח ----------
+IMG_EVERY = 5
+_img_to = {}               # מפתח ציבורי של מורה -> {"k": מפתח, "e": המפתח הציבורי הזמני שלנו, "t0", "view": מתי ביקשה לראות אותי}
+
+def _img_teacher(blob, view):
+    """המורה שלחה את האישור החתום שלה. בלי אישור תקף לא יוצאת אף תמונה."""
+    tpub = CK.approved_teacher(blob)
+    if not tpub: return
+    now, r = time.monotonic(), _img_to.get(tpub)
+    if r is None or now - r["t0"] > 1800:
+        if len(_img_to) >= 3 and tpub not in _img_to: _img_to.pop(min(_img_to, key=lambda t: _img_to[t]["seen"]))
+        sk, epub = core.new_xkey()
+        r = _img_to[tpub] = {"k": core.image_key(core.x25519(sk, tpub), tpub, epub), "e": epub.hex(), "t0": now, "view": -1e9, "last": -1e9, "seen": now}
+    r["seen"] = now
+    if view: r["view"] = now
+
+def capture_jpeg(w, h, q):
+    if not HAS_PIL: return b""
+    try:
+        buf = io.BytesIO(); ImageGrab.grab().convert("RGB").resize((w, h), Image.Resampling.BILINEAR).save(buf, format="JPEG", quality=q)
+        return buf.getvalue()
+    except Exception: return b""
+
+def _lane_image(kind):
+    """kind: "thumb" = לכל מורה שמסתכלת על הלוח, פעם ב-5 שניות. "live" = מסך חי שמורה ביקשה עכשיו."""
+    if teacher_near() or lane is None or not lane.up or not SCHOOL_SYMBOL: return
+    now = time.monotonic()
+    to = [(t, r) for t, r in list(_img_to.items()) if (now - r["seen"] < 100 if kind == "live" else now - r["view"] < 50 and now - r["last"] >= IMG_EVERY)]
+    if not to: return
+    jpg = capture_jpeg(480, 270, 45) if kind == "live" else capture_jpeg(160, 90, 45)
+    if not jpg or len(jpg) > 34000: return
+    for t, r in to:
+        if kind == "thumb": r["last"] = now
+        aad = f"{SCHOOL_SYMBOL}|{COMPUTER_NAME}|{kind}"
+        lane.publish(cloud_room("telemetry"), wrap_cloud_msg({"type": "lane_img", "role": "student", "computer": COMPUTER_NAME, "school_symbol": SCHOOL_SYMBOL,
+                     "to": t.hex(), "e": r["e"], "kind": kind, "d": core.seal(r["k"], jpg, aad)}).decode("utf-8"))
+
 def _lane_send(pkt):
     """דיווח או הודעה חיים למורה, בלי תמונת מסך ובלי שמירה בענן. מוצפן בדיוק כמו הדיווח הרגיל."""
     if lane is None or not lane.up or not SCHOOL_SYMBOL: return False
@@ -642,15 +680,21 @@ def _lane_lines(lines):
             if p.get("teacher_ip"): lane_teacher[0] = time.monotonic()
             if p.get("command") == "PING_STUDENT" and p.get("lane"):
                 teacher_clk[str(p.get("teacher_ip"))] = float(p["ts"]) - time.time()       # הודעה חיה: כך שעון לא מכוון לא פוסל פקודות
+                if p.get("grant"): _img_teacher(p["grant"], COMPUTER_NAME in (p.get("view") or []))
                 continue      # רק "אני מקשיבה": הדיווח הבא יוצא לפי _lane_status
             handle_incoming(m)
             if p.get("command"): threading.Timer(0.4, send_instant_status_ping).start()       # המורה רואה מיד שהפקודה בוצעה
         except Exception: pass
 
+def _lane_opened():
+    """התחברנו: משלימים מהענן מה שהוחמץ, ושולחים דיווח אחד מיד כדי שהמורה תראה אותנו בלי לחכות."""
+    lane_teacher[0] = max(lane_teacher[0], time.monotonic() - 80); _lane_st["dirty"] = True
+    _poll_now.set()
+
 def start_lane():
     global lane
     lane = icad_lane.Lane(lambda: core.relay_bases()[0], lambda: _cmd_rooms()[2] if SCHOOL_SYMBOL else [], _lane_lines,
-                          want=lambda: bool(SCHOOL_SYMBOL) and not teacher_near(), on_open=_poll_now.set, ctx=_ssl_ctx, headers=PLAIN_HEADERS).start()
+                          want=lambda: bool(SCHOOL_SYMBOL) and not teacher_near(), on_open=_lane_opened, ctx=_ssl_ctx, headers=PLAIN_HEADERS).start()
 
 def cloud_command_poll_loop():
     time.sleep(random.random() * 30)       # פיזור: לא כל הכיתה פונה לענן באותה שנייה

@@ -43,4 +43,22 @@ s.ws.close(); assert until(lambda: len(opened) == 2, 15), "no reconnect"
 post(CMD2, "אחרי ניתוק"); assert until(lambda: "אחרי ניתוק" in texts(stu))
 bad = icad_lane.Lane(lambda: B + "/nothing", lambda: [CMD], stu.extend).start()        # ממסר ישן בלי הערוץ: לא נופל, פשוט אין ערוץ
 assert until(lambda: bad.err, 10) and not bad.up and not bad.publish(TEL, "x")
+live = "ת" * 20000                                                  # תמונה חיה גדולה מהמותר להודעה שמורה
+assert t.ws and s.publish(TEL, live) and until(lambda: live in texts(tea)), "large live message"
+
+# תמונות: רק למורה שהאדמין אישר בחתימה, ורק היא פותחת
+import icad_core as core
+seed, sym = b"s" * 32, "9"
+stu_ck = core.CloudKey("no-such-file", core.pubkey_from_seed(seed).hex(), lambda: sym)
+tsk, tpub = core.new_xkey()
+grant = lambda sd, sy=sym, kind="key_grant": core.sign_blob(sd, {"kind": kind, "sym": sy, "tpub": tpub.hex()})
+assert stu_ck.approved_teacher(grant(seed)) == tpub
+for bad_blob in (None, {}, grant(b"x" * 32), grant(seed, "8"), grant(seed, sym, "license"), dict(grant(seed), payload="{}")):
+    assert stu_ck.approved_teacher(bad_blob) is None, bad_blob
+ssk, epub = core.new_xkey()
+k1 = core.image_key(core.x25519(ssk, tpub), tpub, epub)
+assert k1 == core.image_key(core.x25519(tsk, epub), tpub, epub)
+box = core.seal(k1, b"jpeg", "9|PC1|thumb")
+assert core.open_sealed(k1, box, "9|PC1|thumb")[0] == b"jpeg" and core.open_sealed(k1, box, "9|PC2|thumb")[0] is None
+assert core.open_sealed(core.image_key(core.x25519(core.new_xkey()[0], epub), tpub, epub), box, "9|PC1|thumb")[0] is None
 print("fast lane OK")

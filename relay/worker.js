@@ -4,7 +4,7 @@
 //   הלקוח שולח {"sub":[חדרים]} להחלפת חדרים, {"pub":חדר,"m":תוכן} להודעה חיה שלא נשמרת, ו-"ping" (נענה בלי להעיר את הממסר).
 // ההודעות נשמרות 12 שעות ב-Durable Object אחד (SQLite). רק שמות חדרים של iCademiA מתקבלים.
 const TOPIC = /^(ic274_[0-9A-Za-z]{0,16}_(telemetry|commands)_\d{1,9}|ic280_lic_[0-9A-Za-z]{1,16}|ic5_[0-9a-f]{24})$/;
-const KEEP = 12 * 3600, MAX_BODY = 4096, MAX_TOPICS = 200, MAX_ROWS = 2000, MAX_WS_ROOMS = 8, WS_PER_MIN = 120;
+const KEEP = 12 * 3600, MAX_BODY = 4096, MAX_TOPICS = 200, MAX_ROWS = 2000, MAX_WS_ROOMS = 8, WS_PER_MIN = 120, MAX_LIVE = 64000;
 const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "*", "Cache-Control": "no-store" };
 const txt = (s, status = 200, type = "text/plain; charset=utf-8") => new Response(s, { status, headers: { ...CORS, "Content-Type": type } });
 
@@ -86,10 +86,10 @@ export class Hub {
     let r = this.rate.get(ws);
     if (!r || now - r.t > 60000) { r = { t: now, n: 0 }; this.rate.set(ws, r); }
     if (++r.n > WS_PER_MIN) { if (r.n > WS_PER_MIN * 5) ws.close(1008, "too many"); return; }
-    if (typeof data !== "string" || data.length > MAX_BODY * 2) return;
+    if (typeof data !== "string" || data.length > MAX_LIVE * 1.1) return;
     let d; try { d = JSON.parse(data); } catch (e) { return; }
     if (d && d.sub) { const rooms = wsRooms(d.sub); if (rooms.length) ws.serializeAttachment(rooms); return; }
-    if (d && typeof d.pub === "string" && TOPIC.test(d.pub) && typeof d.m === "string" && new TextEncoder().encode(d.m).length <= MAX_BODY)
+    if (d && typeof d.pub === "string" && TOPIC.test(d.pub) && typeof d.m === "string" && new TextEncoder().encode(d.m).length <= MAX_LIVE)
       this.push(d.pub, d.m, newId(), Math.floor(now / 1000), ws);
   }
   webSocketClose(ws) { try { ws.close(); } catch (e) { } }
