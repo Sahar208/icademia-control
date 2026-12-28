@@ -28,6 +28,11 @@ def load(name, loop, files=()):
 
 def student():
     G = load("student_agent.py", "root.mainloop()", [("iCademiaAgent/teacher_hosts.json", json.dumps(["OLD-TEACHER", "10.0.0.1", "10.0.0.9"]))])
+    # מעבר לנקודה חמה של טלפון: הערוץ המהיר נפתח מיד, ולא אחרי 3 דקות
+    G["detect_net_type"] = lambda: "Wi-Fi"
+    def goto(ip): G["get_my_lan_ip"] = lambda: ip; G["TEACHER_SEEN"][0] = time.time(); G["refresh_net_info"](); return G["teacher_near"]()
+    goto("10.57.136.5"); ck("same network: the teacher is still near", goto("10.57.137.9"))
+    ck("moved to a phone network: the lane is wanted at once", not goto("172.20.10.4")); G["TEACHER_SEEN"][0] = 0.0
     udp, tcp, up = [], [], {"10.0.0.1"}
     class U:
         def sendto(self, raw, dst): udp.append((dst[0], json.loads(raw)))
