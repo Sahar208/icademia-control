@@ -8,6 +8,8 @@ python3 -c "import sys,base64;print(base64.b64encode(open(sys.argv[1]).read().en
 
 Reinstalling over a running copy works like uninstall.bat followed by a fresh install: the watchdog task goes first, leftover `icad_upd_*.bat` update scripts are stopped (they keep killing the app for minutes), the app is killed until it is really gone, and the student data folder is emptied except the student's name and classes. The new exe is copied with retries and checked byte-for-byte; if it can't be replaced, or the agent doesn't start, the installer says so instead of finishing silently.
 
+Firewall: like Veyon, both installers allow the program itself (`iCademia_Student_App` / `iCademia_Teacher_App`) and first delete older inbound rules for that exe, because Windows creates block rules on its own and those win over any allow rule. The student also listens on Veyon's port (TCP 11100) when that rule exists and Veyon is not installed on the computer.
+
 ## Student (install_silent.bat)
 
 ```powershell
