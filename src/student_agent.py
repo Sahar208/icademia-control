@@ -123,11 +123,14 @@ PUBLIC_OK_WITH_KEY = ("LICENSE_TOKEN", "OTA_UPDATE", "PING_STUDENT")
 MARK_FILE = os.path.join(DATA_DIR, "license_mark.json")
 try: lic_mark = json.loads(open(MARK_FILE, "r", encoding="utf-8").read())
 except Exception: lic_mark = None
-try: known_teachers = set(json.loads(open(TEACHER_HOSTS_FILE, "r", encoding="utf-8").read()))
+def is_ip(h): return isinstance(h, str) and bool(re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", h))
+# רק כתובות IP, לא שמות מחשב: חיפוש שם של מחשב כבוי עוצר את השליחה ב-Windows לכמה שניות בכל פעם
+try: known_teachers = {h for h in json.loads(open(TEACHER_HOSTS_FILE, "r", encoding="utf-8").read()) if is_ip(h)}
 except Exception: known_teachers = set()
+manual_names = []         # שם מחשב (לא כתובת) שנכתב ביד ב-teacher_ip.txt: מתורגם לכתובת ברקע
 for _ln in _read(TEACHER_IP_FILE, "").splitlines():
     _ln = _ln.strip()
-    if _ln and not _ln.startswith("#"): known_teachers.add(_ln)
+    if _ln and not _ln.startswith("#"): known_teachers.add(_ln) if is_ip(_ln) else manual_names.append(_ln)
 
 def get_my_lan_ip():
     try:
@@ -228,8 +231,7 @@ used_sos, seen_cmd_ids = set(), set()
 teacher_clk = {}          # כתובת מורה -> הפרש השעון שלו מהשעון שלנו (שעון שגוי במחשב התלמיד לא יחסום יותר פקודות)
 rx_cids = []              # מזהי הפקודות האחרונות שהגיעו אלינו – המורה רואה מזה אם הפקודות שלו מגיעות
 cmd_lock = threading.Lock()
-last_msg_text = ""
-last_msg_time = 0.0
+last_msgs = {}       # שולח -> (טקסט, זמן) של ההודעה האחרונה שלו
 last_url_opened = ""
 last_url_time = 0.0
 
@@ -253,9 +255,9 @@ def compute_sos_pin(ch):
 def get_active_window_title():
     try:
         hwnd = ctypes.windll.user32.GetForegroundWindow()
-        ln = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
-        buf = ctypes.create_unicode_buffer(ln + 1)
-        ctypes.windll.user32.GetWindowTextW(hwnd, buf, ln + 1)
+        # InternalGetWindowText קורא את הכותרת בלי לפנות לחלון עצמו. GetWindowText ממתין לחלון שלנו כשהוא עסוק, ואז גם השליחה למורה נעצרת
+        buf = ctypes.create_unicode_buffer(512)
+        ctypes.windll.user32.InternalGetWindowText(hwnd, buf, 512)
         return buf.value.strip() or "שולחן עבודה"
     except Exception: return "שולחן עבודה"
 
@@ -298,11 +300,12 @@ def show_taskbar(visible=True):
 cmd_queue = queue.Queue()
 tx_queue = queue.Queue()
 tcp_pool = ThreadPoolExecutor(max_workers=8)
+chat_pool = ThreadPoolExecutor(max_workers=8)      # הודעות התלמיד לא מחכות לדיווחי המצב
 overlay_lock = None
 broadcast_win = None
 broadcast_lbl = None
 pairing_badge_win = None
-active_msg_win = None
+msg_wins = {}        # שם המחשב של המורה ("" = הנהלה / לא ידוע) -> חלון ההודעה שלו
 active_name_win = None
 minimized_hwnds = []
 
@@ -353,8 +356,10 @@ def start_student_tcp_server():
         try:
             c_sock.settimeout(3.5)
             data = recv_all(c_sock).decode("utf-8", errors="ignore")
+            polled_at[c_ip] = time.monotonic()
             if data: handle_incoming(data, c_ip)
-            c_sock.sendall(json.dumps(build_status_dict(include_thumb=True), ensure_ascii=False).encode("utf-8"))
+            frame = data[:200].find('"TEACHER_SCREEN_FRAME"') >= 0          # על כל תמונה בשידור עונים קצר
+            c_sock.sendall(json.dumps(build_status_dict(include_thumb=not frame), ensure_ascii=False).encode("utf-8"))
         except Exception: pass
         finally:
             try: c_sock.close()
@@ -368,51 +373,187 @@ def start_student_tcp_server():
                 time.sleep(0.2)
     threading.Thread(target=_accept_loop, daemon=True).start()
 
-def _push_to_teacher(host, raw_bytes):
-    resp = tcp_exchange(host, raw_bytes, 1.0)
+# ---------- שליחה למורה ----------
+# דיווח מצב: תמיד רק האחרון. עשרות בקשות מצב מכמה מורים הופכות לדיווח אחד, ולא לתור שהולך וגדל.
+# הודעת תלמיד: נשלחת לפני הכל, ושוב עד שהמורה מאשרת שקיבלה.
+STATUS_GAP = 0.25
+status_pending = threading.Event()
+frame_pending = threading.Event()
+frame_slot = [None]
+teacher_seen_at = {}      # כתובת מורה -> מתי פנתה אלינו לאחרונה
+teacher_names = {}        # כתובת מורה -> שם המחשב שלה
+polled_at = {}            # כתובת -> מתי התחברה אלינו ישירות (ואז היא כבר קיבלה גם תמונת מסך)
+_t_fail = {}              # כתובת -> (כישלונות ברצף, מתי לנסות שוב)
+_t_busy = set()
+_t_lock = threading.Lock()
+chats_lock = threading.Lock()
+chats_out = {}            # msg_id -> הודעה שעוד לא אושרה
+CHAT_RETRY = (1.5, 3, 5, 8, 12, 20)
+CHAT_KEEP = 600
+
+def teacher_due(ip): return time.monotonic() >= _t_fail.get(ip, (0, 0))[1]
+
+def _teacher_result(ip, ok):
+    """מחשב מורה כבוי לא תופס את השליחה: מנסים אותו שוב אחרי 2, 4, 8... ולכל היותר 30 שניות."""
+    if ok: _t_fail.pop(ip, None); return
+    n = min(_t_fail.get(ip, (0, 0))[0] + 1, 5)
+    _t_fail[ip] = (n, time.monotonic() + min(30, 2 ** n))
+
+def _push_to_teacher(host, raw_bytes, kind):
+    try:
+        resp = tcp_exchange(host, raw_bytes, 1.0)
+        _teacher_result(host, resp is not None)
+    finally:
+        with _t_lock: _t_busy.discard((host, kind))
     if resp: handle_incoming(resp, host)
 
-def tx_worker_loop():
+def _push_all(raw_bytes, kind):
+    for h in list(known_teachers):
+        if h == "127.0.0.1" or not teacher_due(h): continue
+        with _t_lock:
+            if (h, kind) in _t_busy: continue             # הקודם עוד בדרך: הבא יישלח עם המצב העדכני
+            _t_busy.add((h, kind))
+        tcp_pool.submit(_push_to_teacher, h, raw_bytes, kind)
+
+def _udp_send(raw_bytes, broadcast=True):
+    if len(raw_bytes) >= 60000: return
+    for dst in ((broadcast_targets() if broadcast else set()) | set(known_teachers)):
+        try: udp_tx.sendto(raw_bytes, (dst, UDP_TEACHER_PORT))
+        except Exception: pass
+
+def note_chat_ack(mid, ip="", host=""):
+    with chats_lock:
+        r = chats_out.get(mid)
+        if r is None: return
+        if ip: r["ips"].add(ip)
+        host = host or teacher_names.get(ip, "")
+        if host: r["hosts"].add(host)
+
+def _chat_done(r, now):
+    """תגובה למורה מסוימת: עד שהיא עצמה קיבלה. קריאת עזרה: עד שכל המורות שנמצאות עכשיו ברשת קיבלו."""
+    if now - r["t0"] > CHAT_KEEP: return True
+    to = r["pkt"].get("to_teacher")
+    if to: return to in r["hosts"]
+    if not r["ips"]: return False
+    near = {ip for ip, t in list(teacher_seen_at.items()) if time.monotonic() - t < 60}
+    return near <= r["ips"] or now - r["t0"] > 60
+
+def _push_chat(host, raw_bytes, mid):
+    resp = tcp_exchange(host, raw_bytes, 1.0)
+    _teacher_result(host, resp is not None)
+    if not resp: return
+    try: p = json.loads(resp)
+    except Exception: return
+    if not isinstance(p, dict) or p.get("role") == "student": return      # כתובת ישנה של מורה שעברה למחשב של תלמיד
+    note_chat_ack(mid, host, str(p.get("ack_host") or ""))                # תשובה למשלוח = המורה קיבלה (גם בגרסה ישנה)
+    handle_incoming(resp, host)
+
+def _send_chat(r):
+    pkt, mid = r["pkt"], r["pkt"]["msg_id"]
+    pkt["lan_ip"] = MY_LAN_IP
+    raw = json.dumps(pkt, ensure_ascii=False).encode("utf-8")
+    _udp_send(raw)
+    first, r["n"] = r["n"] == 0, r["n"] + 1
+    r["next"] = time.monotonic() + CHAT_RETRY[min(r["n"], len(CHAT_RETRY)) - 1]
+    for h in list(known_teachers):
+        near = r["next"] - teacher_seen_at.get(h, -999) < 90              # נשמעה עכשיו ברשת: מנסים אותה בכל סיבוב
+        if h != "127.0.0.1" and h not in r["ips"] and (first or near or teacher_due(h)): chat_pool.submit(_push_chat, h, raw, mid)
+
+def chat_retry_loop():
+    while True:
+        time.sleep(0.5)
+        try:
+            now = time.monotonic()
+            with chats_lock:
+                for mid, r in list(chats_out.items()):
+                    if _chat_done(r, now): chats_out.pop(mid, None)
+                due = [r for r in chats_out.values() if now >= r["next"]]
+                for r in due: r["next"] = now + 5
+            for r in due: tx_queue.put(("CHAT", r))
+        except Exception: pass
+
+def drop_help_chats():
+    """קריאת עזרה שבוטלה או טופלה לא נשלחת שוב."""
+    with chats_lock:
+        for mid in [m for m in chats_out if m.startswith(("HELP-", "UNHELP-"))]: chats_out.pop(mid, None)
+
+def net_info_loop():
+    """כתובת, סוג הרשת ושמות מורה ידניים: פעולות איטיות, מחוץ למסלול השליחה."""
     global MY_LAN_IP, NET_TYPE
-    last_cloud_ts = 0.0
-    last_net_ts = time.time()
+    while True:
+        for nm in manual_names:
+            try: _remember_teacher(socket.gethostbyname(nm))
+            except Exception: pass
+        time.sleep(30)
+        try: MY_LAN_IP = get_my_lan_ip(); NET_TYPE = detect_net_type()
+        except Exception: pass
+
+def _next_tx(last_status):
+    """הדבר הבא לשליחה: (סוג, תוכן). אם שקט 2.2 שניות – דיווח מצב."""
+    try: kind, item = tx_queue.get(timeout=2.2)
+    except queue.Empty: return "IDLE", None
+    if kind == "STATUS":
+        time.sleep(max(0.0, last_status + STATUS_GAP - time.monotonic()))
+        status_pending.clear()                            # לפני בניית הדיווח: שינוי שקורה מעכשיו יקבל דיווח משלו
+    return kind, item
+
+def tx_worker_loop():
+    last_status = last_thumb = 0.0
     while True:
         try:
-            pkt, urgent_cloud = tx_queue.get(timeout=2.2)
-        except Exception:
-            pkt = build_status_dict(include_thumb=True)
-            urgent_cloud = False
+            kind, item = _next_tx(last_status)
+            if kind == "CHAT":
+                if item["pkt"]["msg_id"] in chats_out:
+                    _send_chat(item)
+                    if item["n"] == 1: _cloud_offer(item["pkt"], True)
+                continue
+            if kind == "FRAME":
+                frame_pending.clear()
+                raw = json.dumps(frame_slot[0], ensure_ascii=False).encode("utf-8")
+                _udp_send(raw, broadcast=False); _push_all(raw, "frame")
+                continue
+            last_status = now = time.monotonic()
+            pkt = build_status_dict(include_thumb=kind == "IDLE" and teacher_near())
+            raw = raw_tcp = json.dumps(pkt, ensure_ascii=False).encode("utf-8")
+            if kind == "STATUS" and now - last_thumb > 4 and any(now - t < 60 and now - polled_at.get(ip, -99) > 10 for ip, t in list(teacher_seen_at.items())):
+                last_thumb = now                          # מורה שלא מצליחה להתחבר אלינו (חומת אש) מקבלת את תמונת המסך מאיתנו
+                raw_tcp = json.dumps(dict(pkt, thumb_b64=cached_thumb()), ensure_ascii=False).encode("utf-8")
+            _udp_send(raw); _push_all(raw_tcp, "status")
+            _cloud_offer(pkt, kind == "STATUS")
+        except Exception: time.sleep(0.2)
 
-        now = time.time()
-        if now - last_net_ts > 30:
-            last_net_ts = now
-            MY_LAN_IP = get_my_lan_ip(); NET_TYPE = detect_net_type()
-            pkt["lan_ip"] = MY_LAN_IP; pkt["net_type"] = NET_TYPE
+# הענן נשלח ברקע: אינטרנט איטי לא עוצר את הרשת המקומית
+_cloud_slot = {"pkt": None, "urgent": False, "chats": []}
+_cloud_ev = threading.Event()
 
-        raw_bytes = json.dumps(pkt, ensure_ascii=False).encode("utf-8")
+def _cloud_offer(pkt, urgent):
+    if pkt.get("type") == "student_chat":
+        if not teacher_near() and pkt not in _cloud_slot["chats"]: _cloud_slot["chats"] = (_cloud_slot["chats"] + [pkt])[-5:]
+    else:
+        _cloud_slot["pkt"] = pkt; _cloud_slot["urgent"] = urgent
+    _cloud_ev.set()
 
-        if len(raw_bytes) < 60000:
-            for dst in (broadcast_targets() | set(known_teachers)):
-                try: udp_tx.sendto(raw_bytes, (dst, UDP_TEACHER_PORT))
-                except Exception: pass
-
-        for thost in list(known_teachers):
-            if thost not in ("255.255.255.255", "127.0.0.1"):
-                tcp_pool.submit(_push_to_teacher, thost, raw_bytes)
-
-        now = time.time()
-        if now - last_cloud_ts >= (1800 if teacher_near() else (60 if urgent_cloud else 600)):     # ענן: כשהמורה ברשת הוא מדווח עלינו, אז רק פעם בחצי שעה; בלי מורה – כל 10 דקות. ברשת המקומית – מיד, כמו קודם
+def cloud_report_loop():
+    last_cloud_ts = 0.0
+    while True:
+        _cloud_ev.wait(); _cloud_ev.clear()
+        try:
+            _cloud_slot["chats"] = [c for c in _cloud_slot["chats"] if c["msg_id"] in chats_out]      # מה שכבר אושר לא צריך ענן
+            chats, urgent = _cloud_slot["chats"], _cloud_slot["urgent"]
+            pkt = chats[0] if chats else _cloud_slot["pkt"]
+            now = time.time()
+            if pkt is None or now - last_cloud_ts < (1800 if teacher_near() else (60 if urgent or chats else 600)): continue     # ענן: כשהמורה ברשת הוא מדווח עלינו, אז רק פעם בחצי שעה; בלי מורה – כל 10 דקות. ברשת המקומית – מיד
             last_cloud_ts = now
-            try:
-                K = CK.key()
-                if K:
-                    room = core.secret_room(K, SCHOOL_SYMBOL, "telemetry", int(core.cloud_time() // 600))
-                    body = core.seal(K, cloud_body(pkt)[9:], room).encode("ascii")     # cloud_body = "ICAD_PKT:" + JSON, קטן מ-3,900
-                else:
-                    room, body = cloud_room("telemetry"), cloud_body(pkt)
-                req = urllib.request.Request(f"https://ntfy.sh/{room}", data=body, method="POST", headers=PLAIN_HEADERS)
-                core.cloud_urlopen(req, timeout=3.5, context=_ssl_ctx).read()
-            except Exception: pass
+            if chats: _cloud_slot["chats"] = chats[1:]
+            K = CK.key()
+            if K:
+                room = core.secret_room(K, SCHOOL_SYMBOL, "telemetry", int(core.cloud_time() // 600))
+                body = core.seal(K, cloud_body(pkt)[9:], room).encode("ascii")     # cloud_body = "ICAD_PKT:" + JSON, קטן מ-3,900
+            else:
+                room, body = cloud_room("telemetry"), cloud_body(pkt)
+            req = urllib.request.Request(f"https://ntfy.sh/{room}", data=body, method="POST", headers=PLAIN_HEADERS)
+            core.cloud_urlopen(req, timeout=3.5, context=_ssl_ctx).read()
+        except Exception: pass
 
 def _poll_cmd_rooms(rooms):
     url = core.cloud_poll_url(rooms, "960s")          # בקשה אחת לכל החדרים
@@ -455,11 +596,20 @@ def cloud_command_poll_loop():
 def send_to_teacher(payload, urgent=True):
     payload["lan_ip"] = MY_LAN_IP
     payload["computer"] = COMPUTER_NAME
-    try: tx_queue.put_nowait((payload, urgent))
-    except Exception: pass
+    if payload.get("type") == "screen_frame":
+        frame_slot[0] = payload
+        if not frame_pending.is_set(): frame_pending.set(); tx_queue.put(("FRAME", None))
+        return
+    mid = str(payload.setdefault("msg_id", f"{COMPUTER_NAME}-{int(time.time()*1000)}"))
+    while mid in chats_out: mid += "x"                     # שתי הודעות באותה אלפית שנייה הן שתי הודעות
+    payload["msg_id"] = mid
+    if mid.startswith(("HELP-", "UNHELP-")): drop_help_chats()
+    r = {"pkt": payload, "t0": time.monotonic(), "next": time.monotonic() + 5, "n": 0, "ips": set(), "hosts": set()}
+    with chats_lock: chats_out[mid] = r
+    tx_queue.put(("CHAT", r))
 
 def send_instant_status_ping():
-    send_to_teacher(build_status_dict(include_thumb=False), urgent=True)
+    if not status_pending.is_set(): status_pending.set(); tx_queue.put(("STATUS", None))
 
 def start_strict_exam(url, minutes=90, allow_extra="", browser="", allow_links=False):
     if not is_license_valid(): return
@@ -662,21 +812,31 @@ def open_name_input_dialog(force=False):
         send_instant_status_ping()
     tk.Button(w, text="✅ שמור פרטים", bg="#0284c7", fg="white", font=("Arial", 11, "bold"), width=20, command=sv).pack(pady=10)
 
-def open_teacher_message_popup(text, from_admin=False):
-    global active_msg_win, last_msg_text, last_msg_time
+def msg_sender(payload):
+    """מי המורה ששלח את הפקודה: (שם המחשב שלו, השם שלו). גרסת מורה ישנה לא שולחת שם."""
+    return str(payload.get("teacher_host") or ""), " ".join(str(payload.get("teacher_name") or "").split())[:30]
+
+def open_teacher_message_popup(text, from_admin=False, sender=("", "")):
+    """חלון נפרד לכל מורה: הודעה של מורה אחד לא סוגרת הודעה של מורה אחר, והתגובה חוזרת רק למי ששלח."""
+    host, who = sender
     if not is_license_valid(): return
     now = time.time()
-    if text == last_msg_text and (now - last_msg_time) < 4.0:
+    last = last_msgs.get(host)
+    if last and text == last[0] and (now - last[1]) < 4.0:
         return
-    last_msg_text = text
-    last_msg_time = now
-    if active_msg_win is not None:
-        try:
-            if active_msg_win.winfo_exists(): active_msg_win.destroy()
+    last_msgs[host] = (text, now)
+    old = msg_wins.pop(host, None)
+    if old is not None:
+        try: old.destroy()
         except Exception: pass
-    w = tk.Toplevel(root); active_msg_win = w
-    w.title("הודעה מהמורה"); w.attributes("-topmost", True); w.geometry("420x240+350+240"); w.configure(bg="#ffffff")
-    tk.Label(w, text="📩 הודעה מהמורה:", fg="#0284c7", bg="#ffffff", font=("Arial", 13, "bold")).pack(pady=8)
+    for h, o in list(msg_wins.items()):          # חלונות שהתלמיד סגר ב-X
+        if not o.winfo_exists(): msg_wins.pop(h, None)
+    used = {getattr(o, "slot", 0) for o in msg_wins.values()}
+    w = tk.Toplevel(root); msg_wins[host] = w
+    w.slot = next(i for i in range(len(used) + 1) if i not in used)
+    x = 350 + 40 * (w.slot % 6); y = 240 + 50 * (w.slot % 6)
+    w.title(f"הודעה מהמורה {who}".strip()); w.attributes("-topmost", True); w.geometry(f"420x240+{x}+{y}"); w.configure(bg="#ffffff")
+    tk.Label(w, text=f"📩 הודעה מהמורה {who}".strip() + ":", fg="#0284c7", bg="#ffffff", font=("Arial", 13, "bold")).pack(pady=8)
     body, link = core.split_link(text) if from_admin else (text, "")      # קישור לחיץ רק בהודעות מהאדמין
     tk.Label(w, text=body, fg="#0f172a", bg="#f1f5f9", font=("Arial", 12), wraplength=380, padx=12, pady=10).pack(pady=4, fill=tk.X, padx=15)
     if link:
@@ -690,15 +850,17 @@ def open_teacher_message_popup(text, from_admin=False):
         lb.pack(pady=6)
     rep = tk.Entry(w, font=("Arial", 11), justify="right"); rep.pack(fill=tk.X, padx=20, pady=6)
     def send_rep():
-        global active_msg_win
         if rep.get().strip():
-            send_to_teacher({"type": "student_chat", "msg_id": f"{COMPUTER_NAME}-{int(time.time()*1000)}", "computer": COMPUTER_NAME, "student_name": student_name or COMPUTER_NAME, "text": rep.get().strip()}, urgent=True)
-        active_msg_win = None; w.destroy()
-    tk.Button(w, text="שלח תגובה למורה", bg="#10b981", fg="white", font=("Arial", 10, "bold"), command=send_rep).pack(pady=6)
+            pkt = {"type": "student_chat", "msg_id": f"{COMPUTER_NAME}-{int(time.time()*1000)}", "computer": COMPUTER_NAME, "student_name": student_name or COMPUTER_NAME, "text": rep.get().strip()}
+            if host: pkt.update(to_teacher=host, to_name=who)      # רק המורה הזה מציג את התגובה
+            send_to_teacher(pkt, urgent=True)
+        if msg_wins.get(host) is w: msg_wins.pop(host, None)
+        w.destroy()
+    tk.Button(w, text=f"שלח תגובה למורה {who}".strip(), bg="#10b981", fg="white", font=("Arial", 10, "bold"), command=send_rep).pack(pady=6)
     if from_admin:                               # הודעה ארוכה + קישור: החלון גדל כדי שהכפתורים לא ייחתכו
         w.update_idletasks()
         h = max(240, w.winfo_reqheight())
-        w.geometry(f"420x{h}+350+{max(0, min(240, w.winfo_screenheight() - h - 80))}")
+        w.geometry(f"420x{h}+{x}+{max(0, min(y, w.winfo_screenheight() - h - 80))}")
 
 # ---------- בקשה לאתר נוסף במבחן ----------
 site_win = None
@@ -757,12 +919,12 @@ def site_btn_click():
         exam_req.clear(); update_pill(); send_instant_status_ping()
     else: open_site_request_dialog()
 
-def exam_site_answer(rid, ok):
+def exam_site_answer(rid, ok, sender=("", "")):
     """תשובת המורה. מתקבלת רק לבקשה שעדיין פתוחה; נפתחת הכתובת שהתלמיד ביקש, לא כתובת מההודעה."""
     if not exam_req or exam_req.get("id") not in rid: return
     u = exam_req.get("url", ""); exam_req.clear()
     if not (ok and exam_guard.approve_site(u)):
-        open_teacher_message_popup("הבקשה לפתוח אתר נוסף לא אושרה. ממשיכים במבחן.")
+        open_teacher_message_popup("הבקשה לפתוח אתר נוסף לא אושרה. ממשיכים במבחן.", sender=sender)
     update_pill(); send_instant_status_ping()
 
 TEACHER_SEEN = [0.0]      # מתי המורה פנה אלינו לאחרונה ברשת המקומית
@@ -771,7 +933,7 @@ def teacher_near():
     return time.time() - TEACHER_SEEN[0] < 180
 
 def _remember_teacher(ip):
-    if ip and ip not in ("127.0.0.1", "0.0.0.0", "255.255.255.255") and ip not in known_teachers:
+    if is_ip(ip) and ip not in ("127.0.0.1", "0.0.0.0", "255.255.255.255") and ip not in known_teachers:
         known_teachers.add(ip)
         try: open(TEACHER_HOSTS_FILE, "w", encoding="utf-8").write(json.dumps(list(known_teachers)))
         except Exception: pass
@@ -797,6 +959,8 @@ def handle_incoming(raw_str, sender_ip=None):
     try: payload = json.loads(raw_str)
     except Exception: return
     if not isinstance(payload, dict): return
+    if payload.get("type") == "chat_ack":
+        note_chat_ack(str(payload.get("msg_id")), sender_ip or "", str(payload.get("teacher_host") or "")); return
 
     # תשובת המורה יכולה להכיל כמה פקודות (more = הפקודות שלפני האחרונה) – מבצעים לפי הסדר, כפילויות מסוננות לפי cmd_id
     # השעון של המורה ברגע התשובה / הסריקה – לחישוב הפרש שעונים
@@ -827,7 +991,8 @@ def handle_incoming(raw_str, sender_ip=None):
     # מורים נלמדים רק מהודעות שנראות כמו הודעת מורה (לא מכל מי שנוקש על הפורט)
     if payload.get("teacher_ip") or payload.get("command"):
         _remember_teacher(sender_ip)
-        if sender_ip: TEACHER_SEEN[0] = time.time()
+        if sender_ip: TEACHER_SEEN[0] = time.time(); teacher_seen_at[sender_ip] = time.monotonic()
+    if payload.get("teacher_ip") and payload.get("teacher_host"): teacher_names[str(payload["teacher_ip"])] = str(payload["teacher_host"])
     for k_host in (payload.get("teacher_ip"), payload.get("teacher_host")):
         _remember_teacher(k_host)
 
@@ -962,6 +1127,7 @@ def handle_incoming(raw_str, sender_ip=None):
         help_requested = False
         help_ticket_id = ""
         help_seq += 1
+        drop_help_chats()
         cmd_queue.put(("UPDATE_PILL", None))
         send_instant_status_ping()
     elif cmd == "SHOW_PAIRING":
@@ -1000,9 +1166,9 @@ def handle_incoming(raw_str, sender_ip=None):
         except Exception: mins = 90
         cmd_queue.put(("START_EXAM", (payload.get("url"), mins, str(payload.get("allow", "")), str(payload.get("browser", "")), payload.get("links") is True)))
     elif cmd == "EXIT_EXAM": cmd_queue.put(("EXIT_EXAM", None))
-    elif cmd in ("EXAM_SITE_OK", "EXAM_SITE_DENY"): cmd_queue.put((cmd, [str(x) for x in (payload.get("req_ids") or [payload.get("req_id", "")])]))
+    elif cmd in ("EXAM_SITE_OK", "EXAM_SITE_DENY"): cmd_queue.put((cmd, ([str(x) for x in (payload.get("req_ids") or [payload.get("req_id", "")])], msg_sender(payload))))
     elif cmd == "EXAM_SITE_ALLOW": cmd_queue.put((cmd, str(payload.get("url", ""))))
-    elif cmd == "TEACHER_MSG" and payload.get("text"): cmd_queue.put(("ADMIN_MSG", str(payload.get("text"))[:520]) if payload.get("from_admin") else ("TEACHER_MSG", payload.get("text")))
+    elif cmd == "TEACHER_MSG" and payload.get("text"): cmd_queue.put(("ADMIN_MSG", str(payload.get("text"))[:520]) if payload.get("from_admin") else ("TEACHER_MSG", (payload.get("text"), msg_sender(payload))))
     elif cmd == "REQUEST_SCREEN":
         b64 = capture_screen_b64(480, 270)
         if b64: send_to_teacher({"type": "screen_frame", "computer": COMPUTER_NAME, "image_b64": b64}, urgent=True)
@@ -1162,11 +1328,11 @@ def process_gui():
             elif act == "UPDATE_PILL": update_pill()
             elif act == "START_EXAM": start_strict_exam(*d)
             elif act == "EXIT_EXAM": stop_strict_exam()
-            elif act in ("EXAM_SITE_OK", "EXAM_SITE_DENY"): exam_site_answer(d, act == "EXAM_SITE_OK")
+            elif act in ("EXAM_SITE_OK", "EXAM_SITE_DENY"): exam_site_answer(d[0], act == "EXAM_SITE_OK", d[1])
             elif act == "EXAM_SITE_ALLOW": exam_site_allow(d)
             elif act == "ASK_SITE": submit_site_request(d)
             elif act == "CLOSE_SITE_DIALOG": close_site_dialog()
-            elif act == "TEACHER_MSG": open_teacher_message_popup(d)
+            elif act == "TEACHER_MSG": open_teacher_message_popup(d[0], sender=d[1])
             elif act == "ADMIN_MSG": open_teacher_message_popup(d, True)
         except Exception: pass
     root.after(150, process_gui)
@@ -1393,7 +1559,7 @@ update_pill()
 start_student_tcp_server()
 threading.Thread(target=udp_listener, daemon=True).start()
 threading.Thread(target=udp_reply_listener, daemon=True).start()
-threading.Thread(target=tx_worker_loop, daemon=True).start()
+for _fn in (tx_worker_loop, chat_retry_loop, net_info_loop, cloud_report_loop): threading.Thread(target=_fn, daemon=True).start()
 core.start_relay_updater(_update_base, os.path.join(DATA_DIR, "relay.json"))
 threading.Thread(target=cloud_command_poll_loop, daemon=True).start()
 threading.Thread(target=hotkey_watcher, daemon=True).start()
