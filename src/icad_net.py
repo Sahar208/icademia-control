@@ -40,6 +40,33 @@ def probe(pairs, on_open, timeout=PATIENT_TIMEOUT, batch=128, stop=None):
         for s in live: s.close()
     return refused
 
+def is_phone_net(ip):
+    """172.20.10.x הוא הטווח הקבוע של נקודה חמה באייפון."""
+    return str(ip or "").startswith("172.20.10.")
+
+def net_family(ip):
+    """לאיזו רשת גדולה הכתובת שייכת. בבית ספר יש כמה טווחים קרובים (10.57.132 וגם 10.57.136), ולכן 10.x ו-172.x לפי שני החלקים הראשונים."""
+    p = str(ip or "").split(".")
+    if len(p) != 4 or not all(x.isdigit() for x in p) or p[0] == "127" or p[:2] == ["169", "254"]: return ""
+    return ".".join(p[:2] if p[0] in ("10", "172") else p[:3])
+
+class SchoolNets:
+    """מי מהתלמידים יצא מרשת בית הספר. רשת נחשבת של בית הספר אם תלמיד הגיע ממנה ישירות למורה, או אם נראו בה 3 מחשבים.
+    where(): "phone" = נקודה חמה של אייפון, "other" = המחשב היה היום ברשת בית הספר ועבר לרשת אחרת, "" = הכל רגיל או שאין לדעת."""
+    MANY = 3
+    def __init__(self): self.direct, self.comps = set(), {}
+    def note(self, comp, ip, direct):
+        f = net_family(ip)
+        if not f or is_phone_net(ip): return
+        self.comps.setdefault(f, set()).add(comp)
+        if direct: self.direct.add(f)
+    def is_school(self, f, own=()): return f in self.direct or f in own or len(self.comps.get(f, ())) >= self.MANY
+    def where(self, comp, ip, own=()):
+        f = net_family(ip)
+        if not f or self.is_school(f, own): return ""
+        if is_phone_net(ip): return "phone"
+        return "other" if any(comp in list(c) and self.is_school(k, own) for k, c in list(self.comps.items())) else ""
+
 def is_veyon(sock, wait=1.0):
     """Veyon (פרוטוקול VNC) מציג את עצמו ראשון: "RFB ...". הסוכן שלנו שותק עד שפונים אליו."""
     try:

@@ -488,15 +488,20 @@ def drop_help_chats():
     with chats_lock:
         for mid in [m for m in chats_out if m.startswith(("HELP-", "UNHELP-"))]: chats_out.pop(mid, None)
 
+def refresh_net_info():
+    global MY_LAN_IP, NET_TYPE
+    old, MY_LAN_IP = MY_LAN_IP, get_my_lan_ip()
+    if net.net_family(old) != net.net_family(MY_LAN_IP): TEACHER_SEEN[0] = 0.0      # עברנו רשת: הערוץ המהיר נפתח מיד. מורה שעדיין מגיעה אלינו תירשם שוב תוך שניות
+    NET_TYPE = detect_net_type()
+
 def net_info_loop():
     """כתובת, סוג הרשת ושמות מורה ידניים: פעולות איטיות, מחוץ למסלול השליחה."""
-    global MY_LAN_IP, NET_TYPE
     while True:
         for nm in manual_names:
             try: _remember_teacher(socket.gethostbyname(nm))
             except Exception: pass
         time.sleep(30)
-        try: MY_LAN_IP = get_my_lan_ip(); NET_TYPE = detect_net_type()
+        try: refresh_net_info()
         except Exception: pass
 
 def _next_tx(last_status):
