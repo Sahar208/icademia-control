@@ -139,7 +139,32 @@ try:
         shot("drop_%d" % n); click(*mid(b)); ck(f"second click closes {text}", not d.win)
     click(*mid(button("⋯ עוד ▾"))); sent.clear(); click(*mid(row(opened[-1], "שמות")))
     ck("names command", [c for c, _ in sent] == ["ASK_NAME"], sent)
-    click(*mid(button("36 מסכים"))); shot("matrix"); ck("36 screens view", G["display_mode"] == "MATRIX36")
+    # בחירת התצוגה: ברירת המחדל היא רק תמונות המחשבים, וכל התצוגות באותו כפתור
+    tree = next(w for w in walk(app) if w.winfo_class() == "Treeview")
+    def views(): return bool(tree.winfo_viewable()), any(w.winfo_viewable() for w in walk(app) if isinstance(w, tk.Label) and str(w.cget("text")).strip("\u200f").endswith("תלמיד 5"))
+    def pick_view(name):
+        click(*mid(next(b for b in walk(app) if isinstance(b, tk.Button) and "תצוגה:" in b.cget("text")))); d = opened[-1]
+        ck("three views in one button", [x.split(" ", 1)[1] for x in labels(d)] == ["מחשבים", "רשימה", "משולב"], labels(d))
+        if name == "רשימה":
+            ck("every view has its icon", all(str(r[1].cget("image")) for r in d.rows.values()))
+            shot("view_menu")
+        click(*mid(row(d, name))); pump(1)
+        ck(f"button shows the view: {name}", any("תצוגה: " + name in str(b.cget("text")) for b in walk(app) if isinstance(b, tk.Button)))
+    ck("default: only the computers", views() == (False, True), views())
+    G["checked_computers"].clear(); G["checked_computers"].add("PC-05"); pump(1)
+    pick_view("רשימה"); ck("list only", views() == (True, False), views()); shot("view_list")
+    marks = lambda: [str(w.cget("text")) for w in walk(app) if isinstance(w, tk.Label) and w.winfo_viewable() and "מסומנים" in str(w.cget("text"))]
+    ck("marked count is shown above the list", marks() == ["מסומנים 1 מתוך 11"], marks())
+    ck("the mark stays in the list", "marked_row" in tree.item("PC-05", "tags"), tree.item("PC-05"))
+    def tree_row(c): x, y, w, h = tree.bbox(c, "Comp"); return tree.winfo_rootx() + x + w // 2, tree.winfo_rooty() + y + h // 2
+    click(*tree_row("PC-06")); ck("click in the list marks", G["checked_computers"] == {"PC-05", "PC-06"}, G["checked_computers"])
+    sent.clear(); click(*mid(button("החשך"))); ck("lock from the list goes to the marked", [(c, sorted(t)) for c, t in sent] == [("LOCK", ["PC-05", "PC-06"])], sent)
+    click(*tree_row("PC-07"), right=True); sent.clear(); click(*mid(row(m, "נעל מחשב"))); ck("right click menu in the list", sent == [("LOCK", ["PC-07"])], sent)
+    click(*mid(next(b for b in walk(app) if isinstance(b, tk.Button) and "נקה סימון" in b.cget("text") and b.winfo_viewable()))); ck("clear marks in the list", not G["checked_computers"], G["checked_computers"])
+    pick_view("משולב"); ck("both", views() == (True, True), views()); shot("view_both")
+    ck("in both, the table is above the computers", tree.winfo_rooty() < card("תלמיד 5").winfo_rooty())
+    ck("only one marked count in both", len(marks()) == 1, marks())
+    pick_view("מחשבים"); ck("back to the computers", views() == (False, True), views()); shot("view_screens")
     # קריאות עזרה: רק מהכיתה שנבחרה, ומתלמידים בלי כיתה
     app.update(); G["active_students"].clear(); G["sticky_help_active"].clear(); G["CURRENT_CLASS"][0] = "ח1"
     def tel(c, cls, on=True, tid=None):
