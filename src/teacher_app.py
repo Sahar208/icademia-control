@@ -1514,6 +1514,15 @@ def start_lane():
                           want=lambda: bool(SCHOOL_SYMBOL), on_open=_lane_hello.set, ctx=_ssl_ctx, headers=PLAIN_HEADERS).start()
     threading.Thread(target=lane_hello_loop, daemon=True).start()
 
+school_nets = net.SchoolNets()
+
+def off_school(comp, inf):
+    """"phone" / "other" כשהתלמיד יצא מרשת בית הספר, אחרת "". מי שמגיע אלינו ישירות נמצא ברשת, לא משנה מה הכתובת שלו."""
+    now = time.time()
+    if now - inf.get("direct_seen", 0) < 60 or now - inf.get("last_seen", 0) > 660: return ""      # 660: בלי הערוץ המהיר יש דיווח רק פעם ב-10 דקות
+    own = {net.net_family(MY_TEACHER_IP)} | {net.net_family(n.split("/")[0]) for n in net_cfg["manual"]}
+    return school_nets.where(comp, inf.get("lan_ip"), own)
+
 def is_online(i, secs):
     """דיווח בתוך secs שניות. מי שמדווח רק בערוץ המהיר מדווח לעיתים רחוקות יותר."""
     ago = time.time() - i.get("last_seen", 0)
@@ -1762,7 +1771,9 @@ def handle_incoming(raw_str, sender_ip=None, lane=False):
         st_nm = payload.get("student_name") or comp
         prev = active_students.get(comp, {})
         new_thumb = payload.get("thumb_b64", "") or prev.get("thumb_b64", "")
-        diag = {k: prev[k] for k in ("rx", "rx_seen", "skew", "direct_seen", "lane_seen") if k in prev}
+        diag = {k: prev[k] for k in ("rx", "rx_seen", "skew", "direct_seen", "lane_seen", "thumb_seen") if k in prev}
+        if payload.get("thumb_b64"): diag["thumb_seen"] = time.time()
+        school_nets.note(comp, sender_ip or payload.get("lan_ip"), bool(sender_ip or via_peer))
         if lane: diag["lane_seen"] = time.time()
         if sender_ip: diag["direct_seen"] = time.time()
         if sender_ip or via_peer or lane:            # ברשת המקומית או בערוץ המהיר: הדיווח טרי – אפשר לבדוק שעון ופקודות שהגיעו
@@ -2431,6 +2442,47 @@ def build_dashboard():
         if new:
             app.bell(); _open_site_win()                                # בקשה חדשה מקפיצה את החלון גם אם נסגר
         elif _site_win_alive(): _fill_site_win(reqs)
+
+    # ---------- תלמידים שיצאו מרשת בית הספר (נקודה חמה של טלפון) ----------
+    off_banner = tk.Frame(alerts_holder, bg="#0f766e", padx=14, pady=5)
+    off_banner_lbl = IconLabel(off_banner, text="", bg="#0f766e", fg="#ffffff", font=("Segoe UI", 11, "bold"))
+    off_banner_lbl.pack(side=tk.RIGHT, padx=6)
+    off_now, off_known, off_ack = [[]], set(), set()
+
+    def _off_ok():
+        off_ack.update(off_now[0]); off_banner.pack_forget()
+
+    def _off_lock():
+        tgs = get_targets_of(off_now[0])
+        if tgs: broadcast_cmd({"command": "LOCK", "targets": tgs})
+
+    mkbtn(off_banner, "✓ הבנתי", "#ffffff", "#0f766e", _off_ok, padx=10, pady=2).pack(side=tk.LEFT, padx=3)
+    mkbtn(off_banner, "🔒 נעל אותם", "#ffffff", "#0f766e", _off_lock, padx=10, pady=2).pack(side=tk.LEFT, padx=3)
+
+    def get_targets_of(comps):
+        lic = licensed_set()
+        return [c for c in comps if c in lic]
+
+    def sync_off_school_ui(off, vis):
+        """off = כל מי שמחוץ לרשת. בהתראה רק מי שמוצג בלוח, כדי שמורה לא תקבל התראות על כיתה אחרת."""
+        back = {c for c in off_known | off_ack if c not in off and time.time() - active_students.get(c, {}).get("last_seen", 0) < 60}
+        off_known.difference_update(back); off_ack.difference_update(back)          # חזר לרשת: יציאה נוספת תתריע שוב
+        show = off_now[0] = sorted(c for c in off if c in vis and c not in off_ack)
+        if not show:
+            if off_banner.winfo_ismapped(): off_banner.pack_forget()
+            return
+        def one(c):
+            i = active_students.get(c, {}); win = _off_app(i)
+            return (i.get("student_name") or c) + (f" ({win})" if win else "")
+        txt = ", ".join(one(c) for c in show[:3]) + (f" ועוד {len(show) - 3}" if len(show) > 3 else "")
+        off_banner_lbl.config(text="📱 \u202b" + ("יצא מרשת בית הספר: " if len(show) == 1 else "יצאו מרשת בית הספר: ") + txt + "\u202c")      # שם תוכנה באנגלית באמצע: בלי הסימנים האלה Windows הופך את סדר השמות
+        if not off_banner.winfo_ismapped(): off_banner.pack(fill=tk.X, pady=1)
+        if set(show) - off_known: app.bell()
+        off_known.update(show)
+
+    def _off_app(inf):
+        w = str(inf.get("active_window") or "").strip("\u202a\u202b\u202c ")
+        return "" if w in ("", "שולחן עבודה") else (w[:24] + "…" if len(w) > 25 else w)
 
     def get_vis():
         v = view_var.get()
@@ -3519,6 +3571,8 @@ def build_dashboard():
             chat_lb.insert(0, f"[{time.strftime('%H:%M:%S')}] {sn} ({cp}): {tx}")
         for m_ in wait_chats: incoming_chats.put(m_)
         vis = get_vis()
+        off = {c: k for c, k in ((c, off_school(c, i)) for c, i in list(active_students.items())) if k}
+        sync_off_school_ui(off, vis)
         view_count_lbl.config(text=rtl(f"({len(vis)} מתוך {len(active_students)})"))
         saved = tr.selection()
         ex = set(tr.get_children())
@@ -3536,6 +3590,7 @@ def build_dashboard():
             elif student_issue(c, inf): state_s = student_issue(c, inf)
             elif inf.get("is_locked"): state_s = "🔒 נעול"
             elif inf.get("exam_mode"): state_s = "🛡️ מבחן"
+            elif c in off: state_s = "📱 ברשת של טלפון" if off[c] == "phone" else "📱 ברשת אחרת"
             else: state_s = "🟢 פתוח"
             state_s = state_s.replace("\ufe0f", "")        # Windows מצייר את הסימן הנלווה כרווח ריק
             vals = (f"{inf.get('student_name') or c}{lk_s}{hlp_s}", c, inf.get("lan_ip", ""), f"{net_ic} {net_v}", f"🔋 {bat_v}%", ",".join(inf.get("classes", [])), inf.get("active_window", ""), state_s)
@@ -3590,6 +3645,7 @@ def build_dashboard():
             _paint_card(c)
             if is_hlp: strip_col = C["help"]
             elif not is_on: strip_col = "#94a3b8"
+            elif c in off and not inf.get("is_locked"): strip_col = "#0f766e"
             elif inf.get("is_locked"): strip_col = C["locked"]
             elif inf.get("exam_mode"): strip_col = C["exam"]
             else: strip_col = C["wifi"] if is_wifi else C["wired"]
@@ -3600,10 +3656,14 @@ def build_dashboard():
             foot = f"{'📶' if is_wifi else '🔌'} {inf.get('lan_ip','') or net_v}  ·  🔋{bat_v}%" + ("" if is_on else "  ·  ⚫ לא מחובר")
             if lf_font.measure(foot) > card_w - 4:      # אין מקום להכל – משאירים את העיקר: "לא מחובר" או כתובת מלאה
                 foot = (inf.get("lan_ip", "") or net_v) if is_on else "⚫ לא מחובר"
+            if c in off and is_on: foot = "📱 רשת של טלפון" if off[c] == "phone" else "📱 רשת אחרת"
             w["lf"].config(text=fit_text(foot, lf_font, card_w - 4), fg=bat_col)
             b64 = inf.get("thumb_b64", "")
+            off_txt = ""
+            if c in off and now - inf.get("thumb_seen", 0) > 60:      # אין תמונה עדכנית: במקום תמונה ישנה ומטעה מציגים באיזו תוכנה התלמיד
+                b64, off_txt = "", ("ברשת של טלפון" if off[c] == "phone" else "מחוץ לרשת בית הספר") + "\n" + (_off_app(inf) or "אין תמונת מסך")
             has_seat = c in lic_set
-            key = (b64, inf.get("is_locked"), inf.get("exam_mode"), is_on, card_w, card_h, has_seat)
+            key = (b64, inf.get("is_locked"), inf.get("exam_mode"), is_on, card_w, card_h, has_seat, off_txt)
             if key != w.get("key"):
                 w["key"] = key
                 cvs = w["cv"]; cvs.delete("all")
@@ -3613,7 +3673,10 @@ def build_dashboard():
                         p = thumb_photo(b64, card_w, card_h)
                         cvs.create_image(card_w//2, card_h//2, image=p); w["p"] = p; drawn = True
                     except Exception: pass
-                if not drawn:
+                if off_txt:
+                    cvs.create_image(card_w//2, card_h//2 - 26, image=icon(app, "📱", 20))
+                    cvs.create_text(card_w//2, card_h//2 + 8, text="\n".join(rtl(x) for x in off_txt.split("\n")), fill="#5eead4", font=("Segoe UI", 9, "bold"), justify="center", width=card_w - 8)
+                elif not drawn:
                     cvs.create_text(card_w//2, card_h//2, text="⏳ ממתין לתמונה", fill="#64748b", font=("Segoe UI", 9))
                 if inf.get("is_locked"):
                     cvs.create_rectangle(0, 0, card_w, card_h, fill="#0f172a", stipple="gray50", outline="")
