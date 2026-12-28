@@ -498,12 +498,11 @@ def at_school(payload):
     if ok: note_school()
     return ok
 
-# מתי נעילה, שידור או מבחן נגמרים לבד – כלל אחד: זמן קבוע מאז שהמחשב היה לאחרונה בבית הספר.
-# "בבית הספר" = מורה פנתה אליו, או שהוא עדיין בטווח הכתובות של הארגון שבו היא פנתה אליו (גם אם תוכנת המורה נסגרה).
+# מתי נעילה, שידור או מבחן נגמרים לבד – כלל אחד: זמן קבוע מאז הקשר האחרון למורה מבית הספר, ברשת או בענן.
 # לפי השעון, ולכן גם זמן שבו המחשב ישן או כבוי נספר. בלי שעות לימוד ובלי לנחש איפה הבית.
 LEFT_LOCK_FREE = 30 * 60
 LEFT_EXAM_FREE = 60 * 60
-school = {"t": 0.0, "range": ""}      # t = מתי היינו לאחרונה בבית הספר, range = הטווח שלו (ריק אם הטווח לא מזהה ארגון)
+school = {"t": 0.0}      # מתי היה הקשר האחרון
 school_lock = threading.Lock()
 try: school["t"] = float(json.loads(open(LOCK_FILE, encoding="utf-8").read()).get("school") or 0)
 except Exception: pass
@@ -517,15 +516,13 @@ def _free_if_long_away():
         cmd_queue.put(("UNLOCK", None)); cmd_queue.put(("STOP_BROADCAST", None))
 
 def note_school():
-    """אנחנו בבית הספר עכשיו. מי שחזר אחרי היעדרות ארוכה משתחרר קודם, וננעל שוב רק אם המורה תנעל."""
+    """מורה מבית הספר בקשר איתנו עכשיו. מי שחזר אחרי היעדרות ארוכה משתחרר קודם, וננעל שוב רק אם המורה תנעל."""
     with school_lock:
         _free_if_long_away()
-        school.update(t=time.time(), range=net.org_family(MY_LAN_IP))
+        school["t"] = time.time()
 
 def release_if_left_school():
-    if school["range"] and net.org_family(MY_LAN_IP) == school["range"]: note_school()
-    else:
-        with school_lock: _free_if_long_away()
+    with school_lock: _free_if_long_away()
     if is_held(): save_lock_state()      # כדי שהזמן ייספר גם אחרי כיבוי
 
 def net_info_loop():
@@ -1133,6 +1130,7 @@ def handle_incoming(raw_str, sender_ip=None):
     if payload.get("role") == "teacher" and payload.get("type") == "telemetry":
         return
     if payload.get("command") == "PING_STUDENT":
+        if not sender_ip: at_school(payload)          # סימן חיים של המורה דרך הענן: נחשב קשר, אם היא בבית הספר שלנו
         send_instant_status_ping()
         return
 
@@ -1200,7 +1198,7 @@ def handle_incoming(raw_str, sender_ip=None):
         try: open(SCHOOL_NAME_FILE, "w", encoding="utf-8").write(SCHOOL_NAME)
         except Exception: pass
 
-    if not sender_ip and c0 not in net.ANYWHERE and not at_school(payload): return      # מהענן, והמחשב לא בבית הספר: אין שליטה
+    if not sender_ip and not at_school(payload) and c0 not in net.ANYWHERE: return      # מהענן, והמחשב לא בבית הספר: אין שליטה
 
     cid = payload.get("cmd_id")
     # מניעת "הפעלה חוזרת" של פקודה ישנה (למשל LOCK שנשארה בתשובת המורה)

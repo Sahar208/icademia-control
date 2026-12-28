@@ -1189,6 +1189,34 @@ def _udp_cmd(raw_bytes, hosts):
         try: udp_tx.sendto(raw_bytes, (dst, UDP_STUDENT_PORT))
         except Exception: pass
 
+# ---------- הענן הוא רק גיבוי: מי שבקשר ישיר (איתי או עם מורה אחרת ברשת) מקבל את הפקודות רק ברשת המקומית ----------
+DIRECT_SECS, CLOUD_WAIT = 10, 5
+UNDO = {"LOCK": "UNLOCK", "START_EXAM": "EXIT_EXAM", "START_TEACHER_BROADCAST": "STOP_TEACHER_BROADCAST"}
+
+def direct_ago(comp):
+    i = active_students.get(comp) or {}
+    return time.time() - max(i.get("direct_seen", 0), i.get("peer_seen", 0))
+
+def _undone(payload, comp):
+    """האם הפקודה כבר בוטלה אצל המחשב הזה (שחרור אחרי נעילה): אז אסור לשלוח אותה באיחור."""
+    back = UNDO.get(payload.get("command"))
+    with recent_cmds_lock: later = [p for _, p in recent_cmds if back and p.get("command") == back and p.get("ts", 0) >= payload.get("ts", 0)]
+    return any(not isinstance(p.get("targets"), list) or comp in p["targets"] or "ALL" in p["targets"] for p in later)
+
+def cloud_backup(payload):
+    if payload.get("command") == "REQUEST_SCREEN": return      # מסכים עוברים רק ברשת המקומית
+    tg = payload.get("targets")
+    if not isinstance(tg, list) or "ALL" in tg: cloud_pool.submit(cloud_post, "commands", payload); return      # "כולם" כולל מחשבים שאני לא רואה
+    far = [c for c in tg if direct_ago(c) > DIRECT_SECS]
+    if far: cloud_pool.submit(cloud_post, "commands", dict(payload, targets=far))
+    near = [c for c in tg if c not in far]
+    if not near: return
+    def check():
+        """מי שלא נשמע ישירות מאז השליחה: הקשר נפל בדיוק עכשיו, והפקודה יוצאת גם בענן. אצל מי שקיבל, פקודה כפולה מסוננת."""
+        lost = [c for c in near if direct_ago(c) > CLOUD_WAIT and not _undone(payload, c)]
+        if lost: cloud_pool.submit(cloud_post, "commands", dict(payload, targets=lost))
+    t = threading.Timer(CLOUD_WAIT, check); t.daemon = True; t.start()
+
 def command_tx_worker():
     while True:
         payload = cmd_tx_queue.get()
@@ -1210,8 +1238,7 @@ def command_tx_worker():
         for shost in first: direct_pool.submit(_push_tcp, shost, raw_bytes)
         for shost in list(known_student_hosts):
             if shost not in first and not live: push_pool.submit(_push_tcp, shost, raw_bytes)
-        if not lan_only:
-            cloud_pool.submit(cloud_post, "commands", payload)
+        if not lan_only: cloud_backup(payload)
 
 def broadcast_cmd(payload, bypass_license=False):
     st, c0 = teacher_state(), payload.get("command")
@@ -1485,11 +1512,21 @@ def _lane_lines(lines):
 
 _lane_hello = threading.Event()
 
+def held_without_lane():
+    """תלמידים נעולים או במבחן שמגיעים רק בענן הרגיל, בלי הערוץ המהיר. בלי סימן חיים ממני הם ישתחררו באמצע (30 דקות, מבחן 60)."""
+    now = time.time()
+    return [c for c, i in list(active_students.items()) if (i.get("is_locked") or i.get("exam_mode")) and now - i.get("last_seen", 0) < 1200
+            and direct_ago(c) > 60 and now - i.get("lane_seen", 0) > 120 and not off_school(c, i)]
+
 def lane_hello_loop():
     """"אני מקשיבה", פעם בחצי דקה: רק אז התלמידים שולחים דיווחים חיים."""
+    held_at = 0.0
     while True:
         if _is_ipv4(MY_TEACHER_IP):
-            lane_publish("commands", {"command": "PING_STUDENT", "lane": 1, "teacher_ip": MY_TEACHER_IP, "teacher_host": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "net": core.net_id(), "ts": time.time()})
+            hello = {"command": "PING_STUDENT", "teacher_ip": MY_TEACHER_IP, "teacher_host": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "net": core.net_id(), "ts": time.time()}
+            lane_publish("commands", dict(hello, lane=1))
+            if time.time() - held_at > 600 and (held := held_without_lane()):
+                held_at = time.time(); cloud_pool.submit(cloud_post, "commands", dict(hello, targets=held))
         _lane_hello.wait(30); _lane_hello.clear()
 
 def start_lane():
@@ -1508,7 +1545,7 @@ def in_school(inf):
     return bool(net.org_family(ip)) and not (mine and his)      # טווח אחר של ארגון ובלי מזהה (תלמיד בגרסה ישנה): אין לדעת, התלמיד עצמו מחליט
 
 def off_school(comp, inf):
-    """"left" = היה היום בבית הספר ועכשיו מדווח מרשת אחרת (על זה מתריעים), "away" = לא נראה היום בבית הספר, אחרת ""."""
+    """"left" = היה היום בבית הספר ועכשיו מדווח מרשת אחרת, למשל טלפון (מסומן בכרטיס), "away" = לא נראה היום בבית הספר, אחרת ""."""
     now = time.time()
     if now - inf.get("last_seen", 0) > 660 or in_school(inf): return ""      # 660: בלי הערוץ המהיר יש דיווח רק פעם ב-10 דקות
     return "left" if now - inf.get("here_seen", 0) < 12 * 3600 else "away"
@@ -2420,34 +2457,6 @@ def build_dashboard():
         if new:
             app.bell(); _open_site_win()                                # בקשה חדשה מקפיצה את החלון גם אם נסגר
         elif _site_win_alive(): _fill_site_win(reqs)
-
-    # ---------- תלמידים שיצאו מרשת בית הספר (נקודה חמה של טלפון) ----------
-    off_banner = tk.Frame(alerts_holder, bg="#0f766e", padx=14, pady=5)
-    off_banner_lbl = IconLabel(off_banner, text="", bg="#0f766e", fg="#ffffff", font=("Segoe UI", 11, "bold"))
-    off_banner_lbl.pack(side=tk.RIGHT, padx=6)
-    off_now, off_known, off_ack = [[]], set(), set()
-
-    def _off_ok():
-        off_ack.update(off_now[0]); off_banner.pack_forget()
-
-    mkbtn(off_banner, "✓ הבנתי", "#ffffff", "#0f766e", _off_ok, padx=10, pady=2).pack(side=tk.LEFT, padx=3)
-
-    def sync_off_school_ui(off, vis):
-        """off = כל מי שמחוץ לרשת. בהתראה רק מי שמוצג בלוח, כדי שמורה לא תקבל התראות על כיתה אחרת."""
-        back = {c for c in off_known | off_ack if c not in off and time.time() - active_students.get(c, {}).get("last_seen", 0) < 60}
-        off_known.difference_update(back); off_ack.difference_update(back)          # חזר לרשת: יציאה נוספת תתריע שוב
-        show = off_now[0] = sorted(c for c in off if off[c] == "left" and c in vis and c not in off_ack)
-        if not show:
-            if off_banner.winfo_ismapped(): off_banner.pack_forget()
-            return
-        def one(c):
-            i = active_students.get(c, {}); win = _off_app(i)
-            return (i.get("student_name") or c) + (f" ({win})" if win else "")
-        txt = ", ".join(one(c) for c in show[:3]) + (f" ועוד {len(show) - 3}" if len(show) > 3 else "")
-        off_banner_lbl.config(text="📱 \u202b" + ("יצא מרשת בית הספר: " if len(show) == 1 else "יצאו מרשת בית הספר: ") + txt + "\u202c")      # שם תוכנה באנגלית באמצע: בלי הסימנים האלה Windows הופך את סדר השמות
-        if not off_banner.winfo_ismapped(): off_banner.pack(fill=tk.X, pady=1)
-        if set(show) - off_known: app.bell()
-        off_known.update(show)
 
     def _off_app(inf):
         w = str(inf.get("active_window") or "").strip("\u202a\u202b\u202c ")
@@ -3541,7 +3550,6 @@ def build_dashboard():
         for m_ in wait_chats: incoming_chats.put(m_)
         vis = get_vis()
         off = {c: k for c, k in ((c, off_school(c, i)) for c, i in list(active_students.items())) if k}
-        sync_off_school_ui(off, vis)
         view_count_lbl.config(text=rtl(f"({len(vis)} מתוך {len(active_students)})"))
         saved = tr.selection()
         ex = set(tr.get_children())
