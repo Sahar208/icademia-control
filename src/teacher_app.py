@@ -831,10 +831,10 @@ def relay_to_peers(payload):
 
 _tel_fwd_ts = {}
 def forward_tel_to_peers(comp, payload):
-    """מעביר דיווח של תלמיד (בלי תמונה) לשאר המורות ברשת – לכל היותר פעם ב-6 שניות לכל מחשב, ומיד כשהכיתות משתנות."""
+    """מעביר דיווח של תלמיד (בלי תמונה) לשאר המורות ברשת – לכל היותר פעם ב-6 שניות לכל מחשב, ומיד כשמשהו חשוב משתנה."""
     peers = live_peer_teachers()
     if not peers: return
-    now = time.time(); cls = payload.get("classes")
+    now = time.time(); cls = (payload.get("classes"), payload.get("help_ticket_id"), payload.get("is_locked"), payload.get("exam_mode"))      # שינוי כזה מועבר מיד
     last = _tel_fwd_ts.get(comp)
     if last and now - last[0] < 6 and last[1] == cls: return
     _tel_fwd_ts[comp] = (now, cls)
@@ -844,6 +844,27 @@ def forward_tel_to_peers(comp, payload):
     for ip in peers:
         try: udp_tx.sendto(raw, (ip, UDP_TEACHER_PORT))
         except Exception: pass
+
+_chat_fwd_ts = {}
+def forward_chat_to_peers(payload):
+    """תגובה של תלמיד למורה אחר: לא מוצגת כאן, ומועברת הלאה למקרה שהתלמיד לא מצליח להגיע אליו ישירות."""
+    now, mid = time.time(), payload.get("msg_id")
+    if now - _chat_fwd_ts.get(mid, 0) < 1: return          # אותה הודעה מגיעה בכמה ערוצים יחד
+    if len(_chat_fwd_ts) > 500: _chat_fwd_ts.clear()
+    _chat_fwd_ts[mid] = now
+    raw = json.dumps({"type": "peer_chat", "role": "teacher", "computer": TEACHER_COMP, "school_symbol": SCHOOL_SYMBOL, "chat": payload}, ensure_ascii=False).encode("utf-8")
+    if len(raw) > 60000: return
+    for ip in live_peer_teachers():
+        try: udp_tx.sendto(raw, (ip, UDP_TEACHER_PORT))
+        except Exception: pass
+
+def chat_ack(txt):
+    """אישור קבלה להודעת תלמיד. בלי אישור התלמיד שולח שוב."""
+    try: p = json.loads(txt)
+    except Exception: return None
+    if not isinstance(p, dict) or p.get("type") != "student_chat" or not p.get("msg_id"): return None
+    if p.get("school_symbol") and str(p["school_symbol"]) != str(SCHOOL_SYMBOL): return None
+    return {"type": "chat_ack", "msg_id": p["msg_id"], "teacher_host": TEACHER_COMP}
 
 def reply_for_student(data):
     """התשובה לתלמיד שדיווח: הפקודה האחרונה שמיועדת לו, ובשדה more – הפקודות שלפניה (סוכן ישן מתעלם מ-more)."""
@@ -1080,7 +1101,9 @@ def start_teacher_tcp_server():
                 if isinstance(req, dict) and req.get("command") == "FETCH_UPDATE":
                     serve_fetch_update(c_sock, req); return
             if data: handle_incoming(data, c_ip)
-            c_sock.sendall(reply_for_student(data).encode("utf-8"))
+            rep = reply_for_student(data)
+            if data[:200].find('"student_chat"') >= 0 and chat_ack(data): rep = json.dumps(dict(json.loads(rep), ack_host=TEACHER_COMP), ensure_ascii=False)
+            c_sock.sendall(rep.encode("utf-8"))
         except Exception: pass
         finally:
             try: c_sock.close()
@@ -1098,6 +1121,44 @@ def _push_tcp(h, b):
     resp = tcp_exchange(h, b, 1.0)
     if resp: handle_incoming(resp, h)
 
+# ---------- שידור מסך המורה: רק למחשבים שנבחרו, ורק התמונה האחרונה ----------
+comp_addrs = {}            # מחשב -> {כתובת: מתי דיווח ממנה}
+frame_pool = ThreadPoolExecutor(max_workers=40)      # נפרד מהפקודות: שידור ברשת איטית לא מעכב נעילה או הודעה
+frame_lock = threading.Lock()
+frame_now = {"id": 0, "raw": b""}
+frame_busy, frame_got = set(), {}     # frame_got: כתובת -> (טביעת התמונה האחרונה שהגיעה, מתי)
+FRAME_REPEAT = 6                      # תמונה שלא השתנתה נשלחת שוב רק פעם ב-6 שניות
+
+def frame_hosts(targets):
+    if not isinstance(targets, list) or "ALL" in targets: return set(known_student_hosts)
+    out, now = set(), time.time()
+    for c in targets:
+        ips = {ip for ip, t in list(comp_addrs.get(c, {}).items()) if now - t < 120}
+        out |= ips or {ip for ip in ((active_students.get(c) or {}).get("lan_ip"),) if _is_ipv4(ip)}
+    return out
+
+def _frame_push(h):
+    while True:
+        with frame_lock:
+            fid, raw, sig = frame_now["id"], frame_now["raw"], frame_now.get("sig")
+            got = frame_got.get(h)
+            if not raw or h not in frame_now["hosts"] or (got and got[2] == fid): frame_busy.discard(h); return
+        ok = tcp_exchange(h, raw, 1.0)
+        with frame_lock: frame_got[h] = (sig if ok else None, time.time(), fid)
+        if ok: handle_incoming(ok, h)
+
+def offer_frame(payload, raw_bytes):
+    """מחליף את התמונה הקודמת. מחשב שעוד מקבל את הקודמת יקבל אחריה ישר את האחרונה, בלי תור של תמונות ישנות."""
+    sig, now, hosts = hash(payload.get("image_b64")), time.time(), frame_hosts(payload.get("targets"))
+    with frame_lock:
+        frame_now.update(id=frame_now["id"] + 1, raw=raw_bytes, sig=sig, hosts=hosts)
+        go = [h for h in hosts if h not in frame_busy and not ((g := frame_got.get(h)) and g[0] == sig and now - g[1] < FRAME_REPEAT)]
+        frame_busy.update(go)
+    for h in go: frame_pool.submit(_frame_push, h)
+
+def stop_frames():
+    with frame_lock: frame_now["raw"] = b""; frame_got.clear()
+
 def command_tx_worker():
     global last_cmd_json
     while True:
@@ -1111,13 +1172,17 @@ def command_tx_worker():
             note_sent(payload)
             if not lan_only: relay_to_peers(payload)
         raw_bytes = raw_str.encode("utf-8")
+        if is_frame:
+            if teacher_broadcasting: offer_frame(payload, raw_bytes)
+            continue
+        if payload.get("command") in ("STOP_TEACHER_BROADCAST", "START_TEACHER_BROADCAST"): stop_frames()
         if len(raw_bytes) < 60000:
             for dst in (broadcast_targets() | set(known_student_hosts)):
                 try: udp_tx.sendto(raw_bytes, (dst, UDP_STUDENT_PORT))
                 except Exception: pass
         for shost in list(known_student_hosts):
             push_pool.submit(_push_tcp, shost, raw_bytes)
-        if not is_frame and not lan_only:
+        if not lan_only:
             push_pool.submit(cloud_post, "commands", payload)
 
 def broadcast_cmd(payload, bypass_license=False):
@@ -1144,6 +1209,7 @@ def broadcast_cmd(payload, bypass_license=False):
     payload["school_name"] = SCHOOL_NAME
     payload["teacher_ip"] = MY_TEACHER_IP
     payload["teacher_host"] = TEACHER_COMP
+    if c0 in ("TEACHER_MSG", "EXAM_SITE_DENY"): payload["teacher_name"] = TEACHER_NAME      # התלמיד רואה ממי ההודעה ועונה רק לו
     note_pending_cls(payload)
     try: cmd_tx_queue.put_nowait(payload)
     except Exception: pass
@@ -1156,7 +1222,7 @@ def note_site_request(comp, req):
     if time.time() - answered_site_reqs.get(str(req["id"]), 0) < 15: return
     if str(req["id"]) not in logged_site_reqs:
         logged_site_reqs.add(str(req["id"]))
-        incoming_chats.put(((active_students.get(comp) or {}).get("student_name") or comp, comp, "🌐 מבקש/ת לפתוח קישור במבחן: " + str(req["url"])[:200]))
+        incoming_chats.put(((active_students.get(comp) or {}).get("student_name") or comp, comp, "🌐 מבקש/ת לפתוח קישור במבחן: " + str(req["url"])[:200], False))
     if (exam_site_reqs.get(comp) or {}).get("id") != str(req["id"]): exam_site_reqs.pop(comp, None)     # בקשה חדשה נכנסת לסוף הרשימה
     exam_site_reqs[comp] = {"id": str(req["id"]), "url": str(req["url"])[:500], "note": str(req.get("note", ""))[:120]}
 
@@ -1181,6 +1247,51 @@ def _site_answered(reqs):
     for c, q in reqs.items():
         answered_site_reqs[q["id"]] = time.time()
         if (exam_site_reqs.get(c) or {}).get("id") == q["id"]: exam_site_reqs.pop(c, None)
+
+HELP_FLOOD, HELP_FLOOD_SECS, HELP_MUTE = 6, 120, 300
+help_seen, help_mute_until = {}, {}      # תלמיד -> {מזהה קריאה: מתי הגיעה} / עד מתי הקריאות שלו מושתקות
+help_flood_lock = threading.Lock()
+
+def help_muted(comp, tid):
+    """מחשב ששולח קריאות בלי הפסקה (מקש לחוץ בגרסה ישנה, או הודעות ישנות שנערמו אצלו): יותר מ-6 קריאות שונות ב-2 דקות
+    משתיקות אותו עד 5 דקות אחרי שזה נפסק. סוכן חדש שולח לכל היותר 3, כך שתלמיד רגיל לא מגיע לכאן."""
+    now = time.time()
+    with help_flood_lock:
+        seen = {t: at for t, at in help_seen.get(comp, {}).items() if now - at < HELP_FLOOD_SECS}
+        if tid: seen.setdefault(tid, now)
+        help_seen[comp] = seen
+        was = now < help_mute_until.get(comp, 0)
+        if tid and len(seen) > HELP_FLOOD: help_mute_until[comp] = now + HELP_MUTE
+        muted = now < help_mute_until.get(comp, 0)
+    if muted and not was:
+        sticky_help_active.pop(comp, None)
+        if comp in active_students: active_students[comp].update(help_requested=False, help_ticket_id="", help_now=False)
+        incoming_chats.put(((active_students.get(comp) or {}).get("student_name") or comp, comp, "⏳ המחשב שולח קריאות עזרה בלי הפסקה. הקריאות ממנו מושתקות עד 5 דקות אחרי שזה ייפסק", True))
+    return muted
+
+def help_is_mine(comp):
+    """האם קריאת העזרה של התלמיד שייכת לכיתה שנבחרה למעלה. None = עוד לא ידוע (התלמיד עוד לא דיווח באיזו כיתה הוא).
+    תלמיד בלי כיתה מוצג לכל מורה, כדי שהקריאה שלו לא תלך לאיבוד. כך גם כשלא נבחרה כיתה."""
+    k = norm_class(CURRENT_CLASS[0])
+    if not k: return True
+    i = active_students.get(comp) or {}
+    if i.get("no_report") and time.time() - i.get("last_seen", 0) < 10: return None
+    cl = i.get("classes") or []
+    return not cl or any(norm_class(x) == k for x in cl)
+
+def my_help_calls():
+    """הקריאות הפתוחות של הכיתה שלי. קריאה מכיתה אחרת נשמרת בשקט ותוצג אם עוברים לכיתה הזו,
+    ונמחקת כשהתלמיד כבר לא מבקש עזרה (המורה שלו טיפל) או שהמחשב נותק."""
+    mine = []
+    for c in list(sticky_help_active):
+        m = help_is_mine(c)
+        if m: mine.append(c)
+        elif m is False:
+            i = active_students.get(c) or {}
+            if not i.get("help_now", True) or time.time() - i.get("last_seen", 0) > 120:
+                sticky_help_active.pop(c, None)
+                if c in active_students: active_students[c].update(help_requested=False, help_ticket_id="")
+    return mine
 
 def clear_student_help_immediately(comp_list):
     for c in comp_list:
@@ -1511,6 +1622,7 @@ def capture_teacher_screen_b64():
     if not HAS_PIL: return ""
     try:
         img = ImageGrab.grab().resize((760, 428), Image.Resampling.BILINEAR)
+        img = img.convert("RGB").quantize(256, dither=Image.Dither.NONE)      # 256 צבעים: בערך שליש מהגודל, וגם תוכנת תלמיד ישנה יודעת להציג
         buf = io.BytesIO(); img.save(buf, format="PNG", optimize=True)
         return base64.b64encode(buf.getvalue()).decode("ascii")
     except Exception: return ""
@@ -1543,13 +1655,22 @@ def handle_incoming(raw_str, sender_ip=None):
     if payload.get("school_symbol") and str(payload.get("school_symbol")) != str(SCHOOL_SYMBOL):
         return
 
-    if payload.get("role") == "teacher" and payload.get("type") in ("class_registry", "peer_cmd"):
+    if payload.get("role") == "teacher" and payload.get("type") in ("class_registry", "peer_cmd", "peer_chat", "peer_tel"):
         if payload.get("computer") == TEACHER_COMP or not SCHOOL_SYMBOL or str(payload.get("school_symbol")) != str(SCHOOL_SYMBOL): return
         pip = sender_ip or str(payload.get("ip") or "")        # גם מהענן: המורה מצרפת את הכתובת שלה ברשת
         if pip and pip != MY_TEACHER_IP and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", pip): peer_teachers[pip] = time.time()
         if payload.get("type") == "peer_cmd":
             c = payload.get("cmd")
             if isinstance(c, dict) and c.get("command") and c.get("command") != "TEACHER_SCREEN_FRAME": _remember_cmd(c)
+            return
+        if payload.get("type") == "peer_chat":      # תגובת תלמיד שהגיעה למורה אחר. מוצגת רק אם היא מיועדת אליי
+            t = payload.get("chat")
+            if isinstance(t, dict) and t.get("type") == "student_chat" and t.get("to_teacher") == TEACHER_COMP:
+                handle_incoming(json.dumps(t, ensure_ascii=False), None)
+                ack = chat_ack(json.dumps(t))              # אישור ישר לתלמיד, כדי שיפסיק לשלוח שוב
+                if ack and _is_ipv4(t.get("lan_ip")):
+                    try: udp_tx.sendto(json.dumps(ack).encode("utf-8"), (t["lan_ip"], UDP_STUDENT_PORT))
+                    except Exception: pass
             return
         if payload.get("type") == "peer_tel":       # דיווח של תלמיד שמורה אחרת קיבלה – כך כל המורות רואות את כל התלמידים ואת השיוכים שלהם
             t = payload.get("tel")
@@ -1565,17 +1686,24 @@ def handle_incoming(raw_str, sender_ip=None):
     ptype, comp = payload.get("type"), payload.get("computer")
     if not comp or payload.get("role") == "teacher": return
 
+    # דיווח דרך מורה אחרת נחוץ רק כשהתלמיד לא מגיע אליי ישירות (הדיווח הישיר טרי ומלא יותר)
+    via_peer = bool(payload.pop("_via_peer", False))
+    if via_peer and time.time() - (active_students.get(comp) or {}).get("direct_seen", 0) < 15: return
+
     # למידת רשתות: כל תלמיד שנראה (בכל ערוץ) מוסיף את כתובתו ואת תת-הרשת שלו לסריקה
     for ip in (sender_ip, payload.get("lan_ip")):
         if ip: add_known_host(ip)
 
     if ptype == "telemetry":
-        note_site_request(comp, payload.get("exam_req") if payload.get("exam_mode") else None)
+        if sender_ip: comp_addrs.setdefault(comp, {})[sender_ip] = time.time()
+        if not via_peer: note_site_request(comp, payload.get("exam_req") if payload.get("exam_mode") else None)      # בקשת קישור מוצגת אצל המורה שקיבלה אותה מהתלמיד
         inc_tid = str(payload.get("help_ticket_id", ""))
         inc_hlp = bool(payload.get("help_requested", False))
+        if help_muted(comp, inc_tid if inc_hlp else ""): inc_hlp = False
 
         if inc_hlp and inc_tid and inc_tid not in dismissed_help_tickets:
             sticky_help_active[comp] = inc_tid
+        elif via_peer and not inc_hlp: sticky_help_active.pop(comp, None)      # הודעת הביטול הגיעה רק למורה האחרת
 
         is_hlp_now = comp in sticky_help_active
         cur_tid_now = sticky_help_active.get(comp, "")
@@ -1583,8 +1711,8 @@ def handle_incoming(raw_str, sender_ip=None):
         st_nm = payload.get("student_name") or comp
         prev = active_students.get(comp, {})
         new_thumb = payload.get("thumb_b64", "") or prev.get("thumb_b64", "")
-        diag = {k: prev[k] for k in ("rx", "rx_seen", "skew") if k in prev}
-        via_peer = bool(payload.pop("_via_peer", False))
+        diag = {k: prev[k] for k in ("rx", "rx_seen", "skew", "direct_seen") if k in prev}
+        if sender_ip: diag["direct_seen"] = time.time()
         if sender_ip or via_peer:                    # ברשת המקומית: הדיווח טרי – אפשר לבדוק שעון ופקודות שהגיעו
             try: diag["skew"] = float(payload.get("ts")) - time.time()
             except Exception: pass
@@ -1597,14 +1725,15 @@ def handle_incoming(raw_str, sender_ip=None):
             "student_name": st_nm,
             "name_locked": payload.get("name_locked", False),
             "help_requested": is_hlp_now,
-            "help_ticket_id": cur_tid_now,
+            "help_ticket_id": cur_tid_now, "help_now": inc_hlp,
             "battery": payload.get("battery", 100),
             "active_window": payload.get("active_window", "שולחן עבודה"),
             "is_locked": payload.get("is_locked", False), "exam_mode": payload.get("exam_mode", False),
             "thumb_b64": new_thumb, "last_seen": time.time(), "kid": str(payload.get("kid", "") or ""),
             "lic_valid": payload.get("lic_valid"), "port2": str(payload.get("port2") or ""), **diag
         }
-        try: note_seat(comp, payload)
+        try:
+            if not via_peer or isinstance(payload.get("lic_mark"), dict): note_seat(comp, payload)      # דרך מורה אחרת: רק מושב שכבר סומן
         except Exception: pass
         if sender_ip and not via_peer:
             try: forward_tel_to_peers(comp, payload)
@@ -1614,19 +1743,29 @@ def handle_incoming(raw_str, sender_ip=None):
             except Exception: pass
     elif ptype == "student_chat":
         mid = payload.get("msg_id")
-        if mid and mid in seen_msg_ids: return
+        to = str(payload.get("to_teacher") or "")
+        if mid and mid in seen_msg_ids:
+            if to and to != TEACHER_COMP and sender_ip: forward_chat_to_peers(payload)      # התלמיד שולח שוב = המורה שלו עוד לא אישר
+            return
         if mid: seen_msg_ids.add(mid)
+        if to and to != TEACHER_COMP:                # התלמיד ענה להודעה של מורה אחר
+            if sender_ip: forward_chat_to_peers(payload)
+            return
         st_nm = payload.get("student_name") or comp
         txt = payload.get("text", "")
+        to_name = str(payload.get("to_name") or "")
+        if to and to_name and to_name != TEACHER_NAME[:30]: txt = f"(תגובה ל{to_name}) {txt}"      # מורה אחר התחבר בינתיים באותו מחשב
+        tid = str(payload.get("help_ticket_id", f"HT-{comp}-{int(time.time()*1000)}"))
+        if str(mid or "").startswith(("HELP-", "UNHELP-")) and help_muted(comp, tid if str(mid).startswith("HELP-") else ""): return
         if mid and str(mid).startswith("HELP-"):
-            tid = str(payload.get("help_ticket_id", f"HT-{comp}-{int(time.time()*1000)}"))
             if tid not in dismissed_help_tickets:
                 sticky_help_active[comp] = tid
                 if comp not in active_students:
-                    active_students[comp] = {"version": "0", "classes": [], "net_type": "קווי", "lan_ip": payload.get("lan_ip") or sender_ip or "", "student_name": st_nm, "name_locked": False, "help_requested": True, "help_ticket_id": tid, "battery": 100, "active_window": "", "is_locked": False, "exam_mode": False, "thumb_b64": "", "last_seen": time.time()}
+                    active_students[comp] = {"version": "0", "classes": [], "net_type": "קווי", "lan_ip": payload.get("lan_ip") or sender_ip or "", "student_name": st_nm, "name_locked": False, "help_requested": True, "help_ticket_id": tid, "battery": 100, "active_window": "", "is_locked": False, "exam_mode": False, "thumb_b64": "", "last_seen": time.time(), "no_report": True}
                 else:
                     active_students[comp]["help_requested"] = True
                     active_students[comp]["help_ticket_id"] = tid
+                    active_students[comp]["help_now"] = True
         elif mid and str(mid).startswith("UNHELP-"):
             old_tid = sticky_help_active.pop(comp, None)
             if old_tid: dismissed_help_tickets.add(old_tid)
@@ -1635,7 +1774,7 @@ def handle_incoming(raw_str, sender_ip=None):
                 if tid2: dismissed_help_tickets.add(tid2)
                 active_students[comp]["help_requested"] = False
                 active_students[comp]["help_ticket_id"] = ""
-        incoming_chats.put((st_nm, comp, txt))
+        incoming_chats.put((st_nm, comp, txt, str(mid or "").startswith(("HELP-", "UNHELP-", "HBLOCK-"))))
     elif ptype == "screen_frame": live_frames[comp] = payload.get("image_b64", "")
 
 def udp_listener():
@@ -1648,7 +1787,10 @@ def udp_listener():
                 txt = d.decode("utf-8")
                 handle_incoming(txt, a[0])
                 # עונים לתלמיד לכתובת ולפורט שמהם שלח: תשובה עוברת את חומת האש שלו גם כשאי אפשר לפנות אליו ישירות
-                if txt[:300].find('"telemetry"') >= 0 and txt[:300].find('"role": "student"') >= 0:
+                if txt[:200].find('"student_chat"') >= 0 and txt[:200].find('"peer_chat"') < 0:
+                    ack = chat_ack(txt)
+                    if ack: s.sendto(json.dumps(ack).encode("utf-8"), a)
+                elif txt[:300].find('"telemetry"') >= 0 and txt[:300].find('"role": "student"') >= 0 and txt[:300].find('"peer_tel"') < 0:
                     rep = reply_for_student(txt).encode("utf-8")
                     if len(rep) < 60000: s.sendto(rep, a)
             except Exception: pass
@@ -2131,9 +2273,11 @@ def build_dashboard():
     floating_help_win = [None]
     floating_help_lbl = [None]
 
+    help_shown = [[]]
+
     def _dismiss_all_help_banner():
-        waiting = list(sticky_help_active.keys()) + [c for c, inf in active_students.items() if inf.get("help_requested")]
-        if waiting: clear_student_help_immediately(list(set(waiting)))
+        if help_shown[0]: clear_student_help_immediately(help_shown[0])      # רק מי שמוצג בהתראה, לא קריאות של כיתות אחרות
+        help_shown[0] = []
         help_banner.pack_forget()
         if floating_help_win[0] is not None:
             try: floating_help_win[0].destroy()
@@ -2144,7 +2288,7 @@ def build_dashboard():
     mkbtn(help_banner, "✓ סמן טופל (סגור התראה)", "#ffffff", "#92400e", _dismiss_all_help_banner, padx=10, pady=2).pack(side=tk.LEFT, padx=3)
 
     def sync_help_alert_ui():
-        waiting_comps = list(sticky_help_active.keys())
+        waiting_comps = help_shown[0] = my_help_calls()
         waiting_help = []
         for c in waiting_comps:
             inf = active_students.get(c, {})
@@ -3314,9 +3458,14 @@ def build_dashboard():
         sync_help_alert_ui()
         sync_site_requests_ui()
 
+        wait_chats = []
         while not incoming_chats.empty():
-            sn, cp, tx = incoming_chats.get()
+            sn, cp, tx, is_help = m_ = incoming_chats.get()
+            if is_help and not help_is_mine(cp):
+                if help_is_mine(cp) is None: wait_chats.append(m_)
+                continue
             chat_lb.insert(0, f"[{time.strftime('%H:%M:%S')}] {sn} ({cp}): {tx}")
+        for m_ in wait_chats: incoming_chats.put(m_)
         vis = get_vis()
         view_count_lbl.config(text=rtl(f"({len(vis)} מתוך {len(active_students)})"))
         saved = tr.selection()
