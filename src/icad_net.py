@@ -62,11 +62,6 @@ def same_place(ip1, net1, ip2, net2):
     if is_phone_net(ip1) or is_phone_net(ip2): return False
     return bool(net1 and net1 == net2) or bool(org_family(ip1) and org_family(ip1) == org_family(ip2))
 
-def lesson_time(t):
-    """שעות הלימודים (מ-Sahar, 28.12.2026): א'-ה' 8:00-13:40, ו' עד 13:00. שבת אין."""
-    t = time.localtime(t); m = t.tm_hour * 60 + t.tm_min
-    return t.tm_wday != 5 and 8 * 60 <= m < (13 * 60 if t.tm_wday == 4 else 13 * 60 + 40)      # tm_wday: 0 = שני, 4 = שישי, 5 = שבת
-
 def gateway_mac():
     """כתובת החומרה של הנתב שאליו המחשב מחובר, או "" כשאין / לא ידוע. כך מזהים שזו אותה רשת ביתית, גם כשהטווח זהה בכל בית."""
     try:

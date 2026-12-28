@@ -508,9 +508,10 @@ def at_school(payload):
     if ok: last_school[0] = time.monotonic()
     return ok
 
-# מתי נעילה נגמרת לבד. בלי אינטרנט, במצב טיסה או ברשת של טלפון היא נשארת עד סוף הלימודים. בבית אף אחד לא נעול.
-LEFT_SCHOOL_FREE = 90 * 60     # ברשת אחרת שאינה טלפון: כנראה הבית, והזמן ארוך משיעור כפול
-AFTER_HOURS_FREE = 30 * 60     # אחרי שעות הלימודים. לא מיד, כי יש בתי ספר שלומדים עד מאוחר יותר
+# מתי נעילה, שידור או מבחן נגמרים לבד. לפי מה שהמחשב רואה, בלי מערכת שעות: ברשת של בית מיד, ובכל מקום אחר (בלי אינטרנט,
+# מצב טיסה, טלפון) אחרי זמן מוגבל מאז שהיה בבית הספר. ארוך משיעור, כדי שניתוק האינטרנט לא יעזור לברוח
+LEFT_SCHOOL_FREE = 60 * 60
+LEFT_EXAM_FREE = 3 * 3600      # מבחן ארוך משיעור
 school_seen = [time.time()]    # מתי היינו לאחרונה בבית הספר, לפי השעון: גם הזמן שבו המחשב ישן נספר
 places = {"homes": [], "schools": []}      # נתבים ביתיים (כתובת חומרה) ומזהי הרשת של בית הספר. נשמר רק במחשב הזה
 try: places.update({k: [str(x) for x in v][-20:] for k, v in json.loads(open(PLACES_FILE, encoding="utf-8").read()).items() if k in places})
@@ -528,24 +529,27 @@ def at_home(mac=None):
     mac = net.gateway_mac() if mac is None else mac
     return mac in places["homes"] and net.home_like(MY_LAN_IP, mac) and not (core.net_id() and core.net_id() in places["schools"])
 
-def lock_day_over():
-    return time.localtime(core.cloud_time())[:3] != time.localtime(lock_since + core.cloud_time() - time.time())[:3]
+def other_day(ts):
+    return time.localtime(ts)[:3] != time.localtime()[:3]
+
+def exam_day_over():
+    try: return other_day(os.path.getmtime(exam_guard.state_file))
+    except OSError: return False
 
 def release_if_left_school():
-    """מחשב שננעל בבית הספר ונלקח הביתה משתחרר לבד. מבחן לא נעצר כאן."""
-    here, now, t = net.net_family(MY_LAN_IP), time.monotonic(), core.cloud_time()
+    """מחשב שננעל בבית הספר ונלקח הביתה משתחרר לבד."""
+    here, now = net.net_family(MY_LAN_IP), time.monotonic()
     near = teacher_near() or now - lane_here[0] < 100
     if near: _note_place("schools", core.net_id())
-    mac, lessons = net.gateway_mac(), net.lesson_time(t)
-    if not near and not lessons and core.net_id() and core.net_id() not in places["schools"] and now - last_school[0] > RECENT_SCHOOL and net.home_like(MY_LAN_IP, mac):
-        _note_place("homes", mac)                # core.net_id: הממסר ענה, ולכן גם השעה נכונה
+    mac, hour = net.gateway_mac(), time.localtime(core.cloud_time()).tm_hour
+    if not near and (hour >= 19 or hour < 6) and core.net_id() and core.net_id() not in places["schools"] and now - last_school[0] > RECENT_SCHOOL and net.home_like(MY_LAN_IP, mac):
+        _note_place("homes", mac)                # איפה שהמחשב נמצא בלילה. core.net_id: הממסר ענה, ולכן גם השעה נכונה
     home = not near and at_home(mac)
     if near or (here and here == lock_net and not home): school_seen[0] = time.time()
-    if not (overlay_lock is not None or broadcast_active_flag or broadcast_win is not None): _away[0] = None; return
-    gone = time.time() - school_seen[0]
-    if not (home or (overlay_lock is not None and lock_day_over())):
-        ok = gone >= AFTER_HOURS_FREE if not lessons else gone >= LEFT_SCHOOL_FREE and here and not net.is_phone_net(MY_LAN_IP)
-        if not ok: _away[0] = None; return
+    held, exam = overlay_lock is not None or broadcast_active_flag or broadcast_win is not None, exam_guard.active
+    if not held and not exam: _away[0] = None; return
+    if not (home or (overlay_lock is not None and other_day(lock_since)) or (exam and exam_day_over())):
+        if time.time() - school_seen[0] < (LEFT_EXAM_FREE if exam else LEFT_SCHOOL_FREE): _away[0] = None; return
         if _away[0] is None: _away[0] = now      # עוד 2 דקות: מחשב שהתעורר בבית הספר צריך רגע להתחבר לרשת
         if now - _away[0] < 110: return
     _away[0] = None
@@ -779,7 +783,7 @@ def stop_teacher_broadcast_view():
         except Exception: pass
         broadcast_win = None; broadcast_lbl = None
 
-LOCK_OFF_MAX = 90 * 60         # מחשב שהיה כבוי יותר מזה (שיעור כפול) לא ננעל בעצמו, רק אם המורה אומרת. וגם נעילה מיום אחר לא חוזרת
+LOCK_OFF_MAX = 60 * 60         # מחשב שהיה כבוי יותר מזה (שיעור) לא ננעל בעצמו, רק אם המורה אומרת. וגם נעילה מיום אחר לא חוזרת
 AGENT_START = time.time()
 lock_since = 0.0
 lock_net = ""                  # באיזו רשת המחשב היה כשננעל
@@ -809,7 +813,7 @@ def resume_lock():
         since, seen = float(st["since"]), float(st["seen"])
     except Exception: return
     now = time.time()
-    if st.get("on") and now - seen <= LOCK_OFF_MAX and time.localtime(now)[:3] == time.localtime(since)[:3] and not at_home():
+    if st.get("on") and now - seen <= LOCK_OFF_MAX and not other_day(since) and not at_home():
         school_seen[0] = float(st.get("school") or seen)
         show_lock(since, str(st.get("net") or ""))
     # אחרת עולה פתוח, ואם המורה עדיין מחזיקה אותו נעול – הנעילה חוזרת כשהוא מתחבר אליה
@@ -1727,6 +1731,7 @@ lock_hook = KeyHook(lambda: overlay_lock is not None, blocker=lock_key_blocked)
 try: lock_hook.start()
 except Exception: pass
 try:
+    if at_home() or exam_day_over(): exam_guard._clear_state()      # מבחן שהתחיל בבית הספר לא נפתח שוב בבית או למחרת
     if exam_guard.resume_if_needed(): update_pill()
 except Exception: pass
 try: resume_lock()
