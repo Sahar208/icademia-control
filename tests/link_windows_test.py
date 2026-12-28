@@ -1,11 +1,10 @@
 # -*- coding: utf-8 -*-
-"""בדיקת החיבור הנוסף (הפורט של Veyon) על Windows אמיתי: StudentAgent.exe בנוי, מותקן עם install_silent.bat.
+"""בדיקת ההתקנה על Windows אמיתי: StudentAgent.exe בנוי, מותקן עם install_silent.bat, ועונה ברשת.
 רץ ב-GitHub Actions (exam-test.yml). לא להריץ על מחשב עבודה: מתקין את הסוכן ומשנה כללי חומת אש.
 שימוש: link_windows_test.py <תיקייה עם StudentAgent.exe ו-install_silent.bat>"""
 import json, os, socket, subprocess, sys, tempfile, time
 sys.stdout.reconfigure(encoding="utf-8")
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
-import icad_net as net
+FW = "iCademia_Student_App"
 PKG = os.path.abspath(sys.argv[1]); EXE = os.path.join(os.environ["PUBLIC"], "iCademiaAgent", "StudentAgent.exe")
 fails = []
 
@@ -36,16 +35,9 @@ def wait(fn, t=40):
         time.sleep(1)
 def stop():
     sh('schtasks /delete /tn iCademiaWatchdog /f'); sh("taskkill /f /im StudentAgent.exe"); time.sleep(2)
-def settled(): return wait(lambda: (lambda d: d if d.get("port2") else None)(ask(44557))) or ask(44557)
+def settled(): return wait(lambda: (lambda d: d if d.get("computer") else None)(ask(44557))) or ask(44557)
 
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(("8.8.8.8", 80)); IP = s.getsockname()[0]; s.close()
-
-# --- probe: פתוח / סירוב / Veyon ---
-ls = socket.create_server(("127.0.0.1", 0)); got = []
-closed = socket.socket(); closed.bind(("127.0.0.1", 0)); cp = closed.getsockname()[1]
-ref = net.probe([("127.0.0.1", ls.getsockname()[1]), ("127.0.0.1", cp)], lambda i, p, k: (got.append(p), k.close()))
-ck("מזהה פורט פתוח", got == [ls.getsockname()[1]], got)
-ck("מזהה סירוב", ref == {("127.0.0.1", cp)}, ref)
 
 # --- התקנה, כשיש כבר כלל חסימה ש-Windows יצר ---
 sh(["netsh", "advfirewall", "firewall", "add", "rule", "name=studentagent.exe", "dir=in", "action=block", "program=" + EXE.lower(), "enable=yes", "profile=any"])
@@ -53,25 +45,15 @@ ck("כלל החסימה קיים לפני ההתקנה", rule("studentagent.exe"
 r = sh(["cmd", "/c", os.path.join(PKG, "install_silent.bat")])
 ck("ההתקנה הסתיימה", r.returncode == 0, r.stdout.decode("utf-8", "ignore")[-400:])
 ck("כלל החסימה נמחק", rule("studentagent.exe").returncode != 0)
-ck("יש אישור לתוכנה", EXE.lower() in rule(net.FW_STUDENT).stdout.decode("utf-8", "ignore").lower(), rule(net.FW_STUDENT).stdout)
+ck("יש אישור לתוכנה", EXE.lower() in rule(FW).stdout.decode("utf-8", "ignore").lower(), rule(FW).stdout)
 d = settled()
 ck("הפורט הרגיל עונה", d.get("computer") == socket.gethostname(), d)
-ck("הסוכן מדווח שהפורט הנוסף פתוח", d.get("port2") == "ok", d.get("port2"))
-d = ask(net.VEYON_PORT); ck("הפורט של Veyon עונה", d.get("computer") == socket.gethostname(), d)
-with socket.create_connection((IP, net.VEYON_PORT), timeout=3) as k: ck("הסוכן לא מזוהה כ-Veyon", not net.is_veyon(k))
-
-# --- Veyon מותקן: לא נוגעים בפורט שלו ---
-stop(); sh('sc create VeyonService binPath= "C:\\Windows\\System32\\notepad.exe" start= demand')
-subprocess.Popen([EXE]); d = settled()
-ck("עם Veyon: הפורט הרגיל עונה", d.get("port2") == "veyon", d)
-ck("עם Veyon: 11100 נשאר פנוי", "err" in ask(net.VEYON_PORT), "taken")
-sh("sc delete VeyonService")
+ck("הפורט של Veyon נשאר פנוי", "err" in ask(11100), "taken")
 
 # --- משתמש רגיל בלי אישור בחומת האש: לא מאזין, ולא נוצר כלל חסימה ---
-stop(); sh(["netsh", "advfirewall", "firewall", "delete", "rule", "name=" + net.FW_STUDENT])
+stop(); sh(["netsh", "advfirewall", "firewall", "delete", "rule", "name=" + FW])
 sh(["runas", "/trustlevel:0x20000", EXE]); d = settled()
-ck("בלי אישור: הפורט הרגיל עונה", d.get("port2") == "norule", d)
-ck("בלי אישור: לא מאזין ב-11100", "err" in ask(net.VEYON_PORT), "listening")
+ck("בלי אישור: הפורט הרגיל עונה", d.get("computer") == socket.gethostname(), d)
 ck("בלי אישור: לא נוצר כלל חסימה", rule("studentagent.exe").returncode != 0)
 stop()
 print("FAILED" if fails else "ALL OK", fails, flush=True); sys.exit(1 if fails else 0)

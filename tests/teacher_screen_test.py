@@ -192,13 +192,15 @@ try:
 
     # תלמידים שיצאו מרשת בית הספר לאינטרנט של טלפון
     app.update(); G["active_students"].clear(); G["sticky_help_active"].clear(); sent.clear(); G["MY_TEACHER_IP"] = "10.57.132.254"; G["net_cfg"]["manual"][:] = []
-    G["school_nets"].__init__(); pump(.3)
+    G["core"].note_net("s"); pump(.3)
     def net_tel(c, ip, win="שולחן עבודה", lan=False, cls="ח1", thumb=""):
+        nid = "s" if ip.startswith("10.57.") else "p"
         G["handle_incoming"](json.dumps({"type": "telemetry", "role": "student", "computer": c, "student_name": {"KID": "דני", "FAR": "יוסי"}.get(c, c), "version": "29", "classes": [cls], "net_type": "Wi-Fi",
-            "lan_ip": ip, "active_window": win, "thumb_b64": thumb, "ts": time.time()}), ip if lan else None, lane=not lan)
+            "lan_ip": ip, "active_window": win, "thumb_b64": thumb, "net": nid, "ts": time.time()}), ip if lan else None, lane=not lan)
     def off_text():
         return " ".join(str(w.cget("text")) for w in walk(app) if isinstance(w, tk.Label) and "מרשת בית הספר" in str(w.cget("text")) and w.winfo_ismapped())
     def off_btn(t): return next(b for b in walk(app) if isinstance(b, tk.Button) and t in b.cget("text") and b.winfo_ismapped())
+    for c, k in (("KID", "ח1"), ("OTHER", "ח2")): net_tel(c, "10.57.137.6", cls=k)
     net_tel("FAR", "10.57.137.5"); net_tel("NEAR", "10.57.132.9", lan=True); net_tel("HOME", "192.168.1.7"); pump(1.2)
     ck("another range of the school network is not an alert", off_text() == "", off_text())
     net_tel("NEAR", "172.20.10.4", "Roblox", lan=True); pump(1.2)

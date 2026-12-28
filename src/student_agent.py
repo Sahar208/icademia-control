@@ -65,7 +65,6 @@ CLASSES_FILE = os.path.join(DATA_DIR, "assigned_classes.json")
 NAME_FILE = os.path.join(DATA_DIR, "student_name.txt")
 NAME_LOCK_FILE = os.path.join(DATA_DIR, "name_locked.txt")
 POWER_IDS_FILE = os.path.join(DATA_DIR, "power_cmd_ids.json")   # פקודות כיבוי/הפעלה מחדש שכבר בוצעו
-PLACES_FILE = os.path.join(DATA_DIR, "places.json")            # באילו רשתות המחשב היה: בית ובית ספר
 LOCK_FILE = os.path.join(DATA_DIR, "lock_state.json")           # המסך נעול כרגע – כדי שהנעילה תחזור אחרי הפעלה מחדש
 PILL_HIDE_FILE = os.path.join(DATA_DIR, "pill_hidden.txt")
 SCHOOL_NAME_FILE = os.path.join(DATA_DIR, "school_name.txt")
@@ -344,22 +343,14 @@ def build_status_dict(include_thumb=True):
         "lock_ago": round(time.time() - (lock_since if overlay_lock is not None else lock_released), 1),
         "lic_mark": lic_mark, "lic_valid": is_license_valid(), "kid": CK.kid(),
         "thumb_b64": cached_thumb() if include_thumb else "",
-        "port2": port2_state[0], "net": core.net_id(), "power_err": power_err[0], "ts": time.time(), "rx": rx_cids[-8:]
+        "net": core.net_id(), "power_err": power_err[0], "ts": time.time(), "rx": rx_cids[-8:]
     }
 
-port2_state = [""]        # הפורט הנוסף (של Veyon): ok / veyon / norule, מוצג למורה באבחון
-
-def start_second_port():
-    """בנוסף לפורט שלנו: האזנה גם בפורט של Veyon, שיש רשתות שמעבירות רק אותו מהרשת הקווית לאלחוטית."""
-    st = net.second_port_state(DATA_DIR)
-    if st == "ok" and not start_student_tcp_server(net.VEYON_PORT): st = "busy"
-    port2_state[0] = st
-
-def start_student_tcp_server(port=CTRL_PORT):
+def start_student_tcp_server():
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         # בכוונה בלי SO_REUSEADDR: ב-Windows הוא מאפשר לגנוב פורט מתוכנה אחרת
-        s.bind(("0.0.0.0", port))
+        s.bind(("0.0.0.0", CTRL_PORT))
         s.listen(20)
     except Exception:
         s.close(); return False
@@ -497,7 +488,6 @@ def refresh_net_info():
 
 # ---------- שליטה רק בבית הספר ----------
 lane_here = [-1e9]         # מתי שמענו בענן מורה שנמצאת באותו בית ספר
-last_school = [-1e9]       # מתי היינו לאחרונה בבית הספר (מאז שהמחשב נדלק)
 RECENT_SCHOOL = 2 * 3600   # מי שיצא מהרשת באמצע היום ממשיך לדווח, כדי שהמורה תקבל התרעה. מי שבבית לא מדווח בערוץ המהיר
 
 def at_school(payload):
@@ -505,55 +495,38 @@ def at_school(payload):
     ip = get_my_lan_ip()
     if net.net_family(ip) != net.net_family(MY_LAN_IP): refresh_net_info()
     ok = teacher_near() or net.same_place(ip, core.net_id(), payload.get("teacher_ip"), str(payload.get("net") or ""))
-    if ok: last_school[0] = time.monotonic()
+    if ok: note_school()
     return ok
 
-# מתי נעילה, שידור או מבחן נגמרים לבד. לפי מה שהמחשב רואה, בלי מערכת שעות: ברשת של בית מיד, ובכל מקום אחר (בלי אינטרנט,
-# מצב טיסה, טלפון) אחרי זמן מוגבל מאז שהיה בבית הספר. ארוך משיעור, כדי שניתוק האינטרנט לא יעזור לברוח
-LEFT_SCHOOL_FREE = 60 * 60
-LEFT_EXAM_FREE = 3 * 3600      # מבחן ארוך משיעור
-school_seen = [time.time()]    # מתי היינו לאחרונה בבית הספר, לפי השעון: גם הזמן שבו המחשב ישן נספר
-places = {"homes": [], "schools": []}      # נתבים ביתיים (כתובת חומרה) ומזהי הרשת של בית הספר. נשמר רק במחשב הזה
-try: places.update({k: [str(x) for x in v][-20:] for k, v in json.loads(open(PLACES_FILE, encoding="utf-8").read()).items() if k in places})
+# מתי נעילה, שידור או מבחן נגמרים לבד – כלל אחד: זמן קבוע מאז שהמחשב היה לאחרונה בבית הספר.
+# "בבית הספר" = מורה פנתה אליו, או שהוא עדיין בטווח הכתובות של הארגון שבו היא פנתה אליו (גם אם תוכנת המורה נסגרה).
+# לפי השעון, ולכן גם זמן שבו המחשב ישן או כבוי נספר. בלי שעות לימוד ובלי לנחש איפה הבית.
+LEFT_LOCK_FREE = 30 * 60
+LEFT_EXAM_FREE = 60 * 60
+school = {"t": 0.0, "range": ""}      # t = מתי היינו לאחרונה בבית הספר, range = הטווח שלו (ריק אם הטווח לא מזהה ארגון)
+school_lock = threading.Lock()
+try: school["t"] = float(json.loads(open(LOCK_FILE, encoding="utf-8").read()).get("school") or 0)
 except Exception: pass
-_away = [None]
 
-def _note_place(kind, v):
-    if v and v not in places[kind]:
-        places[kind] = (places[kind] + [v])[-20:]
-        try: save_json(PLACES_FILE, places)
-        except Exception: pass
+def school_ago(): return time.time() - school["t"]
 
-def at_home(mac=None):
-    """רשת ביתית שהמחשב הזה כבר היה בה מחוץ לשעות הלימודים."""
-    mac = net.gateway_mac() if mac is None else mac
-    return mac in places["homes"] and net.home_like(MY_LAN_IP, mac) and not (core.net_id() and core.net_id() in places["schools"])
+def is_held(): return overlay_lock is not None or broadcast_active_flag or broadcast_win is not None or exam_guard.active
 
-def other_day(ts):
-    return time.localtime(ts)[:3] != time.localtime()[:3]
+def _free_if_long_away():
+    if school["t"] and is_held() and school_ago() > (LEFT_EXAM_FREE if exam_guard.active else LEFT_LOCK_FREE):
+        cmd_queue.put(("UNLOCK", None)); cmd_queue.put(("STOP_BROADCAST", None))
 
-def exam_day_over():
-    try: return other_day(os.path.getmtime(exam_guard.state_file))
-    except OSError: return False
+def note_school():
+    """אנחנו בבית הספר עכשיו. מי שחזר אחרי היעדרות ארוכה משתחרר קודם, וננעל שוב רק אם המורה תנעל."""
+    with school_lock:
+        _free_if_long_away()
+        school.update(t=time.time(), range=net.org_family(MY_LAN_IP))
 
 def release_if_left_school():
-    """מחשב שננעל בבית הספר ונלקח הביתה משתחרר לבד."""
-    here, now = net.net_family(MY_LAN_IP), time.monotonic()
-    near = teacher_near() or now - lane_here[0] < 100
-    if near: _note_place("schools", core.net_id())
-    mac, hour = net.gateway_mac(), time.localtime(core.cloud_time()).tm_hour
-    if not near and (hour >= 19 or hour < 6) and core.net_id() and core.net_id() not in places["schools"] and now - last_school[0] > RECENT_SCHOOL and net.home_like(MY_LAN_IP, mac):
-        _note_place("homes", mac)                # איפה שהמחשב נמצא בלילה. core.net_id: הממסר ענה, ולכן גם השעה נכונה
-    home = not near and at_home(mac)
-    if near or (here and here == lock_net and not home): school_seen[0] = time.time()
-    held, exam = overlay_lock is not None or broadcast_active_flag or broadcast_win is not None, exam_guard.active
-    if not held and not exam: _away[0] = None; return
-    if not (home or (overlay_lock is not None and other_day(lock_since)) or (exam and exam_day_over())):
-        if time.time() - school_seen[0] < (LEFT_EXAM_FREE if exam else LEFT_SCHOOL_FREE): _away[0] = None; return
-        if _away[0] is None: _away[0] = now      # עוד 2 דקות: מחשב שהתעורר בבית הספר צריך רגע להתחבר לרשת
-        if now - _away[0] < 110: return
-    _away[0] = None
-    cmd_queue.put(("UNLOCK", None)); cmd_queue.put(("STOP_BROADCAST", None))
+    if school["range"] and net.org_family(MY_LAN_IP) == school["range"]: note_school()
+    else:
+        with school_lock: _free_if_long_away()
+    if is_held(): save_lock_state()      # כדי שהזמן ייספר גם אחרי כיבוי
 
 def net_info_loop():
     """כתובת, סוג הרשת ושמות מורה ידניים: פעולות איטיות, מחוץ למסלול השליחה."""
@@ -707,8 +680,8 @@ def _lane_lines(lines):
                 continue
             if p.get("teacher_ip"):
                 now = time.monotonic()
-                if at_school(p): lane_here[0] = lane_teacher[0] = now
-                elif now - last_school[0] < RECENT_SCHOOL: lane_teacher[0] = now
+                if at_school(p): lane_here[0] = lane_teacher[0] = now; _remember_teacher(p["teacher_ip"])      # אולי הרשת מעבירה מאיתנו אליה
+                elif school_ago() < RECENT_SCHOOL: lane_teacher[0] = now
             if p.get("command") == "PING_STUDENT" and p.get("lane"):
                 teacher_clk[str(p.get("teacher_ip"))] = float(p["ts"]) - time.time()       # הודעה חיה: כך שעון לא מכוון לא פוסל פקודות
                 continue      # רק "אני מקשיבה": הדיווח הבא יוצא לפי _lane_status
@@ -755,6 +728,7 @@ def start_strict_exam(url, minutes=90, allow_extra="", browser="", allow_links=F
     if not is_license_valid(): return
     exam_req.clear()
     exam_guard.start(url, minutes, allow_extra, browser, allow_links=allow_links)
+    save_lock_state()
     update_pill()
 
 def stop_strict_exam():
@@ -783,16 +757,14 @@ def stop_teacher_broadcast_view():
         except Exception: pass
         broadcast_win = None; broadcast_lbl = None
 
-LOCK_OFF_MAX = 60 * 60         # מחשב שהיה כבוי יותר מזה (שיעור) לא ננעל בעצמו, רק אם המורה אומרת. וגם נעילה מיום אחר לא חוזרת
 AGENT_START = time.time()
 lock_since = 0.0
-lock_net = ""                  # באיזו רשת המחשב היה כשננעל
 lock_released = 0.0            # השחרור האחרון (מורה, SOS, אדמין) – נעילה שקדמה לו לא חוזרת
 try: lock_released = float(json.loads(open(LOCK_FILE, encoding="utf-8").read()).get("released", 0))
 except Exception: pass
 
 def save_lock_state():
-    try: save_json(LOCK_FILE, {"on": overlay_lock is not None, "net": lock_net, "since": lock_since, "seen": time.time(), "school": school_seen[0], "released": lock_released})
+    try: save_json(LOCK_FILE, {"on": overlay_lock is not None, "since": lock_since, "seen": time.time(), "school": school["t"], "released": lock_released})
     except Exception: pass
 
 def apply_lock_state(on, ts):
@@ -810,19 +782,15 @@ def resume_lock():
     """בעליית הסוכן: מחזיר נעילה שנקטעה בהפעלה מחדש או בסגירת התוכנה."""
     try:
         st = json.loads(open(LOCK_FILE, encoding="utf-8").read())
-        since, seen = float(st["since"]), float(st["seen"])
+        since = float(st["since"])
     except Exception: return
-    now = time.time()
-    if st.get("on") and now - seen <= LOCK_OFF_MAX and not other_day(since) and not at_home():
-        school_seen[0] = float(st.get("school") or seen)
-        show_lock(since, str(st.get("net") or ""))
+    if st.get("on") and school_ago() <= LEFT_LOCK_FREE: show_lock(since)
     # אחרת עולה פתוח, ואם המורה עדיין מחזיקה אותו נעול – הנעילה חוזרת כשהוא מתחבר אליה
 
-def show_lock(since=None, at=""):
-    global overlay_lock, sos_challenge, lock_since, lock_net
+def show_lock(since=None):
+    global overlay_lock, sos_challenge, lock_since
     if not is_license_valid() or overlay_lock is not None: return
     lock_since = since or time.time()
-    lock_net = at or net.net_family(MY_LAN_IP) or lock_net       # at: נעילה שחזרה אחרי הדלקה שומרת את הרשת המקורית
     sos_challenge = str(int(time.time()) % 8999 + 1000)
     overlay_lock = tk.Toplevel(root)
     save_lock_state()                      # מיד: גם כיבוי באותו רגע לא מבטל את הנעילה
@@ -1150,7 +1118,7 @@ def handle_incoming(raw_str, sender_ip=None):
     # מורים נלמדים רק מהודעות שנראות כמו הודעת מורה (לא מכל מי שנוקש על הפורט)
     if payload.get("teacher_ip") or payload.get("command"):
         _remember_teacher(sender_ip)
-        if sender_ip: TEACHER_SEEN[0] = time.time(); teacher_seen_at[sender_ip] = last_school[0] = time.monotonic()
+        if sender_ip: TEACHER_SEEN[0] = time.time(); teacher_seen_at[sender_ip] = time.monotonic(); note_school()
     if payload.get("teacher_ip") and payload.get("teacher_host"): teacher_names[str(payload["teacher_ip"])] = str(payload["teacher_host"])
     for k_host in (payload.get("teacher_ip"), payload.get("teacher_host")):
         _remember_teacher(k_host)
@@ -1221,7 +1189,7 @@ def handle_incoming(raw_str, sender_ip=None):
         if payload.get("target_role") in ("student", "both", None):
             sym = payload.get("school_symbol")
             if not sym or not SCHOOL_SYMBOL or str(sym) == str(SCHOOL_SYMBOL):
-                threading.Thread(target=student_update_worker, args=(None, None), daemon=True).start()
+                threading.Thread(target=student_update_worker, args=(None, None, True), daemon=True).start()
         return
 
     if payload.get("target_role") == "teacher": return
@@ -1379,8 +1347,8 @@ def _update_log(msg):
             f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
     except Exception: pass
 
-def student_update_worker(blob, relay_host):
-    """blob = manifest חתום מהמורה; None = בדיקה מול ה-URL."""
+def student_update_worker(blob, relay_host, asked=False):
+    """blob = manifest חתום מהמורה; None = בדיקה מול ה-URL. asked = מישהו לחץ "בדוק עדכון עכשיו", אז מתקינים גם באמצע שיעור."""
     if not PUBKEY or TARGET_EXE is None or not UPD.try_begin(): return
     try:
         man = core.open_blob(blob, PUBKEY) if blob else None
@@ -1396,16 +1364,27 @@ def student_update_worker(blob, relay_host):
         if not ok:
             _update_log("staging failed (relay/url) for version %s" % man.get("version"))
             return
-        try_apply_staged()
+        try_apply_staged(asked)
     except Exception as e: _update_log("update error: %r" % (e,))
     finally: UPD.end()
 
 def system_idle_for_update():
     return overlay_lock is None and not exam_guard.active and broadcast_win is None and not broadcast_active_flag
 
-def try_apply_staged():
+UPDATE_BOOT, UPDATE_QUIET, UPDATE_MAX_WAIT = 5 * 60, 30 * 60, 24 * 3600
+
+def update_time_ok(path):
+    """עדכון סוגר את הסוכן לכמה עשרות שניות, ופקודה שנשלחת אז עלולה ללכת לאיבוד. לכן לא באמצע שיעור: רק מיד אחרי שהמחשב נדלק,
+    או אחרי חצי שעה בלי מורה. מחשב שאף פעם לא מגיע לזה מתעדכן אחרי יממה של המתנה."""
+    if time.time() - AGENT_START < UPDATE_BOOT: return True
+    if time.time() - TEACHER_SEEN[0] > UPDATE_QUIET and time.monotonic() - lane_here[0] > UPDATE_QUIET: return True
+    try: return time.time() - os.path.getmtime(path) > UPDATE_MAX_WAIT
+    except OSError: return False
+
+def try_apply_staged(asked=False):
     st = UPD.best_staged("student")
     if not st or TARGET_EXE is None or not system_idle_for_update(): return False
+    if not asked and not update_time_ok(st[1]): return False
     if not UPD.may_apply(st[0]): return False
     core.apply_update_and_exit(st[1], TARGET_EXE)   # לא חוזר
     return True
@@ -1718,7 +1697,6 @@ def update_pill():
 
 update_pill()
 start_student_tcp_server()
-threading.Thread(target=start_second_port, daemon=True).start()
 threading.Thread(target=udp_listener, daemon=True).start()
 threading.Thread(target=udp_reply_listener, daemon=True).start()
 for _fn in (tx_worker_loop, chat_retry_loop, net_info_loop, cloud_report_loop): threading.Thread(target=_fn, daemon=True).start()
@@ -1731,7 +1709,7 @@ lock_hook = KeyHook(lambda: overlay_lock is not None, blocker=lock_key_blocked)
 try: lock_hook.start()
 except Exception: pass
 try:
-    if at_home() or exam_day_over(): exam_guard._clear_state()      # מבחן שהתחיל בבית הספר לא נפתח שוב בבית או למחרת
+    if school_ago() > LEFT_EXAM_FREE: exam_guard._clear_state()      # מבחן שהתחיל בבית הספר לא נפתח שוב בבית או למחרת
     if exam_guard.resume_if_needed(): update_pill()
 except Exception: pass
 try: resume_lock()
