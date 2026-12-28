@@ -102,7 +102,7 @@ MIN_THUMB_W = 100 if HAS_PIL else THUMB_W      # עד כמה מותר להקטי
 
 def card_layout(mode, n, view_w, view_h, chrome_h, compact):
     """(עמודות, רוחב תמונה, גובה תמונה) כך שהכרטיסים לא יוצאים מרוחב האזור. chrome_h = גובה הכרטיס בלי התמונה."""
-    if mode != "MATRIX36":
+    if mode != "SCREENS":
         w, h = (185, 100) if compact else (215, 118)
         w = max(60, min(w, view_w - CARD_EXTRA_W))
         return max(1, min(8, view_w // (w + CARD_EXTRA_W))), w, h
@@ -174,7 +174,7 @@ SCHOOL_SYMBOL, SCHOOL_NAME = "", ""      # בלי ברירת מחדל – רק �
 TEACHER_NAME = ""                        # שם מלא של המורה (מוזן בכניסה, נשלח לאדמין כדי לעקוב אחרי מורים)
 teacher_broadcasting = False
 students_pill_hidden = False
-display_mode = "BOTH"
+display_mode = "SCREENS"        # SCREENS = רק תמונות המחשבים, LIST = רק הרשימה, BOTH = משולב
 
 def get_my_lan_ip():
     try:
@@ -3143,19 +3143,21 @@ def build_dashboard():
     def set_mode_ui(m):
         global display_mode
         display_mode = m
-        for mode, b in mode_btns.items(): mark_soft_btn(b, mode == m)
+        mode_btn.config(text=rtl(_mode_text()))
         for k in list(card_widgets.keys()):
             try: card_widgets[k]["f"].destroy()
             except Exception: pass
         card_widgets.clear()
-        if m == "MATRIX36":
-            try: main_pane.forget(top_table_frame)
-            except Exception: pass
-        else:
-            try:
-                if str(top_table_frame) not in main_pane.panes():
-                    main_pane.insert(0, top_table_frame, weight=1)
-            except Exception: pass
+        _place_panes()
+        app.after_idle(_view_changed)       # מציגים מיד, בלי לחכות לרענון
+
+    def _place_panes():
+        """מציג את הרשימה, את תמונות המחשבים או את שניהם, לפי התצוגה שנבחרה."""
+        for p in main_pane.panes(): main_pane.forget(p)
+        if display_mode == "LIST": list_head.pack(fill=tk.X, before=tr_scroll)
+        else: list_head.pack_forget()
+        if display_mode != "SCREENS": main_pane.add(top_table_frame, weight=1)
+        if display_mode != "LIST": main_pane.add(sg_outer, weight=5)
 
     # ----- סרגל כלים -----
     top = tk.Frame(app, bg="#ffffff", pady=5, padx=8, highlightbackground=C["line"], highlightthickness=1); top.pack(fill=tk.X)
@@ -3195,10 +3197,10 @@ def build_dashboard():
         except Exception: pass
     view_cb.bind("<<ComboboxSelected>>", _view_changed)
     class_var.trace_add("write", lambda *a: app.after_idle(_view_changed))
-    mode_btns = {"BOTH": soft_btn(top, "📋+🖥️ משולב", lambda: set_mode_ui("BOTH")),
-                 "MATRIX36": soft_btn(top, "🔲 36 מסכים", lambda: set_mode_ui("MATRIX36"))}
-    for mode, b in mode_btns.items():
-        b.box.pack(side=tk.RIGHT, padx=3); mark_soft_btn(b, mode == display_mode)
+    MODES = {"SCREENS": "🖥️ מחשבים", "LIST": "📋 רשימה", "BOTH": "📋+🖥️ משולב"}
+    def _mode_text(): return f"תצוגה: {split_icon(MODES[display_mode])[1]} ▾"
+    mode_btn = drop_btn(top, "🖥️ " + _mode_text(), [(t, lambda m=m: set_mode_ui(m)) for m, t in MODES.items()])
+    mode_btn.box.pack(side=tk.RIGHT, padx=3)
 
     settings_btn = drop_btn(top, "⚙️ הגדרות ▾", [
         ("🚀 עדכונים", open_update_dialog),
@@ -3264,7 +3266,6 @@ def build_dashboard():
     tr.tag_configure("exam_row", background="#f3e8ff", foreground="#6b21a8")
     tr.tag_configure("off_row", background="#ffffff", foreground="#94a3b8")
     tr.pack(fill=tk.BOTH, expand=True)
-    main_pane.add(top_table_frame, weight=1)
 
     def _toggle_all_checks():
         vis_keys = list(get_vis().keys())
@@ -3406,10 +3407,14 @@ def build_dashboard():
     sg_outer = tk.LabelFrame(main_pane, bg="#ffffff", padx=4, pady=3)
     sg_head = tk.Frame(sg_outer, bg="#ffffff")
     IconLabel(sg_head, text="🖥️ מסכי התלמידים (קליק או גרירה לסימון | דאבל-קליק להגדלה | קליק ימני לתפריט)", bg="#ffffff", fg="#334155", font=("Segoe UI", 9, "bold")).pack(side=tk.RIGHT, padx=(6, 2))
-    sel_lbl = tk.Label(sg_head, text="", bg="#f1f5f9", fg="#475569", font=("Segoe UI", 9, "bold"), padx=8, pady=1); sel_lbl.pack(side=tk.RIGHT, padx=4)
-    sel_clear_btn = mkbtn(sg_head, "✖ נקה סימון", "#f1f5f9", "#475569", lambda: _clear_checks(), font=("Segoe UI", 8, "bold"), padx=6, pady=0)
+    list_head = tk.Frame(top_table_frame, bg="#ffffff", pady=3)       # בתצוגת רשימה בלבד: כמה מסומנים, מעל הטבלה
+    IconLabel(list_head, text="📋 רשימת התלמידים (קליק או גרירה לסימון | דאבל-קליק להגדלה | קליק ימני לתפריט)", bg="#ffffff", fg="#334155", font=("Segoe UI", 9, "bold")).pack(side=tk.RIGHT, padx=(6, 2))
+    sel_marks = []          # (מונה המסומנים, כפתור הניקוי) בכל אחת מהכותרות
+    for head in (sg_head, list_head):
+        lbl = tk.Label(head, text="", bg="#f1f5f9", fg="#475569", font=("Segoe UI", 9, "bold"), padx=8, pady=1); lbl.pack(side=tk.RIGHT, padx=4)
+        sel_marks.append((lbl, mkbtn(head, "✖ נקה סימון", "#f1f5f9", "#475569", lambda: _clear_checks(), font=("Segoe UI", 8, "bold"), padx=6, pady=0)))
     sg_outer.config(labelwidget=sg_head)
-    main_pane.add(sg_outer, weight=5)
+    _place_panes()
 
     sg_canvas = tk.Canvas(sg_outer, bg=C["bg"], highlightthickness=0)
     sg_scroll = ttk.Scrollbar(sg_outer, orient="vertical", command=sg_canvas.yview)
@@ -3419,7 +3424,7 @@ def build_dashboard():
     sg_scroll.pack(side=tk.LEFT, fill=tk.Y)
     sg_canvas.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
 
-    card_fonts = {m: tkfont.Font(root=app, family="Segoe UI", size=sz, weight=wt) for m, sz, wt in (("MATRIX36", 8, "bold"), ("BOTH", 9, "bold"), ("foot", 8, "normal"))}
+    card_fonts = {m: tkfont.Font(root=app, family="Segoe UI", size=sz, weight=wt) for m, sz, wt in (("SCREENS", 8, "bold"), ("BOTH", 9, "bold"), ("foot", 8, "normal"))}
     relayout_job = [None]
     def _sg_region(_e=None):
         # האזור הנגלל לפחות בגובה החלון, אחרת הגלגלת מזיזה את הכרטיסים אל מחוץ לתצוגה
@@ -3467,12 +3472,13 @@ def build_dashboard():
         all_on = bool(rows) and n == len(rows)
         if row_look.get(None) != all_on:
             row_look[None] = all_on; tr.heading("#0", image=row_imgs[all_on])
-        if n:
-            sel_lbl.config(text=f"מסומנים {n} מתוך {len(rows)}", bg=C["brand"], fg="#ffffff")
-            if not sel_clear_btn.winfo_ismapped(): sel_clear_btn.pack(side=tk.RIGHT, padx=2)
-        else:
-            sel_lbl.config(text="אין מחשבים מסומנים · פעולות יחולו על כל המחשבים שבתצוגה", bg="#f1f5f9", fg="#475569")
-            sel_clear_btn.pack_forget()
+        for lbl, clear_btn in sel_marks:
+            if n:
+                lbl.config(text=f"מסומנים {n} מתוך {len(rows)}", bg=C["brand"], fg="#ffffff")
+                if not clear_btn.winfo_manager(): clear_btn.pack(side=tk.RIGHT, padx=2)
+            else:
+                lbl.config(text="אין מחשבים מסומנים · פעולות יחולו על כל המחשבים שבתצוגה", bg="#f1f5f9", fg="#475569")
+                clear_btn.pack_forget()
 
     def _clear_checks():
         checked_computers.clear(); _sync_checks()
@@ -3636,15 +3642,18 @@ def build_dashboard():
         for s in saved:
             if s in vis: tr.selection_add(s)
 
+        if display_mode == "LIST":          # הכרטיסים לא מוצגים, אין מה לצייר
+            _sync_checks(); return
+
         for stale_c in (set(card_widgets.keys()) - set(vis.keys())):
             try: card_widgets[stale_c]["f"].destroy()
             except Exception: pass
             del card_widgets[stale_c]
 
-        lt_font = card_fonts["MATRIX36" if display_mode == "MATRIX36" else "BOTH"]; lf_font = card_fonts["foot"]
+        lt_font = card_fonts["SCREENS" if display_mode == "SCREENS" else "BOTH"]; lf_font = card_fonts["foot"]
         view_w, view_h = sg_canvas.winfo_width(), sg_canvas.winfo_height()
         if view_w < 50: view_w, view_h = app.winfo_width() - 60, app.winfo_height() // 2      # לפני שהחלון צויר
-        box = 20 if display_mode == "MATRIX36" else 24       # גודל תיבת הסימון
+        box = 20 if display_mode == "SCREENS" else 24       # גודל תיבת הסימון
         # גובה כרטיס בלי התמונה: שורת השם עם תיבת הסימון + שורת הפרטים + פס צבע, שוליים ומסגרת
         chrome_h = max(lt_font.metrics("linespace") + 2, box) + lf_font.metrics("linespace") + 35
         cols, card_w, card_h = card_layout(display_mode, len(vis), view_w, view_h, chrome_h, IS_COMPACT_14)
