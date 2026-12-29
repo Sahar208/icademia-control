@@ -727,6 +727,15 @@ function bindRemote(sym) {
   f.onsubmit = e => { e.preventDefault(); go("MSG"); };
   const u = $("#rUnlock"); if (u) u.onclick = () => go("UNLOCK");
 }
+// עדכון תוכנת המורה עכשיו: מורידה, מזהירה דקה מראש ונפתחת מחדש. גרסאות ישנות מתעלמות
+function updateTeachers(sym) {
+  const s = ST.db.schools[sym];
+  dialog(`<h3>עדכון המורים עכשיו</h3><p>${esc(s.name)}: כל המורים שהתוכנה פתוחה אצלם.</p><p>התוכנה תוריד את העדכון, תציג אזהרה של דקה, ואז תיסגר ותיפתח מחדש. המורה יכול לדחות. באמצע מבחן, נעילה או שידור מסך היא לא תיסגר.</p>
+    <div class="acts"><button class="pri" value="ok">עדכון עכשיו</button><button value="cancel" formnovalidate>חזרה</button></div>`, async () => {
+    const ok = await adminSend(sym, { role: "teachers", action: "UPDATE", text: "", scope: { level: "school", values: [] } });
+    s.history.push({ ts: Date.now(), action: "remote", text: "עדכון תוכנה לכל המורים" }); s.updated = Date.now(); markDirty();
+    toast(ok ? "נשלח. המורים יראו את האזהרה אחרי שההורדה תסתיים" : "השליחה נכשלה. בדוק את החיבור לענן"); render(); });
+}
 async function otaCheck(sym) {
   const pkt = { ota_id: "ota-" + Date.now(), command: "OTA_UPDATE", target_role: "both", targets: "ALL", school_symbol: sym || null, ts: Date.now() / 1000 };
   const syms = sym ? [sym] : Object.keys(ST.db.schools).filter(k => ST.db.schools[k].status !== "cancelled");
@@ -1024,7 +1033,7 @@ function viewSchool(sym) {
     ${s.status === "paused" ? `<button class="pri" data-a="resume">חידוש רישיון</button>` : ""}
     ${s.status !== "cancelled" ? `<button class="dng" data-a="cancel">ביטול רישיון</button>` : ""}
     ${s.token ? `<button data-a="rebroadcast">שידור חוזר למורים</button><button data-a="file">הורדת קובץ רישיון</button>` : ""}
-    <button data-a="ota">בקשת בדיקת עדכון</button></div></div></section>`;
+    <button data-a="updT">עדכן מורים עכשיו</button><button data-a="ota">בקשת בדיקת עדכון</button></div></div></section>`;
   const pb = !P ? "" : P.error
     ? `<div class="banner e">${esc(A[P.action] || "הבקשה")} לא הושלמה: ${esc(P.error)}${P.run ? ` <a href="${esc(P.run)}" target="_blank" rel="noopener">פרטים ב-GitHub</a>` : ""} <div class="acts" style="margin-top:8px"><button data-a="retry" class="pri">לנסות שוב</button><button data-a="dismiss">ביטול הבקשה</button></div></div>`
     : `<div class="banner g">${esc(A[P.action] || "הבקשה")} נחתם עכשיו ב-GitHub (${P.want.seats} מושבים עד ${fmtD(P.want.expires)}${P.want.revoked ? ", לא פעיל" : ""}). זה לוקח בערך דקה, ואפשר להמשיך לעבוד בינתיים.</div>`;
@@ -1222,6 +1231,7 @@ function bindSchool(sym) {
     if (a === "retry") retryPending(sym);
     if (a === "dismiss") { if (s.pending?.prev) Object.assign(s, s.pending.prev); delete s.pending; s.updated = Date.now(); markDirty(); render(); }
     if (a === "ota") otaCheck(sym);
+    if (a === "updT") updateTeachers(sym);
     if (a === "release") {
       const keys = [...document.querySelectorAll("[data-rel]:checked")].map(x => x.dataset.rel);
       if (!keys.length) { toast("סמן קודם את המחשבים לשחרור"); return; }

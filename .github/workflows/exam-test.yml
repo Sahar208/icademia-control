@@ -65,6 +65,21 @@ jobs:
         env:
           SHOTS_IN_LOG: "1"
 
+  # עדכון תוכנת המורה: התקנה בסגירה, ההודעה למורה, והפקודה מהאדמין
+  teacher-update:
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install --quiet pillow
+      - run: python tests/teacher_update_test.py
+        timeout-minutes: 4
+        env:
+          SHOTS_IN_LOG: "1"
+
   # TeacherApp.exe בנוי כמו בשחרור: האייקון בקובץ, בחלון ובקיצור הדרך
   teacher-icon:
     runs-on: windows-latest

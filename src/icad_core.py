@@ -513,6 +513,32 @@ del /f /q "%NEW%" >nul 2>&1
 del /f /q "%~f0" >nul 2>&1
 """
 
+# התקנה בסגירה: מחליף את ה-exe ולא פותח את התוכנה שוב. ההחלפה עצמה היא שינוי שם, כך שכיבוי המחשב באמצע
+# לא משאיר קובץ חצי כתוב, והתוכנה לא נסגרת בכוח אם המורה כבר פתח אותה שוב (אז היא מתעדכנת בפתיחה).
+CLOSE_BAT = """@echo off
+chcp 65001 >nul
+set "NEW=%~1"
+set "TARGET=%~2"
+set "LOG=%TEMP%\\icad_update.log"
+echo [%date% %time%] update on close: %NEW% -^> %TARGET% >> "%LOG%"
+copy /y "%NEW%" "%TARGET%.new" >nul 2>&1
+if errorlevel 1 goto end
+set /a TRIES=0
+:retry
+ping -n 3 127.0.0.1 >nul
+move /y "%TARGET%.new" "%TARGET%" >nul 2>&1
+if not errorlevel 1 goto done
+set /a TRIES+=1
+if %TRIES% lss 40 goto retry
+echo [%date% %time%] on close: target still in use, will update at next start >> "%LOG%"
+goto end
+:done
+echo [%date% %time%] on close: replaced OK >> "%LOG%"
+:end
+del /f /q "%TARGET%.new" >nul 2>&1
+del /f /q "%~f0" >nul 2>&1
+"""
+
 def clean_env():
     """סביבה נקייה להפעלת exe חדש מתוך תהליך PyInstaller (אחרת: 'Failed to load Python DLL' / שגיאת _MEI)."""
     env = dict(os.environ)
@@ -522,11 +548,11 @@ def clean_env():
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     return env
 
-def apply_update_and_exit(new_exe, target_exe, exit_fn=None):
-    """מפעיל סקריפט שמחליף את ה-exe אחרי שהתהליך הנוכחי נסגר, מפעיל מחדש, ויוצא."""
+def apply_update_and_exit(new_exe, target_exe, exit_fn=None, relaunch=True):
+    """מפעיל סקריפט שמחליף את ה-exe אחרי שהתהליך הנוכחי נסגר, מפעיל מחדש (אלא אם relaunch=False), ויוצא."""
     bat = os.path.join(tempfile.gettempdir(), "icad_upd_%d.bat" % os.getpid())
     with open(bat, "w", encoding="utf-8", newline="") as f:
-        f.write(UPDATER_BAT.replace("\n", "\r\n"))
+        f.write((UPDATER_BAT if relaunch else CLOSE_BAT).replace("\n", "\r\n"))
     args = ["cmd.exe", "/c", bat, new_exe, target_exe]
     flags = 0x08000000 | 0x00000200            # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     try:
