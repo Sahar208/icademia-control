@@ -114,6 +114,12 @@ def teacher():
     G["core"].note_net("s"); lic = {"new", "old", "home", "phone"}; G["licensed_set"] = lambda: lic; G["is_school_licensed"] = lambda: True
     for c, v, ip, nid, d in (("new", "29.261228.0935", "10.57.136.9", "s", now), ("old", "29.261216.1956", "10.57.136.8", "", now), ("home", "29.261228.0935", "192.168.1.137", "h", 0), ("phone", "29.261228.0935", "172.20.10.4", "p", 0)):
         G["active_students"][c] = {"version": v, "lan_ip": ip, "net": nid, "direct_seen": d, "last_seen": now, "classes": []}
+    # מחשב ש-Windows חוסם אצלו פניות נכנסות שומע רק את התשובה לדיווח שלו: ממנה הוא צריך ללמוד שיש מורה, אחרת אין תמונת מסך
+    sym0, G["SCHOOL_SYMBOL"] = G["SCHOOL_SYMBOL"], "313783"
+    ans = lambda sym: json.loads(G["reply_for_student"](json.dumps({"type": "telemetry", "role": "student", "computer": "NEW", "school_symbol": sym})))
+    ck("the answer to a report names the teacher and the school", all((ans(x).get("school_symbol"), ans(x).get("teacher_ip")) == ("313783", G["MY_TEACHER_IP"]) for x in ("", "313783")), ans(""))
+    ck("a student of another school does not take us as its teacher", "teacher_ip" not in ans("999999"), ans("999999"))
+    G["SCHOOL_SYMBOL"] = sym0
     got = lambda c: [p["command"] for p in [json.loads(G["reply_for_student"](json.dumps({"computer": c})))] + (json.loads(G["reply_for_student"](json.dumps({"computer": c}))).get("more") or []) if p.get("command")]
     G["broadcast_cmd"]({"command": "RESTART", "targets": ["new", "old"]})
     ck("the command is in the very next reply, before the network queue", "RESTART" in got("new") and "RESTART" in got("old"))

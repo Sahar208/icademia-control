@@ -874,8 +874,12 @@ def chat_ack(txt):
 
 def reply_for_student(data):
     """התשובה לתלמיד שדיווח: הפקודה האחרונה שמיועדת לו, ובשדה more – הפקודות שלפניה (סוכן ישן מתעלם מ-more)."""
-    try: comp = json.loads(data).get("computer") if data and data.lstrip().startswith("{") else None
-    except Exception: comp = None
+    try: rep = json.loads(data) if data and data.lstrip().startswith("{") else {}
+    except Exception: rep = {}
+    comp = rep.get("computer")
+    # מי אני: מחשב ש-Windows חוסם אצלו פניות נכנסות שומע ממני רק את התשובה הזו, ובלי זה הוא לא יודע שיש מורה ולא שולח תמונת מסך
+    me = {"school_symbol": SCHOOL_SYMBOL, "teacher_ip": MY_TEACHER_IP, "teacher_host": TEACHER_COMP} \
+        if SCHOOL_SYMBOL and str(rep.get("school_symbol") or SCHOOL_SYMBOL) == str(SCHOOL_SYMBOL) else {}
     now = time.time()
     try: top = json.loads(last_cmd_json)
     except Exception: top = {}
@@ -893,7 +897,7 @@ def reply_for_student(data):
     ls = lock_book.state(comp)
     ls = {"lock_state": dict(ls, sym=str(SCHOOL_SYMBOL))} if ls else {}
     if not mine:
-        top.update(ls)
+        top.update(ls); top.update(me)
         top["teachers"] = [MY_TEACHER_IP] + peers      # גם לבד: כך תלמיד שעוד לא מכיר אותי לומד את הכתובת שלי
         top["tnow"] = time.time()          # השעון שלי – התלמיד מחשב ממנו הפרש שעונים
         return json.dumps(top, ensure_ascii=False)
