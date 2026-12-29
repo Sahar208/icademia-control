@@ -746,7 +746,7 @@ def admin_update():
 def show_update_countdown():
     if _upd_win[0] or class_busy(): return
     w = _upd_win[0] = tk.Toplevel(app); w.title("עדכון תוכנה"); w.attributes("-topmost", True); w.configure(bg="#fff")
-    tk.Label(w, text="⬆️ התוכנה מתעדכנת", font=("Segoe UI", 14, "bold"), bg="#fff", fg="#0f172a").pack(padx=24, pady=(18, 6))
+    tk.Label(w, text="התוכנה מתעדכנת", font=("Segoe UI", 14, "bold"), bg="#fff", fg="#0f172a").pack(padx=24, pady=(18, 6))
     lbl = tk.Label(w, font=("Segoe UI", 12), bg="#fff", fg="#1e293b", wraplength=420, justify="right"); lbl.pack(padx=24, pady=6)
     def close(): _upd_win[0] = None; w.destroy()
     def now(): close(); apply_teacher_update_now()
@@ -754,7 +754,7 @@ def show_update_countdown():
         if not w.winfo_exists(): return
         if class_busy(): return close()          # המורה התחיל בינתיים שידור, נעילה או מבחן
         if n <= 0: return now()
-        lbl.config(text=f"בעוד {n} שניות התוכנה תיסגר ותיפתח מחדש. אחר כך צריך להיכנס שוב.\nבאמצע שיעור? לחץ 'לא עכשיו', והעדכון יותקן כשתסגור את התוכנה.")
+        lbl.config(text=rtl(f"בעוד {n} שניות התוכנה תיסגר ותיפתח מחדש.\u200f\nאחר כך צריך להיכנס שוב.\u200f\n") + rtl("באמצע שיעור? לחץ 'לא עכשיו'.\u200f\nהעדכון יותקן כשתסגור את התוכנה.\u200f"))
         w.after(1000, tick, n - 1)
     bf = tk.Frame(w, bg="#fff"); bf.pack(pady=(6, 18))
     mkbtn(bf, "עדכן עכשיו", C["ok"], "white", now, padx=16, pady=5).pack(side=tk.RIGHT, padx=5)
