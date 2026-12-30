@@ -1323,3 +1323,57 @@ class LockBook:
         now = time.time()
         with self._lock: w = self._get(comp, now)
         return {"on": w[0], "age": round(now - w[1], 1)} if w else None
+
+# =====================  שם ייחודי למחשבים ששמם ב-Windows זהה  =====================
+# המורה מזהה מחשב לפי שמו. מחשבים שהוכנו מאותו דיסק נקראים כולם PC_User, ולכן דרסו זה את זה על הלוח
+# ופקודה לאחד הגיעה לכולם. רק להם מוסיפים סיומת קבועה; לכל שאר המחשבים השם (והמושב ברישיון) לא משתנה.
+SHARED_NAMES = ("pc_user",)
+
+def _smbios_uuid():
+    """המזהה שצרוב בלוח האם (בלי הרשאת מנהל ובלי להריץ תוכנה). ריק אם אין או שהיצרן לא מילא אותו."""
+    try:
+        import ctypes
+        f = ctypes.windll.kernel32.GetSystemFirmwareTable
+        f.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32]; f.restype = ctypes.c_uint32
+        n = f(0x52534D42, 0, None, 0)                       # 'RSMB'
+        if not n: return ""
+        buf = ctypes.create_string_buffer(n)
+        if f(0x52534D42, 0, buf, n) != n: return ""
+        return parse_smbios_uuid(buf.raw[8:])
+    except Exception: return ""
+
+def parse_smbios_uuid(d):
+    i = 0
+    while i + 4 <= len(d):
+        t, ln = d[i], d[i + 1]
+        if ln < 4 or t == 127: break
+        if t == 1 and ln >= 24:
+            u = d[i + 8:i + 24]
+            return "" if len(u) < 16 or len(set(u)) < 5 else u.hex()      # אפסים / FF = לא מולא
+        j = d.find(b"\0\0", i + ln)
+        if j < 0: break
+        i = j + 2
+    return ""
+
+def _machine_guid():
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography", 0, winreg.KEY_READ | 0x0100) as k:
+            return str(winreg.QueryValueEx(k, "MachineGuid")[0])
+    except Exception: return ""
+
+def unique_computer_name(name, data_dir):
+    """שם המחשב כמו שהמורה רואה אותו. נגזר מהחומרה, ולכן זהה אחרי הפעלה מחדש, עדכון והתקנה חוזרת."""
+    if str(name).strip().lower() not in SHARED_NAMES: return name
+    hw = _smbios_uuid()
+    if hw: seed = hw + "|" + _machine_guid()
+    else:                                                   # אין מזהה חומרה: מזהה אקראי שנשמר בקובץ
+        p = os.path.join(data_dir, "computer_id.txt")
+        try: seed = open(p, encoding="utf-8").read().strip()
+        except Exception: seed = ""
+        if not seed:
+            seed = secrets.token_hex(16)
+            try:
+                with open(p, "w", encoding="utf-8") as f: f.write(seed)
+            except Exception: pass
+    return f"{name}-{hashlib.sha256(seed.encode()).hexdigest()[:5].upper()}"

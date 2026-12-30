@@ -54,12 +54,12 @@ try:
 except Exception:
     HAS_PIL = False
 
-COMPUTER_NAME = socket.gethostname()
 # פורט ייעודי. בכוונה לא 11100 – זה הפורט של Veyon והאזנה עליו גורמת להתנגשות.
 CTRL_PORT = 44557
 UDP_STUDENT_PORT, UDP_TEACHER_PORT = 44556, 44555
 DATA_DIR = os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "iCademiaAgent")
 os.makedirs(DATA_DIR, exist_ok=True)
+COMPUTER_NAME = core.unique_computer_name(socket.gethostname(), DATA_DIR)
 
 CLASSES_FILE = os.path.join(DATA_DIR, "assigned_classes.json")
 NAME_FILE = os.path.join(DATA_DIR, "student_name.txt")
