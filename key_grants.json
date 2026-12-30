@@ -40,5 +40,27 @@
    "payload": "{\"epub\":\"60f81b6fa65b4a8f89412ef22a09f45089b0b6dc810fcc6c4e0e094917c25f2b\",\"kid\":\"3cb8a192980b604b\",\"kind\":\"key_grant\",\"req\":\"kmy9x4oaufj8xdf\",\"sym\":\"311225\",\"tpub\":\"5bca817ec91f56dd2ff1028f46ff28eed330abd1ba0b22e04060f04e43b1b151\",\"ts\":1798622065.7996027,\"v\":1,\"wk\":\"9406e3df9b184fcfd9de0b73adc52b9fe65cfe4ca05348596784abdba61937aa\",\"wmac\":\"42e641364a0f14ce58e73e9c0836f5cd\"}",
    "sig": "7FsjEPb5iyfoDtpDXCSABDTTupi84tPvKfSJtP15pDSjdA0kQ5iNaNrDPn5AyMWrv3nOzktebuwJ6edMvG7KBw"
   }
+ ],
+ "313676": [
+  {
+   "payload": "{\"epub\":\"d1962c6901ea68d9e813f095b08beb5cb30043b77032b8186a3441ed6459d753\",\"kid\":\"58a0832235b0bb80\",\"kind\":\"key_grant\",\"req\":\"kmyak7gargehqnv\",\"sym\":\"313676\",\"tpub\":\"ade2ad5e9d3fac2ceeb7e420f4df18666403838c8d430c445c698de88fa3856e\",\"ts\":1798660825.3187497,\"v\":1,\"wk\":\"f0ab1bcbd58cf3f5f8fc39e9cf79cb7877ff3e5609dc6fbc92f50d3c5162fe13\",\"wmac\":\"c9a849d152a38418874f039a4cd136dd\"}",
+   "sig": "XT9AaeIbbrbCxDvCN3j8NiSgAMoUrlZS9wW_TIQhSA3FpugqOOLR-ttoXosr1bul_Bkx24EMTxKLSBo8_H2eAw"
+  },
+  {
+   "payload": "{\"epub\":\"0bd8523c07c4fc34c4ba4254beb7a50eba0c8a7c6f2f4b562973a686b1f65246\",\"kid\":\"58a0832235b0bb80\",\"kind\":\"key_grant\",\"req\":\"kmyak7gargehqnv\",\"sym\":\"313676\",\"tpub\":\"8c4accadf04edab9cc1caaa6c848e221d1e031d2e9e84dd6547920b7c1ee6968\",\"ts\":1798660825.3647966,\"v\":1,\"wk\":\"723e5a3365ae1e0792fd6865fc2be8b79733f64a38cc90113f58b66f58f966ff\",\"wmac\":\"dd7766f639c9233e459f820ec9242ee2\"}",
+   "sig": "vjDvVeM8aDNz-0bhnS_RFrqRBF16LasE97g6dSf7ebGbRc68aV93SzO3Cx-kW7T_jz3A7ZvEQHfs_PwQAYTRAg"
+  },
+  {
+   "payload": "{\"epub\":\"427e8d7fb2a987a4a266a71a4b6300f89acb056a69d360336bfadae35ec8a33c\",\"kid\":\"58a0832235b0bb80\",\"kind\":\"key_grant\",\"req\":\"kmyak7gargehqnv\",\"sym\":\"313676\",\"tpub\":\"8ffec92b068cdc91ca82140e62d49173c4aaa46b634ca86683d18c51a3482755\",\"ts\":1798660825.4096642,\"v\":1,\"wk\":\"ae82dfb2bcbe14253129902424fdfff0356a83065ae64f210642e19ed3df066c\",\"wmac\":\"cdf545a3d4a74a92c4950a3a346500b9\"}",
+   "sig": "rSdh-KWG-qqDMQxkkSb-a4kZwFAgHdai4RHd9glMpVqkSo7hGyU7FJeseHBxst-BkEkmreSDQhoLsaNbPcH6DQ"
+  },
+  {
+   "payload": "{\"epub\":\"84dcedabda87e7ee8b8c8aa724c62020a752e998277f4ac5d2efe584c12c445f\",\"kid\":\"58a0832235b0bb80\",\"kind\":\"key_grant\",\"req\":\"kmyak7gargehqnv\",\"sym\":\"313676\",\"tpub\":\"c82656de793e90b9e5847c87135deb12863d8c53e18ce04aca1a55a7f19f972e\",\"ts\":1798660825.4549012,\"v\":1,\"wk\":\"96683219c485ca5dcf21312077b80f3e308394385648560340194e075ea799da\",\"wmac\":\"adca79a93d8566a7dde2b8f697f4c156\"}",
+   "sig": "1vaJTzMs130vTnH7jqWFQOzGJMNSY9p0OLZpyfP-rsSASGY9bTaf7DG83PEko5clOphAJ0fHtw3xE-Gb3DHNAg"
+  },
+  {
+   "payload": "{\"epub\":\"1d23cc3696084969391fe3d7cbf54c62234cfca88e194d1ca91450e56671a17c\",\"kid\":\"58a0832235b0bb80\",\"kind\":\"key_grant\",\"req\":\"kmyak7gargehqnv\",\"sym\":\"313676\",\"tpub\":\"18a04d3cb4724d696000e8486d5bc31c99a4c5149f1dc95cade74c1821b7e31b\",\"ts\":1798660825.5075114,\"v\":1,\"wk\":\"c79e74615c70916104672381104f555ac005d71247280cf6cf6291a636d0ba3f\",\"wmac\":\"821c70e3be8f2ee7b2ca38655f63f870\"}",
+   "sig": "2AAqS4mxKkkFkwlJvfK_5TNCiRTZNiIdKGld1s9iFBDvT7Uaw3BZKwIDYNKK_PHk3v_NdMLP18FBmdx592xcDA"
+  }
  ]
 }
