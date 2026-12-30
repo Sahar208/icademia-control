@@ -59,7 +59,8 @@ CTRL_PORT = 44557
 UDP_STUDENT_PORT, UDP_TEACHER_PORT = 44556, 44555
 DATA_DIR = os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "iCademiaAgent")
 os.makedirs(DATA_DIR, exist_ok=True)
-COMPUTER_NAME = core.unique_computer_name(socket.gethostname(), DATA_DIR)
+HW_ID = core.hardware_id(DATA_DIR)
+COMPUTER_NAME = core.unique_computer_name(socket.gethostname(), DATA_DIR, HW_ID)
 
 CLASSES_FILE = os.path.join(DATA_DIR, "assigned_classes.json")
 NAME_FILE = os.path.join(DATA_DIR, "student_name.txt")
@@ -324,7 +325,7 @@ def build_status_dict(include_thumb=True):
     return {
         "type": "telemetry", "role": "student", "version": AGENT_VERSION,
         "school_symbol": SCHOOL_SYMBOL, "school_name": SCHOOL_NAME,
-        "computer": COMPUTER_NAME, "lan_ip": MY_LAN_IP, "net_type": NET_TYPE,
+        "computer": COMPUTER_NAME, "hw": HW_ID, "lan_ip": MY_LAN_IP, "net_type": NET_TYPE,
         "student_name": student_name, "name_locked": name_locked,
         "help_requested": help_requested, "help_ticket_id": help_ticket_id, "help_seq": help_seq,
         "battery": get_battery_pct(), "classes": assigned_classes,
@@ -1103,7 +1104,7 @@ def power_now(flag):
     if rc2 != 0: power_err[0] = str(rc); send_instant_status_ping()
 
 def handle_incoming(raw_str, sender_ip=None):
-    global SCHOOL_NAME, SCHOOL_SYMBOL, student_name, name_locked, pill_hidden, help_requested, help_ticket_id, help_seq, broadcast_active_flag, lic_mark, last_url_opened, last_url_time
+    global COMPUTER_NAME, SCHOOL_NAME, SCHOOL_SYMBOL, student_name, name_locked, pill_hidden, help_requested, help_ticket_id, help_seq, broadcast_active_flag, lic_mark, last_url_opened, last_url_time
     try: payload = json.loads(raw_str)
     except Exception: return
     if not isinstance(payload, dict): return
@@ -1189,6 +1190,15 @@ def handle_incoming(raw_str, sender_ip=None):
         tgt = payload.get("targets")
         if isinstance(tgt, list) and COMPUTER_NAME in tgt:
             lic_mark = None; save_mark(); send_instant_status_ping()
+        return
+
+    if c0 == "SPLIT_NAME":         # יש עוד מחשב עם אותו שם: מעכשיו לזה יש סיומת משלו. שם התלמיד והכיתה לא משתנים
+        tgt = payload.get("targets")
+        if sender_ip and isinstance(tgt, list) and COMPUTER_NAME in tgt and payload.get("hw") == HW_ID and SCHOOL_SYMBOL and str(payload.get("school_symbol")) == str(SCHOOL_SYMBOL):
+            try: COMPUTER_NAME = core.split_name(socket.gethostname(), DATA_DIR, HW_ID)
+            except Exception: return
+            lic_mark = None; save_mark()          # הסימון היה של השם המשותף; המורה תסמן את החדש
+            cmd_queue.put(("UPDATE_PILL", None)); send_instant_status_ping()
         return
 
     if c0 == "ADMIN_CMD":          # מהאדמין, רק דרך הענן (לא מהרשת המקומית). המורה מעביר את אותה פקודה גם ברשת

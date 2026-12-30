@@ -821,7 +821,7 @@ c = f.GetParentFolderName(WScript.ScriptFullName) & "\StudentAgent.exe"
 b = s.ExpandEnvironmentStrings("%LOCALAPPDATA%") & "\iCademiaGuard"
 d = s.ExpandEnvironmentStrings("%PUBLIC%") & "\iCademiaAgent"
 t = d & "\StudentAgent.exe"
-keep = Array("student_name.txt", "name_locked.txt", "assigned_classes.json", "school_symbol.txt", "school_name.txt", "teacher_ip.txt", "computer_id.txt")
+keep = Array("student_name.txt", "name_locked.txt", "assigned_classes.json", "school_symbol.txt", "school_name.txt", "teacher_ip.txt", "computer_id.txt", "name_split.txt")
 Set l = GetObject("winmgmts:\\.\root\cimv2").ExecQuery("select * from Win32_Process where Name='StudentAgent.exe'")
 If l.Count > 0 Then
   If Not f.FolderExists(b) Then f.CreateFolder b
@@ -1362,9 +1362,8 @@ def _machine_guid():
             return str(winreg.QueryValueEx(k, "MachineGuid")[0])
     except Exception: return ""
 
-def unique_computer_name(name, data_dir):
-    """שם המחשב כמו שהמורה רואה אותו. נגזר מהחומרה, ולכן זהה אחרי הפעלה מחדש, עדכון והתקנה חוזרת."""
-    if str(name).strip().lower() not in SHARED_NAMES: return name
+def hardware_id(data_dir):
+    """מזהה קצר וקבוע של המחשב עצמו, גם כששני מחשבים נקראים באותו שם ב-Windows."""
     hw = _smbios_uuid()
     if hw: seed = hw + "|" + _machine_guid()
     else:                                                   # אין מזהה חומרה: מזהה אקראי שנשמר בקובץ
@@ -1376,4 +1375,30 @@ def unique_computer_name(name, data_dir):
             try:
                 with open(p, "w", encoding="utf-8") as f: f.write(seed)
             except Exception: pass
-    return f"{name}-{hashlib.sha256(seed.encode()).hexdigest()[:5].upper()}"
+    return hashlib.sha256(seed.encode()).hexdigest()[:10].upper()
+
+def unique_computer_name(name, data_dir, hw=None):
+    """שם המחשב כמו שהמורה רואה אותו. סיומת מקבלים רק PC_User, ומחשב שתוכנת מורה מצאה לו כפיל (split_name)."""
+    try: split = open(os.path.join(data_dir, "name_split.txt"), encoding="utf-8").read().strip() == name
+    except Exception: split = False
+    if not split and str(name).strip().lower() not in SHARED_NAMES: return name
+    return f"{name}-{(hw or hardware_id(data_dir))[:5]}"
+
+def split_name(name, data_dir, hw):
+    with open(os.path.join(data_dir, "name_split.txt"), "w", encoding="utf-8") as f: f.write(name)
+    return unique_computer_name(name, data_dir, hw)
+
+class TwinNames:
+    """אצל המורה: שני מחשבים שונים (hw שונה) שמדווחים באותו שם לסירוגין. בעל המזהה הקטן שומר על השם,
+    וכך כל המורות בוחרות באותו מחשב. החלפת מזהה חד-פעמית של מחשב אחד לא נחשבת כפילות."""
+    LIVE = 120
+    def __init__(self): self.d, self.lock = {}, threading.Lock()
+    def extra(self, comp, hw):
+        if not comp or not hw: return False
+        now = time.monotonic()
+        with self.lock:
+            m = self.d.setdefault(str(comp), {})
+            for k in [k for k, v in m.items() if now - v[1] > self.LIVE]: del m[k]
+            m.setdefault(hw, [now, now])[1] = now
+            first, last = m[hw]
+            return any(k < hw and l > first and last > f for k, (f, l) in m.items() if k != hw)

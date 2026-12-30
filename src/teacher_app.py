@@ -917,6 +917,19 @@ def chat_ack(txt):
     if p.get("school_symbol") and str(p["school_symbol"]) != str(SCHOOL_SYMBOL): return None
     return {"type": "chat_ack", "msg_id": p["msg_id"], "teacher_host": TEACHER_COMP}
 
+twin_names = core.TwinNames()
+_split_sent = {}
+def split_cmd(comp, hw):
+    return {"command": "SPLIT_NAME", "targets": [comp], "hw": hw, "school_symbol": SCHOOL_SYMBOL, "teacher_ip": MY_TEACHER_IP}
+
+def note_twin(comp, hw, ip):
+    """עוד מחשב באותו שם: אומרים לאחד מהם לקחת סיומת, וכל אחד מקבל משבצת משלו עם שם הילד."""
+    if not twin_names.extra(comp, hw) or not SCHOOL_SYMBOL or not _is_ipv4(ip): return
+    now = time.time()
+    if now - _split_sent.get(hw, 0) < 10: return
+    _split_sent[hw] = now
+    push_pool.submit(_push_tcp, ip, json.dumps(split_cmd(comp, hw)).encode("utf-8"))
+
 def reply_for_student(data):
     """התשובה לתלמיד שדיווח: הפקודה האחרונה שמיועדת לו, ובשדה more – הפקודות שלפניה (סוכן ישן מתעלם מ-more)."""
     try: rep = json.loads(data) if data and data.lstrip().startswith("{") else {}
@@ -925,6 +938,7 @@ def reply_for_student(data):
     # מי אני: מחשב ש-Windows חוסם אצלו פניות נכנסות שומע ממני רק את התשובה הזו, ובלי זה הוא לא יודע שיש מורה ולא שולח תמונת מסך
     me = {"school_symbol": SCHOOL_SYMBOL, "teacher_ip": MY_TEACHER_IP, "teacher_host": TEACHER_COMP} \
         if SCHOOL_SYMBOL and str(rep.get("school_symbol") or SCHOOL_SYMBOL) == str(SCHOOL_SYMBOL) else {}
+    if me and comp and rep.get("type") == "telemetry" and twin_names.extra(comp, str(rep.get("hw") or "")): return json.dumps(split_cmd(comp, rep["hw"]))
     now = time.time()
     try: top = json.loads(last_cmd_json)
     except Exception: top = {}
@@ -1840,6 +1854,7 @@ def handle_incoming(raw_str, sender_ip=None, lane=False):
 
     # דיווח דרך מורה אחרת נחוץ רק כשהתלמיד לא מגיע אליי ישירות (הדיווח הישיר טרי ומלא יותר)
     via_peer = bool(payload.pop("_via_peer", False))
+    if ptype == "telemetry" and (via_peer or sender_ip): note_twin(comp, str(payload.get("hw") or ""), sender_ip or payload.get("lan_ip"))
     if (via_peer or (lane and ptype == "telemetry")) and time.time() - (active_students.get(comp) or {}).get("direct_seen", 0) < 15: return
 
     # למידת רשתות: כל תלמיד שנראה (בכל ערוץ) מוסיף את כתובתו ואת תת-הרשת שלו לסריקה
