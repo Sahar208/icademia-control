@@ -739,7 +739,8 @@ function updateTeachers(sym) {
 async function otaCheck(sym) {
   const pkt = { ota_id: "ota-" + Date.now(), command: "OTA_UPDATE", target_role: "both", targets: "ALL", school_symbol: sym || null, ts: Date.now() / 1000 };
   const syms = sym ? [sym] : Object.keys(ST.db.schools).filter(k => ST.db.schools[k].status !== "cancelled");
-  await Promise.all(syms.map(k => ntfyPost(I.cloudRoom(k, "commands"), wrapPkt(pkt))));
+  // תוכנת המורה קוראת רק את חדר telemetry, והתלמידים את commands
+  await Promise.all(syms.flatMap(k => ["commands", "telemetry"].map(r => ntfyPost(I.cloudRoom(k, r), wrapPkt(pkt)))));
   toast("בקשת בדיקת עדכון נשלחה ל-" + syms.length + " בתי ספר");
 }
 // ======================= ניטור חי (ntfy) =======================
