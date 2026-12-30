@@ -54,16 +54,18 @@ kill(); time.sleep(2); os.remove(EXE); ck("חוזר לבד לפי השעון, ב
 # --- משתמש רגיל, בלי הרשאת מנהל ---
 pw = "Pu1!" + os.urandom(4).hex(); r = sh(["net", "user", "pupil", pw, "/add"], 30); ck("(נוצר משתמש רגיל)", r.returncode == 0, r.stdout); out = os.path.join(os.environ["PUBLIC"], "pupil.txt")
 bat = os.path.join(os.environ["PUBLIC"], "pupil.bat")
-open(bat, "w").write(f'whoami > "{out}"\nschtasks /delete /tn iCademiaGuard /f >> "{out}" 2>&1 < nul\nschtasks /change /tn iCademiaGuard /disable >> "{out}" 2>&1 < nul\n'
+open(bat, "w").write(f'whoami /groups > "{out}"\nwhoami >> "{out}"\nschtasks /delete /tn iCademiaGuard /f >> "{out}" 2>&1 < nul\nschtasks /change /tn iCademiaGuard /disable >> "{out}" 2>&1 < nul\n'
                      f'del /f /q "{GUARD}\\*.*" >> "{out}" 2>&1\necho x> "{GUARD}\\guard.vbs"\necho done >> "{out}"\n')
-r = sh(["powershell", "-NoProfile", "-Command", f"$c=New-Object PSCredential('pupil',(ConvertTo-SecureString '{pw}' -AsPlainText -Force)); Start-Process cmd.exe -ArgumentList '/c {bat}' -Credential $c -WorkingDirectory 'C:\\Users\\Public'"], 60)
+# משימה שרצה בתור התלמיד. הקבוצה נותנת רק את הזכות להריץ משימה כזאת, לא הרשאת מנהל
+sh(["net", "localgroup", "Performance Log Users", "pupil", "/add"], 30)
+r = sh(["schtasks", "/create", "/tn", "pupil_try", "/tr", bat, "/sc", "once", "/st", "00:00", "/ru", "pupil", "/rp", pw, "/f"], 30); r2 = sh(["schtasks", "/run", "/tn", "pupil_try"], 30); r.stdout += r2.stdout
 done = lambda: os.path.exists(out) and "done" in open(out, encoding="utf-8", errors="ignore").read()
 wait(done, 40)
 txt = open(out, encoding="utf-8", errors="ignore").read() if os.path.exists(out) else ""
-ck("(הניסיון של התלמיד באמת רץ)", "pupil" in txt and "done" in txt, (txt, r.stdout)); print(txt)
+ck("(הניסיון של התלמיד באמת רץ)", "\\pupil" in txt and "done" in txt and "S-1-5-32-544" not in txt, (txt, r.stdout)); print(txt)
 x = task("iCademiaGuard"); ck("תלמיד לא יכול למחוק או לכבות את המשימה", x.returncode == 0 and "<Enabled>false" not in x.stdout, x.stdout)
 ck("תלמיד לא יכול לפגוע בעותק המוגן", os.path.exists(os.path.join(GUARD, "StudentAgent.exe")) and "Win32_Process" in open(os.path.join(GUARD, "guard.vbs")).read())
-sh("net user pupil /delete")
+sh("schtasks /delete /tn pupil_try /f"); sh("net user pupil /delete")
 
 # --- התקנה חוזרת והסרה ---
 r = sh(["cmd", "/c", os.path.join(PKG, "install_silent.bat")]); ck("התקנה חוזרת מעל קיימת", r.returncode == 0 and "WARNING" not in r.stdout and running(), r.stdout[-400:])
