@@ -38,6 +38,15 @@ $keep = @('assigned_classes.json','student_name.txt','name_locked.txt','teacher_
 if(Test-Path $dir){ Get-ChildItem $dir -Force | Where-Object { $keep -notcontains $_.Name } | Remove-Item -Recurse -Force }
 ```
 
+## Guard against removal
+
+The agent lives in `%PUBLIC%\iCademiaAgent`, which every user can write to, so a student can delete it. At start the agent sets up a guard (`ensure_guard` in `icad_core.py`): a copy of the exe, `guard.vbs` and a scheduled task that runs as the signed-in user every 2 minutes, also on battery. If the agent isn't running, the guard puts back what was deleted or damaged, with the student's name and classes, and starts it.
+
+- **Full guard:** when the agent runs with administrator rights, as it does right after `install_silent.bat` until the first restart. Files in `%ProgramFiles%\iCademiaGuard`, task `iCademiaGuard`; a student without administrator rights can't change either.
+- **User guard:** on computers that only got the update. Files in `%LOCALAPPDATA%\iCademiaGuard`, task `iCademiaWatchdog` or `iCademiaWatchdog_<user>`. Brings the agent back too, but a student who finds both can remove them. Running the installer once turns it into the full guard.
+
+`uninstall.bat` removes both. An older `uninstall.bat` doesn't know the guard, and the agent comes back.
+
 ## Teacher (install_teacher.bat)
 
 ```powershell
