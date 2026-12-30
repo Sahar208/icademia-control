@@ -17,8 +17,8 @@ if errorlevel 1 (
     powershell -NoProfile -Command "Add-Type -AssemblyName PresentationFramework; [void][System.Windows.MessageBox]::Show('Wrong code!','iCademiA Control')"
     exit /b
 )
-rem The guard first, so it cannot bring the agent back. Decoded script: see installers/README.md
-powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand JABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwBpAGwAZQBuAHQAbAB5AEMAbwBuAHQAaQBuAHUAZQAnAAoARwBlAHQALQBTAGMAaABlAGQAdQBsAGUAZABUAGEAcwBrACAAfAAgAFcAaABlAHIAZQAtAE8AYgBqAGUAYwB0ACAAewAgACQAXwAuAFQAYQBzAGsATgBhAG0AZQAgAC0AbQBhAHQAYwBoACAAJwBeAGkAQwBhAGQAZQBtAGkAYQAoAEcAdQBhAHIAZAB8AFcAYQB0AGMAaABkAG8AZwApACcAIAB9ACAAfAAgAFUAbgByAGUAZwBpAHMAdABlAHIALQBTAGMAaABlAGQAdQBsAGUAZABUAGEAcwBrACAALQBDAG8AbgBmAGkAcgBtADoAJABmAGEAbABzAGUACgBSAGUAbQBvAHYAZQAtAEkAdABlAG0AIAAoAEoAbwBpAG4ALQBQAGEAdABoACAAJABlAG4AdgA6AFAAcgBvAGcAcgBhAG0ARgBpAGwAZQBzACAAJwBpAEMAYQBkAGUAbQBpAEEAJwApACAALQBSAGUAYwB1AHIAcwBlACAALQBGAG8AcgBjAGUACgA= >nul 2>&1
+rem The guard first, so it cannot bring the agent back
+powershell -NoProfile -Command "Get-ScheduledTask | Where-Object { $_.TaskName -match '^iCademia(Guard|Watchdog)' } | Unregister-ScheduledTask -Confirm:$false; Remove-Item (Join-Path $env:ProgramFiles 'iCademiA') -Recurse -Force" >nul 2>&1
 schtasks /delete /tn "iCademiaGuard" /f >nul 2>&1
 schtasks /delete /tn "iCademiaWatchdog" /f >nul 2>&1
 powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'icad_upd_' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" >nul 2>&1

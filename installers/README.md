@@ -77,14 +77,6 @@ Register-ScheduledTask -TaskName iCademiaGuard -Action $a -Trigger $t -Principal
 } catch { exit 1 }
 ```
 
-## Remove the guard (uninstall.bat)
-
-```powershell
-$ErrorActionPreference='SilentlyContinue'
-Get-ScheduledTask | Where-Object { $_.TaskName -match '^iCademia(Guard|Watchdog)' } | Unregister-ScheduledTask -Confirm:$false
-Remove-Item (Join-Path $env:ProgramFiles 'iCademiA') -Recurse -Force
-```
-
 The uninstall code is checked against `CODE_SHA`. Set the repository secret `UNINSTALL_CODE` (8 characters or more) and the next release has that code; without it the code stays 0000.
 
 ## Teacher (install_teacher.bat)

@@ -52,11 +52,13 @@ kill(); time.sleep(2); open(EXE, "w").write("x"); guard(); ck("הקובץ הוש
 kill(); time.sleep(2); os.remove(EXE); ck("חוזר לבד לפי השעון, בלי שהפעלנו", wait(running, 150))
 
 # --- משתמש רגיל, בלי הרשאת מנהל ---
-pw = "Pupil-" + os.urandom(6).hex() + "A1!"; sh(["net", "user", "pupil", pw, "/add"]); out = os.path.join(os.environ["PUBLIC"], "pupil.txt")
+pw = "Pu1!" + os.urandom(4).hex(); r = sh(["net", "user", "pupil", pw, "/add"], 30); ck("(נוצר משתמש רגיל)", r.returncode == 0, r.stdout); out = os.path.join(os.environ["PUBLIC"], "pupil.txt")
 bat = os.path.join(os.environ["PUBLIC"], "pupil.bat")
-open(bat, "w").write(f'whoami > "{out}"\nschtasks /delete /tn iCademiaGuard /f >> "{out}" 2>&1\nschtasks /change /tn iCademiaGuard /disable >> "{out}" 2>&1\n'
+open(bat, "w").write(f'whoami > "{out}"\nschtasks /delete /tn iCademiaGuard /f >> "{out}" 2>&1 < nul\nschtasks /change /tn iCademiaGuard /disable >> "{out}" 2>&1 < nul\n'
                      f'del /f /q "{GUARD}\\*.*" >> "{out}" 2>&1\necho x> "{GUARD}\\guard.vbs"\necho done >> "{out}"\n')
-r = sh(["powershell", "-NoProfile", "-Command", f"$c=New-Object PSCredential('pupil',(ConvertTo-SecureString '{pw}' -AsPlainText -Force)); Start-Process cmd.exe -ArgumentList '/c {bat}' -Credential $c -WorkingDirectory 'C:\\Users\\Public' -Wait"])
+r = sh(["powershell", "-NoProfile", "-Command", f"$c=New-Object PSCredential('pupil',(ConvertTo-SecureString '{pw}' -AsPlainText -Force)); Start-Process cmd.exe -ArgumentList '/c {bat}' -Credential $c -WorkingDirectory 'C:\\Users\\Public'"], 60)
+done = lambda: os.path.exists(out) and "done" in open(out, encoding="utf-8", errors="ignore").read()
+wait(done, 40)
 txt = open(out, encoding="utf-8", errors="ignore").read() if os.path.exists(out) else ""
 ck("(הניסיון של התלמיד באמת רץ)", "pupil" in txt and "done" in txt, (txt, r.stdout)); print(txt)
 x = task("iCademiaGuard"); ck("תלמיד לא יכול למחוק או לכבות את המשימה", x.returncode == 0 and "<Enabled>false" not in x.stdout, x.stdout)
@@ -69,5 +71,5 @@ un = os.path.join(PKG, "uninstall.bat")
 r = sh(["cmd", "/c", un, "1234"]); ck("קוד שגוי לא מסיר", r.returncode == 1 and running() and task("iCademiaGuard").returncode == 0, r.stdout)
 r = sh(["cmd", "/c", un, "0000"]); time.sleep(3)
 ck("הקוד הנכון מסיר הכול", r.returncode == 0 and not running() and not os.path.exists(EXE) and not os.path.exists(GUARD) and task("iCademiaGuard").returncode != 0, r.stdout)
-time.sleep(130); ck("אחרי הסרה לא חוזר", not running() and not os.path.exists(EXE))
+x = sh(["schtasks", "/query", "/fo", "csv"]).stdout; ck("לא נשארה משימה שתחזיר אותו", "TaskName" in x and "iCademia" not in x, x[:300])
 print("FAILED" if fails else "ALL OK", fails, flush=True); sys.exit(1 if fails else 0)
