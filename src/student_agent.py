@@ -54,12 +54,12 @@ try:
 except Exception:
     HAS_PIL = False
 
-COMPUTER_NAME = socket.gethostname()
 # פורט ייעודי. בכוונה לא 11100 – זה הפורט של Veyon והאזנה עליו גורמת להתנגשות.
 CTRL_PORT = 44557
 UDP_STUDENT_PORT, UDP_TEACHER_PORT = 44556, 44555
 DATA_DIR = os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "iCademiaAgent")
 os.makedirs(DATA_DIR, exist_ok=True)
+COMPUTER_NAME = core.unique_computer_name(socket.gethostname(), DATA_DIR)
 
 CLASSES_FILE = os.path.join(DATA_DIR, "assigned_classes.json")
 NAME_FILE = os.path.join(DATA_DIR, "student_name.txt")
@@ -86,19 +86,8 @@ try:
         _k = winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run")
         winreg.SetValueEx(_k, "iCademiaStudentAgent", 0, winreg.REG_SZ, '"' + TARGET_EXE + '"')
         winreg.CloseKey(_k)
-        # שומר-ראש: אם הסוכן נסגר (למשל ע"י תלמיד במנהל המשימות) – חוזר תוך ~2 דקות. בדיקה זולה ב-WMI, בלי חלון.
-        try:
-            _vbs = os.path.join(DATA_DIR, "watchdog.vbs")
-            open(_vbs, "w", encoding="utf-8").write(
-                'Set w = GetObject("winmgmts:\\\\.\\root\\cimv2")\r\n'
-                'Set l = w.ExecQuery("select * from Win32_Process where Name=\'StudentAgent.exe\'")\r\n'
-                'If l.Count = 0 Then CreateObject("WScript.Shell").Run """" & "' + TARGET_EXE + '" & """", 0, False\r\n')
-            _q = subprocess.run(["schtasks", "/query", "/tn", "iCademiaWatchdog"], capture_output=True, creationflags=0x08000000)
-            if _q.returncode != 0:
-                subprocess.run(["schtasks", "/create", "/tn", "iCademiaWatchdog", "/tr", 'wscript.exe //B //Nologo "' + _vbs + '"', "/sc", "minute", "/mo", "2", "/f"],
-                               capture_output=True, creationflags=0x08000000)
-        except Exception:
-            pass
+        # שומר: אם תלמיד סוגר, מוחק או מקלקל את התוכנה – היא חוזרת תוך ~2 דקות. ברקע, כדי לא לעכב את ההפעלה.
+        threading.Thread(target=core.ensure_guard, args=(TARGET_EXE,), daemon=True).start()
 except Exception:
     pass
 

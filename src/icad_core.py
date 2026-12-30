@@ -513,6 +513,32 @@ del /f /q "%NEW%" >nul 2>&1
 del /f /q "%~f0" >nul 2>&1
 """
 
+# התקנה בסגירה: מחליף את ה-exe ולא פותח את התוכנה שוב. ההחלפה עצמה היא שינוי שם, כך שכיבוי המחשב באמצע
+# לא משאיר קובץ חצי כתוב, והתוכנה לא נסגרת בכוח אם המורה כבר פתח אותה שוב (אז היא מתעדכנת בפתיחה).
+CLOSE_BAT = """@echo off
+chcp 65001 >nul
+set "NEW=%~1"
+set "TARGET=%~2"
+set "LOG=%TEMP%\\icad_update.log"
+echo [%date% %time%] update on close: %NEW% -^> %TARGET% >> "%LOG%"
+copy /y "%NEW%" "%TARGET%.new" >nul 2>&1
+if errorlevel 1 goto end
+set /a TRIES=0
+:retry
+ping -n 3 127.0.0.1 >nul
+move /y "%TARGET%.new" "%TARGET%" >nul 2>&1
+if not errorlevel 1 goto done
+set /a TRIES+=1
+if %TRIES% lss 40 goto retry
+echo [%date% %time%] on close: target still in use, will update at next start >> "%LOG%"
+goto end
+:done
+echo [%date% %time%] on close: replaced OK >> "%LOG%"
+:end
+del /f /q "%TARGET%.new" >nul 2>&1
+del /f /q "%~f0" >nul 2>&1
+"""
+
 def clean_env():
     """סביבה נקייה להפעלת exe חדש מתוך תהליך PyInstaller (אחרת: 'Failed to load Python DLL' / שגיאת _MEI)."""
     env = dict(os.environ)
@@ -522,11 +548,11 @@ def clean_env():
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     return env
 
-def apply_update_and_exit(new_exe, target_exe, exit_fn=None):
-    """מפעיל סקריפט שמחליף את ה-exe אחרי שהתהליך הנוכחי נסגר, מפעיל מחדש, ויוצא."""
+def apply_update_and_exit(new_exe, target_exe, exit_fn=None, relaunch=True):
+    """מפעיל סקריפט שמחליף את ה-exe אחרי שהתהליך הנוכחי נסגר, מפעיל מחדש (אלא אם relaunch=False), ויוצא."""
     bat = os.path.join(tempfile.gettempdir(), "icad_upd_%d.bat" % os.getpid())
     with open(bat, "w", encoding="utf-8", newline="") as f:
-        f.write(UPDATER_BAT.replace("\n", "\r\n"))
+        f.write((UPDATER_BAT if relaunch else CLOSE_BAT).replace("\n", "\r\n"))
     args = ["cmd.exe", "/c", bat, new_exe, target_exe]
     flags = 0x08000000 | 0x00000200            # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     try:
@@ -785,6 +811,90 @@ def single_instance(name):
         return ctypes.get_last_error() != 183          # ERROR_ALREADY_EXISTS
     except Exception:
         return True
+
+# השומר: עותק של התוכנה מחוץ לתיקייה שלה, ומשימה של Windows שרצה כל 2 דקות בתור המשתמש המחובר (גם על סוללה).
+# כשהתוכנה פועלת הוא שומר את השם והכיתה; כשהיא לא פועלת הוא מחזיר מה שנמחק ומפעיל אותה.
+GUARD_VBS = r"""On Error Resume Next
+Set f = CreateObject("Scripting.FileSystemObject")
+Set s = CreateObject("WScript.Shell")
+c = f.GetParentFolderName(WScript.ScriptFullName) & "\StudentAgent.exe"
+b = s.ExpandEnvironmentStrings("%LOCALAPPDATA%") & "\iCademiaGuard"
+d = s.ExpandEnvironmentStrings("%PUBLIC%") & "\iCademiaAgent"
+t = d & "\StudentAgent.exe"
+keep = Array("student_name.txt", "name_locked.txt", "assigned_classes.json", "school_symbol.txt", "school_name.txt", "teacher_ip.txt", "computer_id.txt")
+Set l = GetObject("winmgmts:\\.\root\cimv2").ExecQuery("select * from Win32_Process where Name='StudentAgent.exe'")
+If l.Count > 0 Then
+  If Not f.FolderExists(b) Then f.CreateFolder b
+  For Each n In keep
+    If f.FileExists(d & "\" & n) Then f.CopyFile d & "\" & n, b & "\" & n, True
+  Next
+Else
+  If Not f.FolderExists(d) Then f.CreateFolder d
+  For Each n In keep
+    If f.FileExists(b & "\" & n) And Not f.FileExists(d & "\" & n) Then f.CopyFile b & "\" & n, d & "\" & n
+  Next
+  If Not f.FileExists(t) Then f.CopyFile c, t, True
+  Err.Clear
+  s.Run Chr(34) & t & Chr(34), 0, False
+  If Err.Number <> 0 Then
+    f.CopyFile c, t, True
+    s.Run Chr(34) & t & Chr(34), 0, False
+  End If
+End If
+"""
+GUARD_XML = """<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+<Triggers><TimeTrigger><Repetition><Interval>PT2M</Interval></Repetition><StartBoundary>2026-01-01T00:00:00</StartBoundary></TimeTrigger>%s</Triggers>
+<Principals><Principal id="A">%s</Principal></Principals>
+<Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+<StartWhenAvailable>true</StartWhenAvailable><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy></Settings>
+<Actions Context="A"><Exec><Command>wscript.exe</Command><Arguments>//B //Nologo "%s"</Arguments></Exec></Actions>
+</Task>"""
+
+def is_admin():
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception: return False
+
+def ensure_guard(exe, admin=None):
+    """מקים את השומר, או משאיר אותו כמו שהוא כשהוא תקין. מחזיר "full" / "user" / "" (לא הצליח).
+    עם הרשאת מנהל (מיד אחרי ההתקנה) – ב-Program Files, ותלמיד לא יכול לבטל אותו. בלי הרשאה – אצל המשתמש עצמו."""
+    try:
+        full = os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "iCademiaGuard")
+        if admin is None: admin = is_admin()
+        if not admin and os.path.exists(os.path.join(full, "guard.vbs")): return "full"
+        import filecmp, shutil
+        from xml.sax.saxutils import escape
+        def st(*a): return subprocess.run(["schtasks"] + list(a), capture_output=True, stdin=subprocess.DEVNULL, creationflags=0x08000000)
+        user = os.environ.get("USERNAME", "")
+        # משימה שנוצרה פעם עם הרשאת מנהל לא ניתנת לשינוי בלי הרשאה, ולכן יש גם שם שני, של המשתמש עצמו
+        own = ["iCademiaWatchdog", "iCademiaWatchdog_" + re.sub(r'[\\/:*?"<>|]', "_", user)]
+        d, names = (full, ["iCademiaGuard"]) if admin else (os.path.join(os.environ["LOCALAPPDATA"], "iCademiaGuard"), own)
+        os.makedirs(d, exist_ok=True)
+        copy, vbs = os.path.join(d, "StudentAgent.exe"), os.path.join(d, "guard.vbs")
+        if not (os.path.exists(copy) and filecmp.cmp(exe, copy)):       # משווה גודל ותאריך; קורא את הקובץ רק אם הם שונים
+            shutil.copy2(exe, copy + ".new"); os.replace(copy + ".new", copy)
+        def good(tn):
+            r = st("/query", "/tn", tn, "/xml"); x = r.stdout.replace(b"\0", b"")
+            return r.returncode == 0 and b"<DisallowStartIfOnBatteries>false" in x and b"guard.vbs" in x
+        if not any(good(tn) for tn in names):
+            if admin: who, logon = "<GroupId>S-1-5-32-545</GroupId>", "<LogonTrigger/>"
+            else: who, logon = "<UserId>%s</UserId><LogonType>InteractiveToken</LogonType>" % escape(os.environ.get("USERDOMAIN", ".") + "\\" + user), ""
+            x = os.path.join(tempfile.gettempdir(), "icad_guard_%d.xml" % os.getpid())
+            try:
+                with open(x, "w", encoding="utf-16") as f: f.write(GUARD_XML % (logon, who, escape(vbs)))
+                if not any(st("/create", "/tn", tn, "/xml", x, "/f").returncode == 0 for tn in names): return ""
+            finally:
+                try: os.remove(x)
+                except Exception: pass
+        if _read_small(vbs) != GUARD_VBS.strip():
+            with open(vbs, "w", encoding="ascii", newline="\r\n") as f: f.write(GUARD_VBS)
+        if admin:
+            for tn in own: st("/delete", "/tn", tn, "/f")
+        return "full" if admin else "user"
+    except Exception:
+        return ""
 
 def _read_small(path):
     try:
@@ -1213,3 +1323,57 @@ class LockBook:
         now = time.time()
         with self._lock: w = self._get(comp, now)
         return {"on": w[0], "age": round(now - w[1], 1)} if w else None
+
+# =====================  שם ייחודי למחשבים ששמם ב-Windows זהה  =====================
+# המורה מזהה מחשב לפי שמו. מחשבים שהוכנו מאותו דיסק נקראים כולם PC_User, ולכן דרסו זה את זה על הלוח
+# ופקודה לאחד הגיעה לכולם. רק להם מוסיפים סיומת קבועה; לכל שאר המחשבים השם (והמושב ברישיון) לא משתנה.
+SHARED_NAMES = ("pc_user",)
+
+def _smbios_uuid():
+    """המזהה שצרוב בלוח האם (בלי הרשאת מנהל ובלי להריץ תוכנה). ריק אם אין או שהיצרן לא מילא אותו."""
+    try:
+        import ctypes
+        f = ctypes.windll.kernel32.GetSystemFirmwareTable
+        f.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32]; f.restype = ctypes.c_uint32
+        n = f(0x52534D42, 0, None, 0)                       # 'RSMB'
+        if not n: return ""
+        buf = ctypes.create_string_buffer(n)
+        if f(0x52534D42, 0, buf, n) != n: return ""
+        return parse_smbios_uuid(buf.raw[8:])
+    except Exception: return ""
+
+def parse_smbios_uuid(d):
+    i = 0
+    while i + 4 <= len(d):
+        t, ln = d[i], d[i + 1]
+        if ln < 4 or t == 127: break
+        if t == 1 and ln >= 24:
+            u = d[i + 8:i + 24]
+            return "" if len(u) < 16 or len(set(u)) < 5 else u.hex()      # אפסים / FF = לא מולא
+        j = d.find(b"\0\0", i + ln)
+        if j < 0: break
+        i = j + 2
+    return ""
+
+def _machine_guid():
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography", 0, winreg.KEY_READ | 0x0100) as k:
+            return str(winreg.QueryValueEx(k, "MachineGuid")[0])
+    except Exception: return ""
+
+def unique_computer_name(name, data_dir):
+    """שם המחשב כמו שהמורה רואה אותו. נגזר מהחומרה, ולכן זהה אחרי הפעלה מחדש, עדכון והתקנה חוזרת."""
+    if str(name).strip().lower() not in SHARED_NAMES: return name
+    hw = _smbios_uuid()
+    if hw: seed = hw + "|" + _machine_guid()
+    else:                                                   # אין מזהה חומרה: מזהה אקראי שנשמר בקובץ
+        p = os.path.join(data_dir, "computer_id.txt")
+        try: seed = open(p, encoding="utf-8").read().strip()
+        except Exception: seed = ""
+        if not seed:
+            seed = secrets.token_hex(16)
+            try:
+                with open(p, "w", encoding="utf-8") as f: f.write(seed)
+            except Exception: pass
+    return f"{name}-{hashlib.sha256(seed.encode()).hexdigest()[:5].upper()}"
