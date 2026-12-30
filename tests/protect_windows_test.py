@@ -68,10 +68,11 @@ pw = "Pu1!" + os.urandom(4).hex(); r = sh(["net", "user", "pupil", pw, "/add"], 
 bat = os.path.join(os.environ["PUBLIC"], "pupil.bat"); PUP = os.path.join(os.environ["PUBLIC"], "pupil_guard.py")
 # במחשב שיש בו הגנה מלאה התלמיד לא צריך שומר משלו; בלעדיה השומר נוצר בלי הרשאת מנהל, גם כשהשם הראשי שייך למנהל
 shutil.copy(os.path.join(os.path.dirname(core.__file__), "icad_core.py"), os.environ["PUBLIC"]); shutil.copy(EXE, os.path.join(os.environ["PUBLIC"], "pupil_copy.exe"))
+time.sleep(10)      # הסוכן שעלה עכשיו מוחק את השם הישן ברקע
 sh(["schtasks", "/create", "/tn", "iCademiaWatchdog", "/tr", "wscript.exe //B old.vbs", "/sc", "minute", "/mo", "2", "/f"])
 open(PUP, "w").write("import os, sys\nsys.path.insert(0, os.environ['PUBLIC'])\nimport icad_core as c\ne = os.path.join(os.environ['PUBLIC'], 'pupil_copy.exe')\nos.environ.setdefault('LOCALAPPDATA', os.environ['PUBLIC'])\n"
                      "print('GUARD1', c.ensure_guard(e), c.is_admin())\nos.environ['ProgramFiles'] = 'C:\\\\nowhere'\nprint('GUARD2', c.ensure_guard(e), os.environ.get('USERNAME'), os.environ['LOCALAPPDATA'])\n")
-open(bat, "w").write(f'whoami /groups > "{out}"\nwhoami >> "{out}"\nschtasks /delete /tn iCademiaGuard /f >> "{out}" 2>&1 < nul\nschtasks /change /tn iCademiaGuard /disable >> "{out}" 2>&1 < nul\n'
+open(bat, "w").write(f'whoami /groups > "{out}"\nwhoami >> "{out}"\nschtasks /delete /tn iCademiaGuard /f >> "{out}" 2>&1 < nul\nschtasks /change /tn iCademiaGuard /disable >> "{out}" 2>&1 < nul\nschtasks /create /tn iCademiaGuard /tr calc.exe /sc minute /f >> "{out}" 2>&1 < nul\n'
                      f'"{sys.executable}" "{PUP}" >> "{out}" 2>&1\n'
                      f'del /f /q "{GUARD}\\*.*" >> "{out}" 2>&1\necho x> "{GUARD}\\guard.vbs"\necho done >> "{out}"\n')
 # משימה שרצה בתור התלמיד. הקבוצה נותנת רק את הזכות להריץ משימה כזאת, לא הרשאת מנהל
@@ -81,7 +82,7 @@ done = lambda: os.path.exists(out) and "done" in open(out, encoding="utf-8", err
 wait(done, 40)
 txt = open(out, encoding="utf-8", errors="ignore").read() if os.path.exists(out) else ""
 ck("(הניסיון של התלמיד באמת רץ)", "\\pupil" in txt and "done" in txt and "S-1-5-32-544" not in txt, (txt, r.stdout)); print(txt)
-x = task("iCademiaGuard"); ck("תלמיד לא יכול למחוק או לכבות את המשימה", x.returncode == 0 and "<Enabled>false" not in x.stdout, x.stdout)
+x = task("iCademiaGuard"); ck("תלמיד לא יכול למחוק או לכבות את המשימה", x.returncode == 0 and "<Enabled>false" not in x.stdout and "guard.vbs" in x.stdout and "calc.exe" not in x.stdout, x.stdout)
 ck("תלמיד לא יכול לפגוע בעותק המוגן", os.path.exists(os.path.join(GUARD, "StudentAgent.exe")) and "Win32_Process" in open(os.path.join(GUARD, "guard.vbs")).read())
 sh("schtasks /delete /tn pupil_try /f")
 
