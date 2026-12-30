@@ -821,7 +821,7 @@ c = f.GetParentFolderName(WScript.ScriptFullName) & "\StudentAgent.exe"
 b = s.ExpandEnvironmentStrings("%LOCALAPPDATA%") & "\iCademiaGuard"
 d = s.ExpandEnvironmentStrings("%PUBLIC%") & "\iCademiaAgent"
 t = d & "\StudentAgent.exe"
-keep = Array("student_name.txt", "name_locked.txt", "assigned_classes.json", "school_symbol.txt", "school_name.txt", "teacher_ip.txt")
+keep = Array("student_name.txt", "name_locked.txt", "assigned_classes.json", "school_symbol.txt", "school_name.txt", "teacher_ip.txt", "computer_id.txt")
 Set l = GetObject("winmgmts:\\.\root\cimv2").ExecQuery("select * from Win32_Process where Name='StudentAgent.exe'")
 If l.Count > 0 Then
   If Not f.FolderExists(b) Then f.CreateFolder b
