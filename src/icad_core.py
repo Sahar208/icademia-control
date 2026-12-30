@@ -809,10 +809,10 @@ Else
   Next
   If Not f.FileExists(t) Then f.CopyFile c, t, True
   Err.Clear
-  s.Run """" & t & """", 0, False
+  s.Run Chr(34) & t & Chr(34), 0, False
   If Err.Number <> 0 Then
     f.CopyFile c, t, True
-    s.Run """" & t & """", 0, False
+    s.Run Chr(34) & t & Chr(34), 0, False
   End If
 End If
 """
