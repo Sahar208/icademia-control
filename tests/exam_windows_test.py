@@ -73,8 +73,12 @@ def teacher(**c):
     n[0] += 1; G["handle_incoming"](json.dumps({**c, "cmd_id": f"t{n[0]}", "ts": time.time()}), "127.0.0.9")
 def tabs(): return [t for t in json.loads(g._http("/json/list")) if t["type"] == "page"]
 def ev(tid, js):
+    try: return ev1(tid, js)
+    except TimeoutError: print("no answer from the page in 10 s, asking again:", js[:80], flush=True); return ev1(tid, js)      # הדף הוחלף באמצע השאלה
+def ev1(tid, js):
     w = X._WS([t for t in tabs() if t["id"] == tid][0]["webSocketDebuggerUrl"])
     try:
+        w.sock.settimeout(10)                    # בלי זה דף שהוחלף באמצע תקע את כל הבדיקה עד סוף הזמן
         w.send({"id": 1, "method": "Runtime.evaluate", "params": {"expression": js}})
         while True:
             m = w.recv()
