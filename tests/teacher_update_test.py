@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """עדכון תוכנת המורה: התקנה בסגירה, ההודעה למורה, והפקודה "עדכן מורים עכשיו" מהאדמין.
 על Windows נבדקת גם החלפת קובץ אמיתי שרץ. רץ ב-exam-test.yml; שום דבר לא מותקן במחשב."""
-import os, shutil, subprocess, sys, tempfile, time, traceback
+import json, os, shutil, subprocess, sys, tempfile, time, traceback
 import tkinter as tk
 sys.stdout.reconfigure(encoding="utf-8")
 HERE = os.path.dirname(os.path.abspath(__file__)); SRC = os.path.join(HERE, "..", "src"); sys.path.insert(0, SRC)
@@ -83,24 +83,68 @@ try:
         n[0] += 1
         G["handle_admin_cmd"](dict({"command": "ADMIN_CMD", "id": f"u{n[0]}", "ts": core.cloud_time(), "ttl": 1800, "school_symbol": "123456", "role": "teachers",
             "action": "UPDATE", "scope": {"level": "computer", "values": values} if values else {"level": "school"}}, **k)); pump(.8)
-    G["UPDATE_COUNTDOWN"] = 60
-    admin(["OTHER-PC"]); ck("another teacher's computer: nothing", not shown(WINDOW) and not checks)
-    admin(school_symbol="999"); ck("another school: nothing", not shown(WINDOW) and not checks)
-    G["upd_state"]["later"] = "99.1"
-    admin(); ck("admin command: checks and warns first", shown(WINDOW) and checks == [{"fresh": True}] and not applied, (checks, applied)); shot("update_countdown")
-    press("לא עכשיו"); pump(1.2); ck("postponed: nothing installed, the message stays", not shown(WINDOW) and not applied and shown(BANNER))
+    clock = [time.mktime(time.localtime()[:3] + (10, 0, 0, 0, 0, -1))]                    # השעה בבדיקה: 10:00
+    G["core"].cloud_time = core.cloud_time = lambda: clock[0]
+    day = lambda h, m=0: time.mktime(time.localtime(clock[0])[:3] + (h, m, 0, 0, 0, -1))
+    S, due = G["upd_state"], G["update_due"]
+    def tick():                                                                          # כמו update_loop, פעם ב-20 שניות
+        if due(): G["show_update_countdown"]()
+        pump(.5)
+    G["UPDATE_COUNTDOWN"] = 60; S["staged_teacher"] = "99.1"
+    tick(); ck("morning: nothing happens by itself", not shown(WINDOW))
+    admin(["OTHER-PC"]); admin(school_symbol="999"); tick(); ck("another computer or school: nothing", not shown(WINDOW) and not checks)
+    S["later"] = "99.1"
+    admin(); tick(); ck("admin 'now': checks and warns first", shown(WINDOW) and checks == [{"fresh": True}] and not applied, (checks, applied)); shot("update_countdown")
+    press("לא עכשיו"); tick(); pump(1); ck("postponed to the end of the day, the message stays", not shown(WINDOW) and not applied and shown(BANNER) and S["at"] == ("99.1", day(16)), S["at"])
     for key in ("is_locked", "exam_mode"):
-        student[key] = True; admin(); ck(f"{key}: no countdown, only the message", not shown(WINDOW) and shown(BANNER)); student[key] = False
-    G["teacher_broadcasting"] = True; admin(); ck("broadcasting: no countdown", not shown(WINDOW)); G["teacher_broadcasting"] = False
-    G["UPDATE_COUNTDOWN"] = 2
-    admin(); student["is_locked"] = True; pump(3); ck("a lock during the countdown stops it", not shown(WINDOW) and not applied); student["is_locked"] = False
-    admin(); pump(3); ck("no answer: installs and opens again", applied == [("teacher_99.1.exe", True)], applied)
+        student[key] = True; admin(); tick(); ck(f"{key}: waits", not shown(WINDOW) and shown(BANNER) and due())
+        student[key] = False; tick(); ck(f"{key} ended: now it warns", shown(WINDOW)); press("לא עכשיו")
+    G["teacher_broadcasting"] = True; admin(); tick(); ck("broadcasting: waits", not shown(WINDOW)); G["teacher_broadcasting"] = False
+    admin(action="UPDATE_AT", at=day(14)); tick(); ck("admin 14:00: not at 10:00", not shown(WINDOW))
+    clock[0] = day(14, 1); ck("admin 14:00: due at 14:01", due())
+    S["staged_teacher"] = "99.2"; ck("a version that came later does not use that hour", not due()); S["staged_teacher"] = "99.1"
+    admin(action="UPDATE_AT", at=day(18)); clock[0] = day(17); ck("admin 18:00: not at 17:00", not due()); clock[0] = day(18, 1); ck("due at 18:01", due())
+    clock[0] += 14 * 3600; ck("next morning: not due", not due())
+    S["at"] = None; clock[0] = day(15, 59); ck("no request: not at 15:59", not due())
+    clock[0] = day(16, 1); tick(); ck("no request: warns after 16:00", shown(WINDOW))
+    press("לא עכשיו"); ck("postponed in the evening: an hour", not due() and S["at"][1] == clock[0] + 3600, S["at"])
+    G["UPDATE_COUNTDOWN"] = 2; S["at"] = None
+    tick(); student["is_locked"] = True; pump(3); ck("a lock during the countdown stops it", not shown(WINDOW) and not applied); student["is_locked"] = False
+    ck("and it comes back later", due())
+    G["CURRENT_CLASS"][0] = "ח2"
+    tick(); pump(3); ck("no answer: installs and opens again", applied == [("teacher_99.1.exe", True)], applied)
+    ck("saves where the teacher was", json.load(open(G["RESUME_FILE"], encoding="utf-8")).get("cls") == "ח2")
+    G["UPD"].may_apply = lambda *a: False; tick(); pump(3); ck("three failed tries: no more warnings", len(applied) == 1 and not due() and not shown(WINDOW), applied)
 
     applied.clear(); real = app.destroy; closed = []; app.destroy = lambda: closed.append(1)
     G["on_app_close"](); ck("closing installs, without opening again", applied == [("teacher_99.1.exe", False)], applied)
     os.remove(G["UPD"].path_for({"version": "99.1"}, "teacher")); applied.clear(); closed.clear()
     G["on_app_close"](); ck("closing with no update just closes", not applied and closed == [1], applied)
     ck("the X button is connected", "on_app_close" in str(app.protocol("WM_DELETE_WINDOW")), app.protocol("WM_DELETE_WINDOW"))
+    app.destroy = real
+
+    # פתיחה מחדש אחרי העדכון: נכנסת לבד, פעם אחת בלבד, לאותה כיתה
+    def boot(resume, teacher="ישראלה ישראלי"):
+        json.dump({"name": "בית ספר לדוגמה", "symbol": "123456", "teacher": teacher}, open(os.path.join(G["TDATA_DIR"], "last_school.json"), "w", encoding="utf-8"), ensure_ascii=False)
+        if resume is not None: json.dump(resume, open(G["RESUME_FILE"], "w", encoding="utf-8"), ensure_ascii=False)
+        code = """import sys, runpy, threading, json, os
+sys.path.insert(0, sys.argv[1])
+src = open(os.path.join(sys.argv[1], "teacher_app.py"), encoding="utf-8").read().rstrip()[:-len("app.mainloop()")]
+G = {"__name__": "teacher", "__file__": os.path.join(sys.argv[1], "teacher_app.py")}
+exec(compile(src, "teacher_app.py", "exec"), G)
+G["save_classes"] = lambda *a, **k: None
+G["classes_list"][:] = ["ח1", "ח2"]
+G["app"].after(2500, G["app"].quit); G["app"].mainloop()
+print("IN" if not G["login_f"].winfo_exists() else "LOGIN", G["CURRENT_CLASS"][0].encode("unicode_escape").decode(), os.path.exists(G["RESUME_FILE"]), flush=True)
+os._exit(0)"""
+        r = subprocess.run([sys.executable, "-X", "utf8", "-c", code, SRC], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=40)
+        return (r.stdout.strip().splitlines() or [r.stderr[-400:]])[-1]
+    het2 = "ח2".encode("unicode_escape").decode()
+    now = time.time()
+    for name, resume, want in (("after an update: straight to the same class", {"ts": now, "cls": "ח2"}, f"IN {het2} False"),
+                               ("a normal start asks to log in", None, "LOGIN  False"), ("an old file does not log in", {"ts": now - 3600, "cls": "ח2"}, "LOGIN  False")):
+        if resume and resume["ts"] == now: resume["ts"] = time.time()
+        got = boot(resume); ck(name, got == want, got)
 except Exception:
     traceback.print_exc(); ck("no exception", False, traceback.format_exc()[-500:]); shot("error")
 print("failed:", fails)
