@@ -706,13 +706,23 @@ def update_loop():
                 push_student_updates()
             st = UPD.best_staged("teacher")
             upd_state["staged_teacher"] = st[0] if st else None
+            if update_due(): app.after(0, show_update_countdown)
         except Exception: pass
         time.sleep(20)
+
+# נכתב רק כשהתוכנה הפתוחה מתעדכנת ונפתחת מחדש: המורה חוזר למסך הכיתה בלי להיכנס שוב. תקף 10 דקות ולפעם אחת
+RESUME_FILE = os.path.join(TDATA_DIR, "resume.json")
+RESUME_CLASS = [""]
 
 def apply_teacher_update_now():
     st = UPD.best_staged("teacher")
     if not st or T_TARGET_EXE is None: return False
-    if not UPD.may_apply(st[0]): return False
+    if not UPD.may_apply(st[0]):
+        upd_state["failed"] = st[0]; return False          # שלושה ניסיונות נכשלו: לא מציגים שוב ושוב אזהרה
+    try:
+        if SCHOOL_SYMBOL:
+            with open(RESUME_FILE, "w", encoding="utf-8") as f: json.dump({"ts": time.time(), "cls": CURRENT_CLASS[0]}, f, ensure_ascii=False)
+    except Exception: pass
     core.apply_update_and_exit(st[1], T_TARGET_EXE)
     return True
 
@@ -730,18 +740,30 @@ def on_app_close():
     except Exception: pass
     app.destroy()
 
+# עדכון שירד מותקן לבד בסוף היום, אחרי אזהרה של דקה. האדמין יכול לבקש "עכשיו" או שעה אחרת להיום.
+UPDATE_HOUR = 16
 UPDATE_COUNTDOWN = 60
 _upd_win = [None]
-def admin_update():
-    """"עדכן מורים עכשיו" מהאדמין: מוריד אם צריך, ואז אזהרה של דקה. באמצע שידור, נעילה או מבחן מוצגת רק ההודעה הרגילה."""
+
+def _day(t): return time.localtime(t)[:3]
+
+def end_of_day(now): return time.mktime(_day(now) + (UPDATE_HOUR, 0, 0, 0, 0, -1))
+
+def update_due():
+    """הגיע הזמן להתקין? השעה שנקבעה ("at") שייכת לגרסה אחת וליום אחד, כדי שעדכון חדש לא יותקן בבוקר בגלל בקשה מאתמול."""
+    ver, now = upd_state.get("staged_teacher"), core.cloud_time()
+    if not ver or T_TARGET_EXE is None or UPD.busy or upd_state.get("failed") == ver: return False
+    v, at = upd_state.get("at") or (None, 0)
+    return now >= (at if v == ver and _day(at) == _day(now) else end_of_day(now))
+
+def admin_update(at=None):
+    """עדכון מהאדמין: מוריד אם צריך, וקובע מתי להתקין (at=None: עכשיו). באמצע שידור, נעילה או מבחן מחכים שייגמרו."""
     for _ in range(60):
         if not UPD.busy: break
         time.sleep(10)
     check_updates(fresh=True)
     st = UPD.best_staged("teacher")
-    if st:
-        upd_state["staged_teacher"], upd_state["later"] = st[0], None
-        app.after(0, show_update_countdown)
+    if st: upd_state.update(staged_teacher=st[0], later=None, failed=None, at=(st[0], at or core.cloud_time()))
 
 def show_update_countdown():
     if _upd_win[0] or class_busy(): return
@@ -749,17 +771,21 @@ def show_update_countdown():
     tk.Label(w, text="התוכנה מתעדכנת", font=("Segoe UI", 14, "bold"), bg="#fff", fg="#0f172a").pack(padx=24, pady=(18, 6))
     lbl = tk.Label(w, font=("Segoe UI", 12), bg="#fff", fg="#1e293b", wraplength=420, justify="right"); lbl.pack(padx=24, pady=6)
     def close(): _upd_win[0] = None; w.destroy()
+    def later():
+        t = core.cloud_time(); e = end_of_day(t)
+        upd_state["at"] = (upd_state.get("staged_teacher"), e if t < e else t + 3600); close()
     def now(): close(); apply_teacher_update_now()
     def tick(n):
         if not w.winfo_exists(): return
         if class_busy(): return close()          # המורה התחיל בינתיים שידור, נעילה או מבחן
         if n <= 0: return now()
-        lbl.config(text=rtl(f"בעוד {n} שניות התוכנה תיסגר ותיפתח מחדש.\u200f\nאחר כך צריך להיכנס שוב.\u200f\n") + rtl("באמצע שיעור? לחץ 'לא עכשיו'.\u200f\nהעדכון יותקן כשתסגור את התוכנה.\u200f"))
+        t = core.cloud_time(); when = "בסוף היום" if t < end_of_day(t) else "בעוד שעה"
+        lbl.config(text=rtl(f"בעוד {n} שניות התוכנה תיסגר ותיפתח מחדש לבד.\u200f\n") + rtl(f"באמצע שיעור? לחץ 'לא עכשיו', והיא תתעדכן {when}.\u200f"))
         w.after(1000, tick, n - 1)
     bf = tk.Frame(w, bg="#fff"); bf.pack(pady=(6, 18))
     mkbtn(bf, "עדכן עכשיו", C["ok"], "white", now, padx=16, pady=5).pack(side=tk.RIGHT, padx=5)
-    mkbtn(bf, "לא עכשיו", "#e2e8f0", "#334155", close, padx=16, pady=5).pack(side=tk.RIGHT, padx=5)
-    w.protocol("WM_DELETE_WINDOW", close); tick(UPDATE_COUNTDOWN); w.lift()
+    mkbtn(bf, "לא עכשיו", "#e2e8f0", "#334155", later, padx=16, pady=5).pack(side=tk.RIGHT, padx=5)
+    w.protocol("WM_DELETE_WINDOW", later); tick(UPDATE_COUNTDOWN); w.lift()
 
 def serve_fetch_update(c_sock, req):
     """תלמיד מבקש חתיכה מקובץ העדכון שהורדנו. מחזיר JSON עם base64."""
@@ -1667,6 +1693,10 @@ def handle_admin_cmd(p):
             app.after(0, lambda: show_admin_msg(text))
         elif act == "UPDATE" and core.admin_match(scope, TEACHER_COMP, []):
             threading.Thread(target=admin_update, daemon=True).start()
+        elif act == "UPDATE_AT" and core.admin_match(scope, TEACHER_COMP, []):       # שם נפרד: הגרסה הקודמת מבינה UPDATE כ"עכשיו"
+            try: at = float(p.get("at"))
+            except Exception: return
+            threading.Thread(target=admin_update, args=(at,), daemon=True).start()
         return
     if role != "students": return
     lvl = scope.get("level")
@@ -2250,7 +2280,7 @@ def open_update_dialog():
         st = UPD.best_staged("teacher")
         t = f"גרסה מותקנת: {APP_VERSION}\nמקור עדכונים: {update_source() or '— לא הוגדר —'}\n"
         t += f"{upd_state.get('msg') or 'טרם נבדק'}\n"
-        if st: t += f"✅ גרסה {st[0]} הורדה ומאומתת – תותקן כשתסגור את התוכנה (או לחץ 'עדכן עכשיו')\n"
+        if st: t += f"✅ גרסה {st[0]} הורדה ומאומתת – תותקן לבד בסוף היום או כשתסגור את התוכנה (או לחץ 'עדכן עכשיו')\n"
         if man:
             n_old = sum(1 for i in active_students.values() if core.vtuple(i.get("version", "0")) < core.vtuple(man["version"]))
             t += f"תלמידים שגרסתם ישנה: {n_old} (מתעדכנים אוטומטית כשהמחשב פנוי – לא באמצע נעילה/מבחן/שידור)"
@@ -2410,7 +2440,7 @@ ep = tk.Entry(login_f, show="*", font=("Segoe UI", 13), justify="center", width=
 def build_dashboard():
     app.configure(bg=C["bg"])
     load_school_classes()
-    class_var = tk.StringVar(value=(classes_list[0] if classes_list else (sorted(school_class_names())[0] if school_class_names() else "")))
+    class_var = tk.StringVar(value=RESUME_CLASS[0] if RESUME_CLASS[0] in list(classes_list) + list(school_class_names()) else (classes_list[0] if classes_list else (sorted(school_class_names())[0] if school_class_names() else "")))
     CURRENT_CLASS[0] = class_var.get()
     class_var.trace_add("write", lambda *a: CURRENT_CLASS.__setitem__(0, class_var.get()))
     VIEW_ALL, VIEW_CLASS_FREE, VIEW_CLASS, VIEW_FREE = "🏫 כל המחשבים", "👥 הכיתה + לא משויכים", "🎯 רק תלמידי הכיתה", "❔ רק לא משויכים"
@@ -2442,9 +2472,13 @@ def build_dashboard():
 
     # הודעה למורה שיש עדכון, עם מה לעשות. "אחר כך" מסתיר אותה עד הפתיחה הבאה או עד גרסה חדשה יותר
     upd_banner = tk.Frame(alerts_holder, bg="#d1fae5", highlightbackground="#065f46", highlightthickness=1, padx=14, pady=4)
-    IconLabel(upd_banner, text="⬆️ יש עדכון לתוכנה. מה לעשות? לסגור את התוכנה ולפתוח שוב, או לסגור אותה בסוף היום.", bg="#d1fae5", fg="#065f46", font=("Segoe UI", 10, "bold")).pack(side=tk.RIGHT, padx=6)
+    IconLabel(upd_banner, text="⬆️ יש עדכון לתוכנה. הוא יותקן לבד בסוף היום. אפשר גם לעדכן עכשיו, זה לוקח פחות מדקה.", bg="#d1fae5", fg="#065f46", font=("Segoe UI", 10, "bold")).pack(side=tk.RIGHT, padx=6)
     def _upd_later(): upd_state["later"] = upd_state.get("staged_teacher"); upd_banner.pack_forget()
     mkbtn(upd_banner, "אחר כך", "#ffffff", "#065f46", _upd_later, padx=10, pady=2).pack(side=tk.LEFT, padx=3)
+    def _upd_now():
+        if messagebox.askyesno("עדכון", ("יש עכשיו נעילה, מבחן או שידור. " if class_busy() else "") + "התוכנה תיסגר ותיפתח מחדש לבד בגרסה החדשה. לעדכן עכשיו?", parent=app) and not apply_teacher_update_now():
+            messagebox.showinfo("עדכון", "העדכון לא הותקן. סגור את התוכנה ופתח אותה שוב.", parent=app)
+    mkbtn(upd_banner, "עדכן עכשיו", "#065f46", "white", _upd_now, padx=10, pady=2).pack(side=tk.LEFT, padx=3)
 
     floating_help_win = [None]
     floating_help_lbl = [None]
@@ -3820,9 +3854,9 @@ def build_dashboard():
         app.after(900, refresh)
     refresh()
 
-def do_login(e=None):
+def do_login(e=None, resume=False):
     global SCHOOL_NAME, SCHOOL_SYMBOL, TEACHER_NAME
-    if ep.get().strip() == "1234":
+    if resume or ep.get().strip() == "1234":
         TEACHER_NAME = " ".join(tn_e.get().split())[:60]
         if len(TEACHER_NAME.split()) < 2:
             messagebox.showinfo("שם מורה", "כתוב שם מלא (שם פרטי ושם משפחה). השם מוצג למנהל המערכת כדי לדעת איזה מורה משתמש בכל מחשב.", parent=app)
@@ -3864,4 +3898,13 @@ def do_login(e=None):
 
 ep.bind("<Return>", do_login)
 mkbtn(login_f, "כניסה", C["brand"], "white", do_login, font=("Segoe UI", 12, "bold"), padx=40, pady=7).pack(pady=(10, 22))
+def resume_login():
+    """אחרי עדכון של תוכנה פתוחה: ממשיכים מאותו בית ספר, מורה וכיתה."""
+    r = _load_json(RESUME_FILE, None)
+    if r is None: return
+    try: os.remove(RESUME_FILE)
+    except Exception: return            # בלי מחיקה זה היה נכנס לבד גם בפתיחה הבאה
+    if isinstance(r, dict) and 0 <= time.time() - float(r.get("ts") or 0) < 600 and sy_e.get().strip() and len(tn_e.get().split()) >= 2:
+        RESUME_CLASS[0] = str(r.get("cls") or ""); do_login(resume=True)
+app.after(200, resume_login)
 app.mainloop()
