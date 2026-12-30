@@ -786,6 +786,40 @@ def single_instance(name):
     except Exception:
         return True
 
+WATCHDOG_XML = """<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+<Triggers><TimeTrigger><Repetition><Interval>PT2M</Interval></Repetition><StartBoundary>2026-01-01T00:00:00</StartBoundary></TimeTrigger></Triggers>
+<Principals><Principal id="A"><UserId>%s</UserId><LogonType>InteractiveToken</LogonType></Principal></Principals>
+<Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+<StartWhenAvailable>true</StartWhenAvailable><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy></Settings>
+<Actions Context="A"><Exec><Command>wscript.exe</Command><Arguments>//B //Nologo "%s"</Arguments></Exec></Actions>
+</Task>"""
+
+def ensure_watchdog(vbs):
+    """משימה שמפעילה שוב את הסוכן אם נסגר. עובדת גם על סוללה: משימה רגילה של schtasks לא רצה במחשב נייד שלא מחובר לחשמל.
+    מחזיר את שם המשימה, "guard" כשההתקנה כבר שמה שומר משלה, או "" כשלא הצליח."""
+    if os.path.exists(os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "iCademiA", "guard.vbs")): return "guard"
+    from xml.sax.saxutils import escape
+    def st(*a): return subprocess.run(["schtasks"] + list(a), capture_output=True, stdin=subprocess.DEVNULL, creationflags=0x08000000)
+    def good(tn):
+        r = st("/query", "/tn", tn, "/xml")
+        return r.returncode == 0 and b"<DisallowStartIfOnBatteries>false" in r.stdout.replace(b"\0", b"")
+    user = os.environ.get("USERNAME", "")
+    # משימה שנוצרה בהתקנה (עם הרשאת מנהל) לא ניתנת לשינוי בלי הרשאה, ולכן יש גם שם שני, של המשתמש עצמו
+    names = ["iCademiaWatchdog", "iCademiaWatchdog_" + re.sub(r'[\\/:*?"<>|]', "_", user)]
+    for tn in names:
+        if good(tn): return tn
+    x = os.path.join(tempfile.gettempdir(), "icad_wd_%d.xml" % os.getpid())
+    try:
+        with open(x, "w", encoding="utf-16") as f:
+            f.write(WATCHDOG_XML % (escape(os.environ.get("USERDOMAIN", ".") + "\\" + user), escape(vbs)))
+        for tn in names:
+            if st("/create", "/tn", tn, "/xml", x, "/f").returncode == 0: return tn
+    finally:
+        try: os.remove(x)
+        except Exception: pass
+    return ""
+
 def _read_small(path):
     try:
         return open(path, "r", encoding="utf-8").read().strip()

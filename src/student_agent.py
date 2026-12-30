@@ -93,10 +93,7 @@ try:
                 'Set w = GetObject("winmgmts:\\\\.\\root\\cimv2")\r\n'
                 'Set l = w.ExecQuery("select * from Win32_Process where Name=\'StudentAgent.exe\'")\r\n'
                 'If l.Count = 0 Then CreateObject("WScript.Shell").Run """" & "' + TARGET_EXE + '" & """", 0, False\r\n')
-            _q = subprocess.run(["schtasks", "/query", "/tn", "iCademiaWatchdog"], capture_output=True, creationflags=0x08000000)
-            if _q.returncode != 0:
-                subprocess.run(["schtasks", "/create", "/tn", "iCademiaWatchdog", "/tr", 'wscript.exe //B //Nologo "' + _vbs + '"', "/sc", "minute", "/mo", "2", "/f"],
-                               capture_output=True, creationflags=0x08000000)
+            core.ensure_watchdog(_vbs)
         except Exception:
             pass
 except Exception:

@@ -85,7 +85,7 @@ jobs:
   # StudentAgent.exe בנוי ומותקן עם install_silent.bat: עונה גם בפורט של Veyon, ולא נוגע בו כש-Veyon מותקן
   link:
     runs-on: windows-latest
-    timeout-minutes: 12
+    timeout-minutes: 24
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -94,10 +94,14 @@ jobs:
       - run: python -m pip install --quiet pyinstaller pillow
       - run: pyinstaller --noconsole --onefile --clean --noupx --distpath ../pkg --name StudentAgent student_agent.py
         working-directory: src
-      - run: copy installers\install_silent.bat pkg\
+      - run: copy installers\*.bat pkg\
         shell: cmd
       - run: python tests/link_windows_test.py pkg
         timeout-minutes: 6
+      # הגנה מפני הסרה: מה שתלמיד סוגר, מוחק או משחית חוזר, והסרה עם קוד מסירה הכול
+      - run: python tests/protect_windows_test.py pkg
+        if: ${{ !cancelled() }}
+        timeout-minutes: 12
 
   # הערוץ המהיר בענן: הממסר האמיתי רץ מקומית, ושני לקוחות מתחברים אליו
   lane:

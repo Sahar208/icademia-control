@@ -102,6 +102,20 @@ jobs:
           cp ../installers/install_teacher.bat ../pkg/01_Teacher_Station/
           cp ../installers/install_silent.bat ../installers/uninstall.bat ../pkg/03_Student_Install/
 
+      - name: Private uninstall code (kept as it is until the UNINSTALL_CODE secret is added)
+        shell: python
+        env:
+          UNINSTALL_CODE: ${{ secrets.UNINSTALL_CODE }}
+        run: |
+          import hashlib, os, re
+          code, p = (os.environ.get("UNINSTALL_CODE") or "").strip(), "pkg/03_Student_Install/uninstall.bat"
+          s = open(p, encoding="utf-8", newline="").read()
+          if code:
+              s, n = re.subn(r"CODE_SHA=[0-9a-f]{64}", "CODE_SHA=" + hashlib.sha256(("iCademiA|" + code).encode()).hexdigest(), s)
+              open(p, "w", encoding="utf-8", newline="").write(s)
+              print("private code set" if n else "this version has no private code")      # going back (source_ref) to an older version
+          else: print("no UNINSTALL_CODE secret")
+
       - name: Code-sign executables (skipped automatically until a certificate secret is added - see README)
         shell: pwsh
         env:

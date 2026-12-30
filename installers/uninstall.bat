@@ -5,13 +5,21 @@ if %errorLevel% neq 0 (
     powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
     exit /b
 )
-set "PIN="
-for /f "usebackq delims=" %%A in (`powershell -NoProfile -Command "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.Interaction]::InputBox('Enter iCademiA uninstall code (0000):','iCademiA Control')"`) do set "PIN=%%A"
+rem SHA-256 of "iCademiA|<code>". The release build puts here the code from the UNINSTALL_CODE secret (without it: the old code).
+set "CODE_SHA=443bbf648f4b6a797add4733d1e906a3c64810c2d9c02053af8198bd4ad96d22"
+rem Optional: uninstall.bat <code>   (from an administrator window, no questions asked)
+set "PIN=%~1"
+if not defined PIN for /f "usebackq delims=" %%A in (`powershell -NoProfile -Command "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.Interaction]::InputBox('Enter iCademiA uninstall code:','iCademiA Control')"`) do set "PIN=%%A"
 if "%PIN%"=="" exit /b
-if not "%PIN%"=="0000" (
+powershell -NoProfile -Command "$h=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes('iCademiA|'+$env:PIN))).Replace('-',''); if($h -ne $env:CODE_SHA){exit 1}" >nul 2>&1
+if errorlevel 1 (
+    if not "%~1"=="" echo Wrong code!& exit /b 1
     powershell -NoProfile -Command "Add-Type -AssemblyName PresentationFramework; [void][System.Windows.MessageBox]::Show('Wrong code!','iCademiA Control')"
     exit /b
 )
+rem The guard first, so it cannot bring the agent back. Decoded script: see installers/README.md
+powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand JABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwBpAGwAZQBuAHQAbAB5AEMAbwBuAHQAaQBuAHUAZQAnAAoARwBlAHQALQBTAGMAaABlAGQAdQBsAGUAZABUAGEAcwBrACAAfAAgAFcAaABlAHIAZQAtAE8AYgBqAGUAYwB0ACAAewAgACQAXwAuAFQAYQBzAGsATgBhAG0AZQAgAC0AbQBhAHQAYwBoACAAJwBeAGkAQwBhAGQAZQBtAGkAYQAoAEcAdQBhAHIAZAB8AFcAYQB0AGMAaABkAG8AZwApACcAIAB9ACAAfAAgAFUAbgByAGUAZwBpAHMAdABlAHIALQBTAGMAaABlAGQAdQBsAGUAZABUAGEAcwBrACAALQBDAG8AbgBmAGkAcgBtADoAJABmAGEAbABzAGUACgBSAGUAbQBvAHYAZQAtAEkAdABlAG0AIAAoAEoAbwBpAG4ALQBQAGEAdABoACAAJABlAG4AdgA6AFAAcgBvAGcAcgBhAG0ARgBpAGwAZQBzACAAJwBpAEMAYQBkAGUAbQBpAEEAJwApACAALQBSAGUAYwB1AHIAcwBlACAALQBGAG8AcgBjAGUACgA= >nul 2>&1
+schtasks /delete /tn "iCademiaGuard" /f >nul 2>&1
 schtasks /delete /tn "iCademiaWatchdog" /f >nul 2>&1
 powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'icad_upd_' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" >nul 2>&1
 taskkill /f /im StudentAgent.exe >nul 2>&1
@@ -26,5 +34,6 @@ netsh advfirewall firewall delete rule name="iCademia_Student_TCP" >nul 2>&1
 netsh advfirewall firewall delete rule name="iCademia_Student_UDP" >nul 2>&1
 timeout /t 1 >nul
 rd /s /q "%PUBLIC%\iCademiaAgent" >nul 2>&1
+if not "%~1"=="" exit /b 0
 powershell -NoProfile -Command "Add-Type -AssemblyName PresentationFramework; [void][System.Windows.MessageBox]::Show('iCademiA was removed successfully.','iCademiA Control')"
 exit /b

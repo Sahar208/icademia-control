@@ -38,6 +38,55 @@ $keep = @('assigned_classes.json','student_name.txt','name_locked.txt','teacher_
 if(Test-Path $dir){ Get-ChildItem $dir -Force | Where-Object { $keep -notcontains $_.Name } | Remove-Item -Recurse -Force }
 ```
 
+## Guard against removal (install_silent.bat)
+
+The agent and its updates live in `%PUBLIC%\iCademiaAgent`, which every user can write to (the agent updates itself without administrator rights), so a student can delete it. The installer therefore also puts a copy of the exe and `guard.vbs` in `%ProgramFiles%\iCademiA` (read-only for students) and registers the task `iCademiaGuard`. It runs as the signed-in user, at sign-in and every 2 minutes, also on battery. If the agent is not running it is started, and if its file is missing or broken it is copied back first; the copy then updates itself as usual.
+
+Computers installed before this need the installer run once more: a normal update has no administrator rights to set it up. To remove everything, run `uninstall.bat` from the same package. An older `uninstall.bat` doesn't know the guard, and the agent comes back. Someone with administrator rights on the computer can always remove it.
+
+```powershell
+$ErrorActionPreference='Stop'
+try {
+$g = Join-Path $env:ProgramFiles 'iCademiA'
+New-Item -ItemType Directory -Force $g | Out-Null
+Copy-Item -Force (Join-Path $env:PUBLIC 'iCademiaAgent\StudentAgent.exe') $g
+@'
+On Error Resume Next
+Set f = CreateObject("Scripting.FileSystemObject")
+Set s = CreateObject("WScript.Shell")
+c = f.GetParentFolderName(WScript.ScriptFullName) & "\StudentAgent.exe"
+d = s.ExpandEnvironmentStrings("%PUBLIC%") & "\iCademiaAgent"
+t = d & "\StudentAgent.exe"
+Set l = GetObject("winmgmts:\\.\root\cimv2").ExecQuery("select * from Win32_Process where Name='StudentAgent.exe'")
+If l.Count = 0 Then
+  If Not f.FolderExists(d) Then f.CreateFolder d
+  If Not f.FileExists(t) Then f.CopyFile c, t, True
+  Err.Clear
+  s.Run """" & t & """", 0, False
+  If Err.Number <> 0 Then
+    f.CopyFile c, t, True
+    s.Run """" & t & """", 0, False
+  End If
+End If
+'@ | Set-Content -Encoding ASCII "$g\guard.vbs"
+$a = New-ScheduledTaskAction -Execute "$env:windir\System32\wscript.exe" -Argument ('//B //Nologo "' + $g + '\guard.vbs"')
+$t = (New-ScheduledTaskTrigger -AtLogOn), (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 2))
+$p = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Limited
+$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName iCademiaGuard -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null
+} catch { exit 1 }
+```
+
+## Remove the guard (uninstall.bat)
+
+```powershell
+$ErrorActionPreference='SilentlyContinue'
+Get-ScheduledTask | Where-Object { $_.TaskName -match '^iCademia(Guard|Watchdog)' } | Unregister-ScheduledTask -Confirm:$false
+Remove-Item (Join-Path $env:ProgramFiles 'iCademiA') -Recurse -Force
+```
+
+The uninstall code is checked against `CODE_SHA`. Set the repository secret `UNINSTALL_CODE` (8 characters or more) and the next release has that code; without it the code stays 0000.
+
 ## Teacher (install_teacher.bat)
 
 ```powershell
