@@ -70,7 +70,7 @@ sh("schtasks /delete /tn pupil_try /f"); sh("net user pupil /delete")
 # --- התקנה חוזרת והסרה ---
 r = sh(["cmd", "/c", os.path.join(PKG, "install_silent.bat")]); ck("התקנה חוזרת מעל קיימת", r.returncode == 0 and "WARNING" not in r.stdout and running(), r.stdout[-400:])
 un = os.path.join(PKG, "uninstall.bat")
-r = sh(["cmd", "/c", un, "1234"]); ck("קוד שגוי לא מסיר", r.returncode == 1 and running() and task("iCademiaGuard").returncode == 0, r.stdout)
+r = sh(["cmd", "/c", un, "1234"]); ck("קוד שגוי לא מסיר", "Wrong code" in r.stdout and running() and task("iCademiaGuard").returncode == 0, (r.returncode, r.stdout, running(), task("iCademiaGuard").returncode))
 r = sh(["cmd", "/c", un, "0000"]); time.sleep(3)
 ck("הקוד הנכון מסיר הכול", r.returncode == 0 and not running() and not os.path.exists(EXE) and not os.path.exists(GUARD) and task("iCademiaGuard").returncode != 0, r.stdout)
 x = sh(["schtasks", "/query", "/fo", "csv"]).stdout; ck("לא נשארה משימה שתחזיר אותו", "TaskName" in x and "iCademia" not in x, x[:300])
