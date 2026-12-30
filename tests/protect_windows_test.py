@@ -25,6 +25,13 @@ def wait(fn, t=60):
         time.sleep(1)
     return False
 def kill(): sh("taskkill /f /im StudentAgent.exe"); return wait(lambda: not running(), 15)
+def hurt(fn):
+    """סוגר ופוגע בקובץ. השעון של השומר יכול להפעיל את הסוכן בדיוק באמצע והקובץ נתפס, ואז מנסים שוב."""
+    for i in range(6):
+        kill(); time.sleep(1)
+        try: fn(); return
+        except OSError as e: print("retry", e, flush=True)
+    raise SystemExit("could not damage the file")
 def task(tn): return sh(["schtasks", "/query", "/tn", tn, "/xml"])
 def guard(): return sh(["schtasks", "/run", "/tn", "iCademiaGuard"])
 
@@ -51,10 +58,10 @@ ck("אין שומר כפול", task("iCademiaWatchdog").returncode != 0)
 open(os.path.join(DIR, "student_name.txt"), "w", encoding="utf-8").write("נועה"); guard()
 ck("השם נשמר בצד", wait(lambda: os.path.exists(os.path.join(LOCAL, "student_name.txt"))))
 kill(); guard(); ck("נסגר – חוזר", wait(running))
-kill(); time.sleep(2); shutil.rmtree(DIR, ignore_errors=True); ck("(התיקייה נמחקה)", not os.path.exists(EXE), os.listdir(DIR) if os.path.isdir(DIR) else "")
+hurt(lambda: shutil.rmtree(DIR)); ck("(התיקייה נמחקה)", not os.path.exists(EXE), os.listdir(DIR) if os.path.isdir(DIR) else "")
 guard(); ck("התיקייה נמחקה – חוזר", wait(running)); nm = os.path.join(DIR, "student_name.txt"); ck("עם השם של התלמיד", os.path.exists(nm) and open(nm, encoding="utf-8").read() == "נועה")
-kill(); time.sleep(2); open(EXE, "w").write("x"); guard(); ck("הקובץ הושחת – חוזר", wait(running))
-kill(); time.sleep(2); os.remove(EXE); ck("חוזר לבד לפי השעון, בלי שהפעלנו", wait(running, 150))
+hurt(lambda: open(EXE, "w").write("x")); guard(); ck("הקובץ הושחת – חוזר", wait(running))
+hurt(lambda: os.remove(EXE)); ck("חוזר לבד לפי השעון, בלי שהפעלנו", wait(running, 150))
 
 # --- משתמש רגיל, בלי הרשאת מנהל ---
 pw = "Pu1!" + os.urandom(4).hex(); r = sh(["net", "user", "pupil", pw, "/add"], 30); ck("(נוצר משתמש רגיל)", r.returncode == 0, r.stdout); out = os.path.join(os.environ["PUBLIC"], "pupil.txt")
