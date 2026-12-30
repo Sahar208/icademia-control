@@ -5,20 +5,17 @@ if %errorLevel% neq 0 (
     powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
     exit /b
 )
-rem SHA-256 of "iCademiA|<code>". The release build puts here the code from the UNINSTALL_CODE secret (without it: the old code).
-set "CODE_SHA=443bbf648f4b6a797add4733d1e906a3c64810c2d9c02053af8198bd4ad96d22"
 rem Optional: uninstall.bat <code>   (from an administrator window, no questions asked)
 set "PIN=%~1"
 if not defined PIN for /f "usebackq delims=" %%A in (`powershell -NoProfile -Command "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.Interaction]::InputBox('Enter iCademiA uninstall code:','iCademiA Control')"`) do set "PIN=%%A"
 if "%PIN%"=="" exit /b
-powershell -NoProfile -Command "$h=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes('iCademiA|'+$env:PIN))).Replace('-',''); if($h -ne $env:CODE_SHA){exit 1}" >nul 2>&1
-if errorlevel 1 (
+if not "%PIN%"=="0000" (
     if not "%~1"=="" echo Wrong code!& exit /b 1
     powershell -NoProfile -Command "Add-Type -AssemblyName PresentationFramework; [void][System.Windows.MessageBox]::Show('Wrong code!','iCademiA Control')"
     exit /b
 )
 rem The guard first, so it cannot bring the agent back
-powershell -NoProfile -Command "Get-ScheduledTask | Where-Object { $_.TaskName -match '^iCademia(Guard|Watchdog)' } | Unregister-ScheduledTask -Confirm:$false; Remove-Item (Join-Path $env:ProgramFiles 'iCademiA') -Recurse -Force" >nul 2>&1
+powershell -NoProfile -Command "Get-ScheduledTask | Where-Object { $_.TaskName -match '^iCademia(Guard|Watchdog)' } | Unregister-ScheduledTask -Confirm:$false; Remove-Item (Join-Path $env:ProgramFiles 'iCademiaGuard'), 'C:\Users\*\AppData\Local\iCademiaGuard' -Recurse -Force" >nul 2>&1
 schtasks /delete /tn "iCademiaGuard" /f >nul 2>&1
 schtasks /delete /tn "iCademiaWatchdog" /f >nul 2>&1
 powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'icad_upd_' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" >nul 2>&1

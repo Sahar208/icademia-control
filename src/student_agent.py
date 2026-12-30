@@ -86,16 +86,8 @@ try:
         _k = winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run")
         winreg.SetValueEx(_k, "iCademiaStudentAgent", 0, winreg.REG_SZ, '"' + TARGET_EXE + '"')
         winreg.CloseKey(_k)
-        # שומר-ראש: אם הסוכן נסגר (למשל ע"י תלמיד במנהל המשימות) – חוזר תוך ~2 דקות. בדיקה זולה ב-WMI, בלי חלון.
-        try:
-            _vbs = os.path.join(DATA_DIR, "watchdog.vbs")
-            open(_vbs, "w", encoding="utf-8").write(
-                'Set w = GetObject("winmgmts:\\\\.\\root\\cimv2")\r\n'
-                'Set l = w.ExecQuery("select * from Win32_Process where Name=\'StudentAgent.exe\'")\r\n'
-                'If l.Count = 0 Then CreateObject("WScript.Shell").Run """" & "' + TARGET_EXE + '" & """", 0, False\r\n')
-            core.ensure_watchdog(_vbs)
-        except Exception:
-            pass
+        # שומר: אם תלמיד סוגר, מוחק או מקלקל את התוכנה – היא חוזרת תוך ~2 דקות. ברקע, כדי לא לעכב את ההפעלה.
+        threading.Thread(target=core.ensure_guard, args=(TARGET_EXE,), daemon=True).start()
 except Exception:
     pass
 

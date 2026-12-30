@@ -786,39 +786,89 @@ def single_instance(name):
     except Exception:
         return True
 
-WATCHDOG_XML = """<?xml version="1.0" encoding="UTF-16"?>
+# השומר: עותק של התוכנה מחוץ לתיקייה שלה, ומשימה של Windows שרצה כל 2 דקות בתור המשתמש המחובר (גם על סוללה).
+# כשהתוכנה פועלת הוא שומר את השם והכיתה; כשהיא לא פועלת הוא מחזיר מה שנמחק ומפעיל אותה.
+GUARD_VBS = r"""On Error Resume Next
+Set f = CreateObject("Scripting.FileSystemObject")
+Set s = CreateObject("WScript.Shell")
+c = f.GetParentFolderName(WScript.ScriptFullName) & "\StudentAgent.exe"
+b = s.ExpandEnvironmentStrings("%LOCALAPPDATA%") & "\iCademiaGuard"
+d = s.ExpandEnvironmentStrings("%PUBLIC%") & "\iCademiaAgent"
+t = d & "\StudentAgent.exe"
+keep = Array("student_name.txt", "name_locked.txt", "assigned_classes.json", "school_symbol.txt", "school_name.txt", "teacher_ip.txt")
+Set l = GetObject("winmgmts:\\.\root\cimv2").ExecQuery("select * from Win32_Process where Name='StudentAgent.exe'")
+If l.Count > 0 Then
+  If Not f.FolderExists(b) Then f.CreateFolder b
+  For Each n In keep
+    If f.FileExists(d & "\" & n) Then f.CopyFile d & "\" & n, b & "\" & n, True
+  Next
+Else
+  If Not f.FolderExists(d) Then f.CreateFolder d
+  For Each n In keep
+    If f.FileExists(b & "\" & n) And Not f.FileExists(d & "\" & n) Then f.CopyFile b & "\" & n, d & "\" & n
+  Next
+  If Not f.FileExists(t) Then f.CopyFile c, t, True
+  Err.Clear
+  s.Run """" & t & """", 0, False
+  If Err.Number <> 0 Then
+    f.CopyFile c, t, True
+    s.Run """" & t & """", 0, False
+  End If
+End If
+"""
+GUARD_XML = """<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-<Triggers><TimeTrigger><Repetition><Interval>PT2M</Interval></Repetition><StartBoundary>2026-01-01T00:00:00</StartBoundary></TimeTrigger></Triggers>
-<Principals><Principal id="A"><UserId>%s</UserId><LogonType>InteractiveToken</LogonType></Principal></Principals>
+<Triggers><TimeTrigger><Repetition><Interval>PT2M</Interval></Repetition><StartBoundary>2026-01-01T00:00:00</StartBoundary></TimeTrigger>%s</Triggers>
+<Principals><Principal id="A">%s</Principal></Principals>
 <Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
 <StartWhenAvailable>true</StartWhenAvailable><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy></Settings>
 <Actions Context="A"><Exec><Command>wscript.exe</Command><Arguments>//B //Nologo "%s"</Arguments></Exec></Actions>
 </Task>"""
 
-def ensure_watchdog(vbs):
-    """משימה שמפעילה שוב את הסוכן אם נסגר. עובדת גם על סוללה: משימה רגילה של schtasks לא רצה במחשב נייד שלא מחובר לחשמל.
-    מחזיר את שם המשימה, "guard" כשההתקנה כבר שמה שומר משלה, או "" כשלא הצליח."""
-    if os.path.exists(os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "iCademiA", "guard.vbs")): return "guard"
-    from xml.sax.saxutils import escape
-    def st(*a): return subprocess.run(["schtasks"] + list(a), capture_output=True, stdin=subprocess.DEVNULL, creationflags=0x08000000)
-    def good(tn):
-        r = st("/query", "/tn", tn, "/xml")
-        return r.returncode == 0 and b"<DisallowStartIfOnBatteries>false" in r.stdout.replace(b"\0", b"")
-    user = os.environ.get("USERNAME", "")
-    # משימה שנוצרה בהתקנה (עם הרשאת מנהל) לא ניתנת לשינוי בלי הרשאה, ולכן יש גם שם שני, של המשתמש עצמו
-    names = ["iCademiaWatchdog", "iCademiaWatchdog_" + re.sub(r'[\\/:*?"<>|]', "_", user)]
-    for tn in names:
-        if good(tn): return tn
-    x = os.path.join(tempfile.gettempdir(), "icad_wd_%d.xml" % os.getpid())
+def is_admin():
     try:
-        with open(x, "w", encoding="utf-16") as f:
-            f.write(WATCHDOG_XML % (escape(os.environ.get("USERDOMAIN", ".") + "\\" + user), escape(vbs)))
-        for tn in names:
-            if st("/create", "/tn", tn, "/xml", x, "/f").returncode == 0: return tn
-    finally:
-        try: os.remove(x)
-        except Exception: pass
-    return ""
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception: return False
+
+def ensure_guard(exe, admin=None):
+    """מקים את השומר, או משאיר אותו כמו שהוא כשהוא תקין. מחזיר "full" / "user" / "" (לא הצליח).
+    עם הרשאת מנהל (מיד אחרי ההתקנה) – ב-Program Files, ותלמיד לא יכול לבטל אותו. בלי הרשאה – אצל המשתמש עצמו."""
+    try:
+        full = os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "iCademiaGuard")
+        if admin is None: admin = is_admin()
+        if not admin and os.path.exists(os.path.join(full, "guard.vbs")): return "full"
+        import filecmp, shutil
+        from xml.sax.saxutils import escape
+        def st(*a): return subprocess.run(["schtasks"] + list(a), capture_output=True, stdin=subprocess.DEVNULL, creationflags=0x08000000)
+        user = os.environ.get("USERNAME", "")
+        # משימה שנוצרה פעם עם הרשאת מנהל לא ניתנת לשינוי בלי הרשאה, ולכן יש גם שם שני, של המשתמש עצמו
+        own = ["iCademiaWatchdog", "iCademiaWatchdog_" + re.sub(r'[\\/:*?"<>|]', "_", user)]
+        d, names = (full, ["iCademiaGuard"]) if admin else (os.path.join(os.environ["LOCALAPPDATA"], "iCademiaGuard"), own)
+        os.makedirs(d, exist_ok=True)
+        copy, vbs = os.path.join(d, "StudentAgent.exe"), os.path.join(d, "guard.vbs")
+        if not (os.path.exists(copy) and filecmp.cmp(exe, copy)):       # משווה גודל ותאריך; קורא את הקובץ רק אם הם שונים
+            shutil.copy2(exe, copy + ".new"); os.replace(copy + ".new", copy)
+        def good(tn):
+            r = st("/query", "/tn", tn, "/xml"); x = r.stdout.replace(b"\0", b"")
+            return r.returncode == 0 and b"<DisallowStartIfOnBatteries>false" in x and b"guard.vbs" in x
+        if not any(good(tn) for tn in names):
+            if admin: who, logon = "<GroupId>S-1-5-32-545</GroupId>", "<LogonTrigger/>"
+            else: who, logon = "<UserId>%s</UserId><LogonType>InteractiveToken</LogonType>" % escape(os.environ.get("USERDOMAIN", ".") + "\\" + user), ""
+            x = os.path.join(tempfile.gettempdir(), "icad_guard_%d.xml" % os.getpid())
+            try:
+                with open(x, "w", encoding="utf-16") as f: f.write(GUARD_XML % (logon, who, escape(vbs)))
+                if not any(st("/create", "/tn", tn, "/xml", x, "/f").returncode == 0 for tn in names): return ""
+            finally:
+                try: os.remove(x)
+                except Exception: pass
+        if _read_small(vbs) != GUARD_VBS.strip():
+            with open(vbs, "w", encoding="ascii", newline="\r\n") as f: f.write(GUARD_VBS)
+        if admin:
+            for tn in own: st("/delete", "/tn", tn, "/f")
+        return "full" if admin else "user"
+    except Exception:
+        return ""
 
 def _read_small(path):
     try:

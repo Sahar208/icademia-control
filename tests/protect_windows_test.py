@@ -7,7 +7,7 @@ sys.stdout.reconfigure(encoding="utf-8")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 import icad_core as core
 PKG = os.path.abspath(sys.argv[1]); DIR = os.path.join(os.environ["PUBLIC"], "iCademiaAgent"); EXE = os.path.join(DIR, "StudentAgent.exe")
-GUARD = os.path.join(os.environ["ProgramFiles"], "iCademiA"); BAT_OK = "<DisallowStartIfOnBatteries>false"
+GUARD = os.path.join(os.environ["ProgramFiles"], "iCademiaGuard"); LOCAL = os.path.join(os.environ["LOCALAPPDATA"], "iCademiaGuard"); BAT_OK = "<DisallowStartIfOnBatteries>false"
 fails = []
 
 def ck(name, ok, extra=""):
@@ -32,29 +32,40 @@ def guard(): return sh(["schtasks", "/run", "/tn", "iCademiaGuard"])
 vbs = os.path.join(tempfile.mkdtemp(), "watchdog.vbs"); open(vbs, "w").write("' test\r\n")
 sh(["schtasks", "/create", "/tn", "iCademiaWatchdog", "/tr", 'wscript.exe //B //Nologo "' + vbs + '"', "/sc", "minute", "/mo", "2", "/f"])
 x = task("iCademiaWatchdog"); ck("השומר הישן לא רץ על סוללה", x.returncode == 0 and BAT_OK not in x.stdout, x.stdout)
-tn = core.ensure_watchdog(vbs); x = task(tn or "none")
-ck("השומר המתוקן רץ גם על סוללה", tn and BAT_OK in x.stdout and "PT2M" in x.stdout, (tn, x.stdout))
-ck("בהפעלה הבאה אין מה לתקן", core.ensure_watchdog(vbs) == tn)
+exe0 = os.path.join(PKG, "StudentAgent.exe")
+ck("העדכון יוצר שומר בלי הרשאת מנהל", core.ensure_guard(exe0, admin=False) == "user"); x = task("iCademiaWatchdog")
+ck("והוא רץ גם על סוללה", BAT_OK in x.stdout and "PT2M" in x.stdout and "guard.vbs" in x.stdout, x.stdout)
+sh(["schtasks", "/run", "/tn", "iCademiaWatchdog"]); ck("מחשב מעודכן: התיקייה נמחקה – חוזר", wait(lambda: running() and os.path.exists(EXE)))
+ck("עדכון עם הרשאת מנהל: ההגנה המלאה נוצרת לבד", wait(lambda: os.path.exists(os.path.join(GUARD, "guard.vbs"))) and task("iCademiaGuard").returncode == 0)
+kill()
 
 # --- התקנה ---
 r = sh(["cmd", "/c", os.path.join(PKG, "install_silent.bat")])
 ck("ההתקנה הסתיימה בלי אזהרה", r.returncode == 0 and "WARNING" not in r.stdout, r.stdout[-400:])
-x = task("iCademiaGuard"); ck("משימת ההגנה קיימת ורצה גם על סוללה", BAT_OK in x.stdout and "S-1-5-32-545" in x.stdout, x.stdout)
-ck("יש עותק מוגן", os.path.exists(os.path.join(GUARD, "StudentAgent.exe")))
+x = wait(lambda: task("iCademiaGuard").returncode == 0) and task("iCademiaGuard") or task("iCademiaGuard"); ck("משימת ההגנה קיימת ורצה גם על סוללה", BAT_OK in x.stdout and "S-1-5-32-545" in x.stdout, x.stdout)
+ck("יש עותק מוגן", wait(lambda: task("iCademiaGuard").returncode == 0) and os.path.exists(os.path.join(GUARD, "StudentAgent.exe")))
 ck("הסוכן פועל", wait(running)); time.sleep(8)
 ck("אין שומר כפול", task("iCademiaWatchdog").returncode != 0)
 
 # --- מה שתלמיד יכול לנסות ---
+open(os.path.join(DIR, "student_name.txt"), "w", encoding="utf-8").write("נועה"); guard()
+ck("השם נשמר בצד", wait(lambda: os.path.exists(os.path.join(LOCAL, "student_name.txt"))))
 kill(); guard(); ck("נסגר – חוזר", wait(running))
 kill(); time.sleep(2); shutil.rmtree(DIR, ignore_errors=True); ck("(התיקייה נמחקה)", not os.path.exists(EXE), os.listdir(DIR) if os.path.isdir(DIR) else "")
-guard(); ck("התיקייה נמחקה – חוזר", wait(running))
+guard(); ck("התיקייה נמחקה – חוזר", wait(running)); nm = os.path.join(DIR, "student_name.txt"); ck("עם השם של התלמיד", os.path.exists(nm) and open(nm, encoding="utf-8").read() == "נועה")
 kill(); time.sleep(2); open(EXE, "w").write("x"); guard(); ck("הקובץ הושחת – חוזר", wait(running))
 kill(); time.sleep(2); os.remove(EXE); ck("חוזר לבד לפי השעון, בלי שהפעלנו", wait(running, 150))
 
 # --- משתמש רגיל, בלי הרשאת מנהל ---
 pw = "Pu1!" + os.urandom(4).hex(); r = sh(["net", "user", "pupil", pw, "/add"], 30); ck("(נוצר משתמש רגיל)", r.returncode == 0, r.stdout); out = os.path.join(os.environ["PUBLIC"], "pupil.txt")
-bat = os.path.join(os.environ["PUBLIC"], "pupil.bat")
+bat = os.path.join(os.environ["PUBLIC"], "pupil.bat"); PUP = os.path.join(os.environ["PUBLIC"], "pupil_guard.py")
+# במחשב שיש בו הגנה מלאה התלמיד לא צריך שומר משלו; בלעדיה השומר נוצר בלי הרשאת מנהל, גם כשהשם הראשי שייך למנהל
+shutil.copy(os.path.join(os.path.dirname(core.__file__), "icad_core.py"), os.environ["PUBLIC"]); shutil.copy(EXE, os.path.join(os.environ["PUBLIC"], "pupil_copy.exe"))
+sh(["schtasks", "/create", "/tn", "iCademiaWatchdog", "/tr", "wscript.exe //B old.vbs", "/sc", "minute", "/mo", "2", "/f"])
+open(PUP, "w").write("import os, sys\nsys.path.insert(0, os.environ['PUBLIC'])\nimport icad_core as c\ne = os.path.join(os.environ['PUBLIC'], 'pupil_copy.exe')\nos.environ.setdefault('LOCALAPPDATA', os.environ['PUBLIC'])\n"
+                     "print('GUARD1', c.ensure_guard(e), c.is_admin())\nos.environ['ProgramFiles'] = 'C:\\\\nowhere'\nprint('GUARD2', c.ensure_guard(e))\n")
 open(bat, "w").write(f'whoami /groups > "{out}"\nwhoami >> "{out}"\nschtasks /delete /tn iCademiaGuard /f >> "{out}" 2>&1 < nul\nschtasks /change /tn iCademiaGuard /disable >> "{out}" 2>&1 < nul\n'
+                     f'"{sys.executable}" "{PUP}" >> "{out}" 2>&1\n'
                      f'del /f /q "{GUARD}\\*.*" >> "{out}" 2>&1\necho x> "{GUARD}\\guard.vbs"\necho done >> "{out}"\n')
 # משימה שרצה בתור התלמיד. הקבוצה נותנת רק את הזכות להריץ משימה כזאת, לא הרשאת מנהל
 sh(["net", "localgroup", "Performance Log Users", "pupil", "/add"], 30)
@@ -65,13 +76,17 @@ txt = open(out, encoding="utf-8", errors="ignore").read() if os.path.exists(out)
 ck("(הניסיון של התלמיד באמת רץ)", "\\pupil" in txt and "done" in txt and "S-1-5-32-544" not in txt, (txt, r.stdout)); print(txt)
 x = task("iCademiaGuard"); ck("תלמיד לא יכול למחוק או לכבות את המשימה", x.returncode == 0 and "<Enabled>false" not in x.stdout, x.stdout)
 ck("תלמיד לא יכול לפגוע בעותק המוגן", os.path.exists(os.path.join(GUARD, "StudentAgent.exe")) and "Win32_Process" in open(os.path.join(GUARD, "guard.vbs")).read())
-sh("schtasks /delete /tn pupil_try /f"); sh("net user pupil /delete")
+sh("schtasks /delete /tn pupil_try /f")
+
+ck("יש הגנה מלאה: אין צורך בעוד אחת", "GUARD1 full False" in txt, txt)
+ck("תלמיד בלי הרשאת מנהל: השומר נוצר", "GUARD2 user" in txt and task("iCademiaWatchdog_pupil").returncode == 0, txt)
 
 # --- התקנה חוזרת והסרה ---
-r = sh(["cmd", "/c", os.path.join(PKG, "install_silent.bat")]); ck("התקנה חוזרת מעל קיימת", r.returncode == 0 and "WARNING" not in r.stdout and running(), r.stdout[-400:])
+r = sh(["cmd", "/c", os.path.join(PKG, "install_silent.bat")]); ck("התקנה חוזרת מעל קיימת", r.returncode == 0 and "WARNING" not in r.stdout and running() and wait(lambda: task("iCademiaGuard").returncode == 0), r.stdout[-400:])
 un = os.path.join(PKG, "uninstall.bat")
 r = sh(["cmd", "/c", un, "1234"]); ck("קוד שגוי לא מסיר", "Wrong code" in r.stdout and running() and task("iCademiaGuard").returncode == 0, (r.returncode, r.stdout, running(), task("iCademiaGuard").returncode))
 r = sh(["cmd", "/c", un, "0000"]); time.sleep(3)
-ck("הקוד הנכון מסיר הכול", r.returncode == 0 and not running() and not os.path.exists(EXE) and not os.path.exists(GUARD) and task("iCademiaGuard").returncode != 0, r.stdout)
+ck("הקוד הנכון מסיר הכול", r.returncode == 0 and not running() and not os.path.exists(EXE) and not os.path.exists(GUARD) and not os.path.exists(LOCAL) and task("iCademiaGuard").returncode != 0, r.stdout)
 x = sh(["schtasks", "/query", "/fo", "csv"]).stdout; ck("לא נשארה משימה שתחזיר אותו", "TaskName" in x and "iCademia" not in x, x[:300])
+sh("net user pupil /delete")
 print("FAILED" if fails else "ALL OK", fails, flush=True); sys.exit(1 if fails else 0)
