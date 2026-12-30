@@ -2,7 +2,7 @@
 """ההגנה מפני הסרה על Windows אמיתי: StudentAgent.exe בנוי, מותקן עם install_silent.bat ומוסר עם uninstall.bat.
 רץ ב-GitHub Actions (exam-test.yml). לא להריץ על מחשב עבודה: מתקין ומסיר את הסוכן ויוצר משתמש.
 שימוש: protect_windows_test.py <תיקייה עם StudentAgent.exe, install_silent.bat ו-uninstall.bat>"""
-import os, shutil, subprocess, sys, tempfile, time
+import os, re, shutil, subprocess, sys, tempfile, time
 sys.stdout.reconfigure(encoding="utf-8")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 import icad_core as core
@@ -70,7 +70,7 @@ bat = os.path.join(os.environ["PUBLIC"], "pupil.bat"); PUP = os.path.join(os.env
 shutil.copy(os.path.join(os.path.dirname(core.__file__), "icad_core.py"), os.environ["PUBLIC"]); shutil.copy(EXE, os.path.join(os.environ["PUBLIC"], "pupil_copy.exe"))
 sh(["schtasks", "/create", "/tn", "iCademiaWatchdog", "/tr", "wscript.exe //B old.vbs", "/sc", "minute", "/mo", "2", "/f"])
 open(PUP, "w").write("import os, sys\nsys.path.insert(0, os.environ['PUBLIC'])\nimport icad_core as c\ne = os.path.join(os.environ['PUBLIC'], 'pupil_copy.exe')\nos.environ.setdefault('LOCALAPPDATA', os.environ['PUBLIC'])\n"
-                     "print('GUARD1', c.ensure_guard(e), c.is_admin())\nos.environ['ProgramFiles'] = 'C:\\\\nowhere'\nprint('GUARD2', c.ensure_guard(e))\n")
+                     "print('GUARD1', c.ensure_guard(e), c.is_admin())\nos.environ['ProgramFiles'] = 'C:\\\\nowhere'\nprint('GUARD2', c.ensure_guard(e), os.environ.get('USERNAME'), os.environ['LOCALAPPDATA'])\n")
 open(bat, "w").write(f'whoami /groups > "{out}"\nwhoami >> "{out}"\nschtasks /delete /tn iCademiaGuard /f >> "{out}" 2>&1 < nul\nschtasks /change /tn iCademiaGuard /disable >> "{out}" 2>&1 < nul\n'
                      f'"{sys.executable}" "{PUP}" >> "{out}" 2>&1\n'
                      f'del /f /q "{GUARD}\\*.*" >> "{out}" 2>&1\necho x> "{GUARD}\\guard.vbs"\necho done >> "{out}"\n')
@@ -86,7 +86,9 @@ ck("תלמיד לא יכול לפגוע בעותק המוגן", os.path.exists(o
 sh("schtasks /delete /tn pupil_try /f")
 
 ck("יש הגנה מלאה: אין צורך בעוד אחת", "GUARD1 full False" in txt, txt)
-ck("תלמיד בלי הרשאת מנהל: השומר נוצר", "GUARD2 user" in txt and task("iCademiaWatchdog_pupil").returncode == 0, txt)
+print(txt[txt.find("GUARD1"):], flush=True); mine = {}
+for tn in re.findall(r'"\\(iCademiaWatchdog[^"]*)"', sh(["schtasks", "/query", "/fo", "csv"]).stdout): mine[tn] = " ".join(re.findall(r"<(?:Author|UserId|Arguments|Command|DisallowStartIfOnBatteries)>[^<]*", task(tn).stdout))
+print("tasks", mine, flush=True); ck("תלמיד בלי הרשאת מנהל: השומר נוצר", "GUARD2 user" in txt and any("guard.vbs" in x and BAT_OK in x and "pupil" in x for x in mine.values()), mine)
 
 # --- התקנה חוזרת והסרה ---
 r = sh(["cmd", "/c", os.path.join(PKG, "install_silent.bat")]); ck("התקנה חוזרת מעל קיימת", r.returncode == 0 and "WARNING" not in r.stdout and running() and wait(lambda: task("iCademiaGuard").returncode == 0), r.stdout[-400:])
