@@ -24,14 +24,7 @@ def rules():
     ck("home on 192.168.1 like the school", not P("192.168.1.7", "h", "192.168.1.5", "s"))
     ck("home, unknown exit", not P("192.168.1.7", "", "192.168.1.5", "") and not P("10.0.0.8", "", "10.0.0.5", "") and not P("10.100.102.4", "h", "10.100.102.9", ""))
     ck("phone hotspot, even with the same id", not P("172.20.10.4", "a", "10.57.1.1", "a"))
-    s = N.SchoolNets(); own = {"10.57"}; w = lambda c, ip, m="", t="": s.where(c, ip, own, m, t)
-    s.note("A", "10.57.136.5", True)
-    ck("board: at school", w("A", "10.57.137.9") == "" and w("A", "10.27.13.4", "s", "s") == "" and w("A", "127.0.0.1") == "")
-    ck("board: phone / moved / home", (w("A", "172.20.10.4"), w("A", "10.185.124.2"), w("B", "192.168.1.137"), w("B", "10.0.0.8")) == ("phone", "other", "home", "home"))
-    for c in "CDE": s.note(c, "192.168.1.%d" % ord(c), False)
-    ck("three homes on 192.168.1 are not a school", w("C", "192.168.1.67") == "home")
-    s2 = N.SchoolNets()
-    ck("school on 192.168: home with the same range is told apart by the exit", s2.where("Z", "192.168.1.9", {"192.168.1"}, "s", "h") == "home" and s2.where("Z", "192.168.1.9", {"192.168.1"}, "s", "s") == "")
+    ck("home ranges and phones never identify a school", not any(N.org_family(x) for x in ("192.168.1.7", "10.0.0.8", "10.100.102.4", "172.20.10.4", "", "127.0.0.1")))
 
 def student():
     G = load("student_agent.py", "root.mainloop()"); q = G["cmd_queue"]; n = [0]
@@ -54,43 +47,45 @@ def student():
     goto("10.27.13.9", "s"); ck("other school range, same exit: controls", "LOCK" in send("LOCK", net="s"))
     goto("192.168.1.137", "h"); ck("a teacher on the local network always controls", "LOCK" in send("LOCK", ip="192.168.1.5"))
     send("RESTART", ip="192.168.1.5"); time.sleep(.2); ck("restart reaches Windows once", ran == ["/r"], ran)
-    # נעילה מבית הספר: מה משחרר אותה ומה לא. השעה והנתב מדומים, כל השאר אמיתי
-    real_clock, real_mac = G["core"].cloud_time, N.gateway_mac
-    DAY, NIGHT = (time.mktime((2026, 12, 28, h, 0, 0, 0, 0, -1)) for h in (10, 21))
-    def at(t, mac=""): G["core"].cloud_time = lambda: t; N.gateway_mac = lambda: mac
-    def left(minutes, age=60):
-        """מה קורה למחשב הנעול כשעברו כך וכך דקות מאז שהיה בבית הספר, וגם 2 הדקות של הבדיקה החוזרת."""
+    # כלל אחד: 30 דקות (מבחן 60) מאז שהמחשב היה לאחרונה בבית הספר
+    S = G["school"]
+    def tick():
         while not q.empty(): q.get()
-        G["lock_since"] = time.time() - age; G["school_seen"][0] = time.time() - minutes * 60; G["_away"][0] = None; G["release_if_left_school"]()
-        if not q.empty(): return "now"
-        G["_away"][0] = G["_away"][0] and time.monotonic() - 111; G["release_if_left_school"]()
-        return "later" if not q.empty() else ""
-    ROUTER, PHONE = "0c8063aabbcc", "7ae1c2aabbcc"
-    goto("10.57.139.3"); at(DAY); G["show_lock"](); G["root"].update()
-    for name, ip in (("no network", ""), ("phone hotspot", "172.20.10.4"), ("unknown network", "192.168.137.4")):
-        goto(ip, "p" if ip else ""); ck(f"{name}: stays locked through a lesson, not for ever", (left(3), left(55), left(61)) == ("", "", "later"))
-    goto("10.57.139.3"); ck("still at school: stays locked", left(500) == "" and G["overlay_lock"] is not None)
-    goto(""); ck("a lock from another day ends at once", left(3, 86400) == "now")
-    # לומדים את הרשת של הבית בערב, וילד חולה לא נשאר נעול בבוקר
-    P = G["places"]; at(NIGHT, ROUTER); G["last_school"][0] = -1e9
-    goto("172.20.10.4", "p"); left(0); goto("10.57.139.3", "s"); left(0); goto("192.168.1.7", "s"); P["schools"][:] = ["s"]; left(0); at(NIGHT, PHONE); goto("10.1.2.3", "p"); left(0)
-    ck("a phone and the school are not learned as a home", P["homes"] == [], P)
-    at(NIGHT, ROUTER); goto("192.168.1.137", "h"); left(0); ck("the home router is learned in the evening", P["homes"] == [ROUTER], P)
-    at(DAY, ROUTER); ck("known home in the morning: released at once", left(3) == "now")
-    at(DAY, "0c8063000000"); ck("another router with the same address range is not the home", left(3) == "")
-    def reboot(off=60, days=0):
-        """הסוכן נסגר ועולה מחדש. off = כמה שניות היה כבוי."""
-        G["hide_lock"](); G["show_lock"](); st = json.load(open(G["LOCK_FILE"], encoding="utf-8")); st["seen"] -= off; st["since"] -= days * 86400
-        G["overlay_lock"].destroy(); G["overlay_lock"] = None; json.dump(st, open(G["LOCK_FILE"], "w", encoding="utf-8")); G["resume_lock"]()
-        return G["overlay_lock"] is not None
-    goto("10.57.139.3"); G["hide_lock"](); G["show_lock"](); goto("")
-    if time.localtime().tm_hour + time.localtime().tm_min / 60 > 0.1: ck("restart with no network: locked again", reboot() and reboot(40 * 60))
-    ck("off for more than an hour, or a lock from yesterday: opens", not reboot(61 * 60) and not reboot(60, 1))
-    goto("192.168.1.137", "h"); at(DAY, ROUTER); ck("restart at home: opens", not reboot())
-    E = G["exam_guard"]; G["hide_lock"](); E.active = True; open(E.state_file, "w").write("{}")
-    at(DAY); goto("172.20.10.4", "p"); ck("exam: a phone does not end it, only 3 hours away", (left(100), left(181)) == ("", "later"))
-    at(DAY, ROUTER); goto("192.168.1.137", "h"); ck("exam taken home: ends at once", left(3) == "now")
-    at(DAY); goto(""); os.utime(E.state_file, (time.time() - 86400,) * 2); ck("exam from another day: ends at once", left(3) == "now"); E.active = False; os.remove(E.state_file)
+        G["release_if_left_school"](); out = []
+        while not q.empty(): out.append(q.get()[0])
+        return "UNLOCK" in out
+    def left(minutes): S["t"] = time.time() - minutes * 60; return tick()
+    goto("10.57.139.3"); G["hide_lock"](); send("LOCK", ip="10.57.132.254"); G["show_lock"](); G["root"].update()
+    ck("a teacher's command counts as contact", G["school_ago"]() < 5, S)
+    S["t"] = time.time() - 900; send("PING_STUDENT"); ck("so does a teacher's sign of life through the cloud", G["school_ago"]() < 5, S)
+    goto("192.168.1.137", "h"); G["TEACHER_SEEN"][0] = 0.0; S["t"] = time.time() - 900; send("PING_STUDENT", net="s"); send("UNLOCK", net="s"); ck("but not at home", G["school_ago"]() > 800, S)
+    for name, ip in (("no network", ""), ("phone hotspot", "172.20.10.4"), ("home", "192.168.1.137"), ("home, 10.0.0", "10.0.0.8")):
+        goto(ip, "p" if ip else ""); ck(f"{name}: locked for 30 minutes, then opens", (left(3), left(29), left(31)) == (False, False, True))
+    goto("10.57.139.3"); ck("at school with no teacher app for 30 minutes: opens", (left(29), left(31)) == (False, True))
+    S["t"] = time.time() - 1900; ck("a computer that slept long opens even back at school", tick())
+    while not q.empty(): q.get()
+    S["t"] = time.time() - 1900; got = send("LOCK", ip="10.57.132.254"); ck("back after a long time, and the teacher locks now: ends locked", got[-1] == "LOCK" and got.index("UNLOCK") < got.index("LOCK"), got)
+    G["hide_lock"](); S["t"] = time.time() - 9e5; ck("nothing is released when nothing is locked", not tick())
+    def reboot(off):
+        """המחשב נכבה נעול, ועולה אחרי off שניות."""
+        S["t"] = time.time(); G["hide_lock"](); G["show_lock"](); G["overlay_lock"].destroy(); G["overlay_lock"] = None
+        st = json.load(open(G["LOCK_FILE"], encoding="utf-8")); S["t"] = st["school"] - off; G["resume_lock"](); return G["overlay_lock"] is not None
+    goto(""); ck("restart with no network: locked again", reboot(60) and reboot(25 * 60))
+    ck("off for more than 30 minutes, or a lock from yesterday: opens", not reboot(31 * 60) and not reboot(86400))
+    E = G["exam_guard"]; G["hide_lock"](); E.active = True
+    goto("172.20.10.4", "p"); ck("exam: leaving does not end it for an hour", (left(31), left(59), left(61)) == (False, False, True))
+    G["note_school"](); G["save_lock_state"](); ck("the time is saved for a restart during an exam", time.time() - json.load(open(G["LOCK_FILE"], encoding="utf-8"))["school"] < 5); E.active = False
+    # עדכון לא מותקן באמצע שיעור
+    f = os.path.join(G["DATA_DIR"], "x.exe"); open(f, "w").close(); ok = G["update_time_ok"]
+    G["AGENT_START"] = time.time(); G["TEACHER_SEEN"][0] = time.time(); ck("update: right after the computer starts", ok(f))
+    G["AGENT_START"] -= 400; ck("update: not during a lesson", not ok(f))
+    G["TEACHER_SEEN"][0] = 0.0; G["lane_here"][0] = time.monotonic(); ck("update: not during a lesson of a teacher in the cloud lane", not ok(f))
+    G["lane_here"][0] = -1e9; G["TEACHER_SEEN"][0] = time.time() - 1900; ck("update: after half an hour with no teacher", ok(f))
+    G["TEACHER_SEEN"][0] = time.time(); os.utime(f, (time.time() - 90000,) * 2); ck("update: waiting for more than a day", ok(f))
+    done = []; real = G["TARGET_EXE"], G["UPD"].best_staged, G["UPD"].may_apply, G["core"].apply_update_and_exit
+    os.utime(f); G["TARGET_EXE"] = f; G["UPD"].best_staged = lambda r: ("99", f); G["UPD"].may_apply = lambda v: True; G["core"].apply_update_and_exit = lambda *a: done.append(1)
+    G["try_apply_staged"](); a = len(done); G["try_apply_staged"](True); ck("update: 'check now' installs at once, the automatic one waits", (a, len(done)) == (0, 1), done)
+    G["TARGET_EXE"], G["UPD"].best_staged, G["UPD"].may_apply, G["core"].apply_update_and_exit = real
     # תלמיד חולה: הנעילה, המבחן והשידור לא מגיעים, וגם לא אחר כך כשהוא חוזר
     goto("192.168.1.137", "h"); sick = {c: dict(command=c, cmd_id="S-" + c, ts=time.time(), teacher_ip="10.57.132.254", net="s", targets=["ALL"], url="https://example.org", image_b64="x") for c in
         ("LOCK", "START_EXAM", "START_TEACHER_BROADCAST", "TEACHER_SCREEN_FRAME", "EXAM_SITE_ALLOW", "OPEN_URL")}
@@ -100,8 +95,6 @@ def student():
     goto("10.57.139.3"); late = [dict(p, ts=p["ts"] - 400) for p in sick.values() if p["command"] in ("LOCK", "START_EXAM")]
     for p in late: G["handle_incoming"](json.dumps(p), "10.57.132.254")
     ck("back at school: an old lock or exam does not arrive late", q.empty())
-    G["core"].cloud_time, N.gateway_mac = real_clock, real_mac
-    if sys.platform == "win32": m = N.gateway_mac(); ck("Windows gives the router's address", len(m) == 12, m)
     if sys.platform == "win32":      # Windows אמיתי: הפקודה התקבלה אם יש כיבוי ממתין שאפשר לבטל
         G["POWER_DELAY"] = 500
         for f in ("/r", "/s"):
@@ -121,6 +114,11 @@ def teacher():
     ck("a student of another school does not take us as its teacher", "teacher_ip" not in ans("999999"), ans("999999"))
     G["SCHOOL_SYMBOL"] = sym0
     got = lambda c: [p["command"] for p in [json.loads(G["reply_for_student"](json.dumps({"computer": c})))] + (json.loads(G["reply_for_student"](json.dumps({"computer": c}))).get("more") or []) if p.get("command")]
+    now12 = now - 7200; off = lambda ip, nid="", **k: G["off_school"]("x", dict({"lan_ip": ip, "net": nid, "last_seen": time.time()}, **k))
+    ck("board: at school", [off("10.57.137.9"), off("10.27.13.4", "s"), off("10.27.13.4"), off("172.20.10.4", "p", direct_seen=now), off("172.20.10.4", "p", peer_seen=now), off("")] == [""] * 6)
+    ck("board: left today", [off(i, n, here_seen=now12) for i, n in (("172.20.10.4", "p"), ("10.185.124.2", "p"), ("192.168.1.9", "h"), ("172.20.10.4", "s"))] == ["left"] * 4)
+    ck("board: not here today", [off("192.168.1.137", "h"), off("10.0.0.8"), off("172.20.10.4", "p"), off("192.168.1.9", "h", here_seen=now - 86400)] == ["away"] * 4)
+    G["net_cfg"]["manual"].append("192.168.5.0/24"); ck("a range the teacher added by hand is the school", off("192.168.5.9", "h") == ""); G["net_cfg"]["manual"].clear()
     G["broadcast_cmd"]({"command": "RESTART", "targets": ["new", "old"]})
     ck("the command is in the very next reply, before the network queue", "RESTART" in got("new") and "RESTART" in got("old"))
     def age(s):
@@ -132,6 +130,29 @@ def teacher():
     ck("no control of a computer at home or on a phone", G["broadcast_cmd"]({"command": "LOCK", "targets": ["home", "phone"]}) is False and len(shown) == 1, shown)
     p = {"command": "LOCK", "targets": ["home", "new"]}; ck("a mixed choice goes only to those at school", G["broadcast_cmd"](p) and p["targets"] == ["new"], p)
     ck("they can always be unlocked", G["broadcast_cmd"]({"command": "UNLOCK", "targets": ["home"]}))
+
+    # ישיר קודם, הענן רק גיבוי
+    cloud = []; G["cloud_post"] = lambda suf, p, *a, **k: set(p["targets"]) & {"d1", "d2", "peer", "far", "A"} and cloud.append((p["command"], p.get("targets"))); G["CLOUD_WAIT"] = 1.5; A = G["active_students"]
+    for c in ("d1", "d2", "peer", "far"): lic.add(c); A[c] = {"version": "29", "lan_ip": "10.57.137.9", "net": "s", "last_seen": time.time(), "classes": []}
+    def alive(*cs, key="direct_seen"):
+        for c in cs: A[c][key] = time.time()
+    def go(cmd, tg, wait=.4, **k): alive("d1", "d2"); alive("peer", key="peer_seen"); cloud.clear(); G["broadcast_cmd"](dict({"command": cmd, "targets": tg}, **k)); time.sleep(wait); return list(cloud)
+    ck("direct contact, also through another teacher: nothing goes to the cloud", go("LOCK", ["d1", "d2", "peer"]) == [])
+    ck("only the one without direct contact goes through the cloud, at once", go("LOCK", ["d1", "far"]) == [("LOCK", ["far"])], cloud)
+    ck("a screen is never asked for through the cloud", go("REQUEST_SCREEN", ["far"]) == [])
+    ck("everyone includes computers I don't see", go("DISMISS_PAIRING", "ALL") == [("DISMISS_PAIRING", "ALL")], cloud)
+    for _ in range(4): alive("d1", "d2"); alive("peer", key="peer_seen"); time.sleep(.5)
+    alive("d1"); A["d2"]["direct_seen"] = time.time() - 3; cloud.clear()
+    G["broadcast_cmd"]({"command": "TEACHER_MSG", "text": "x", "targets": ["d1", "d2"]}); time.sleep(.8); alive("d1"); time.sleep(1.1)
+    ck("contact lost right when sending: the cloud backs up only that one", cloud == [("TEACHER_MSG", ["d2"])], cloud)
+    A["d2"]["direct_seen"] = time.time() - 3; cloud.clear(); G["broadcast_cmd"]({"command": "LOCK", "targets": ["d2"]}); time.sleep(.3)
+    A["d2"]["direct_seen"] = time.time() - 60; G["broadcast_cmd"]({"command": "UNLOCK", "targets": ["d2"]}); time.sleep(1.8)
+    ck("a lock that was released meanwhile is not sent late", [c for c, _ in cloud] == ["UNLOCK"], cloud)
+    A["d1"]["rx"] = []; alive("d1"); cloud.clear(); G["broadcast_cmd"]({"command": "LOCK", "targets": ["d1", "d2"]}); time.sleep(.5); A["d2"]["rx"] = [G["last_sent"]["d2"][0]]; time.sleep(.5); alive("d1"); time.sleep(.9)
+    ck("heard directly but did not confirm the command: the cloud backs it up", [x for x in cloud if x[1] == ["d1"]] == [("LOCK", ["d1"])], cloud)
+    A["far"].update(exam_mode=True); A["d1"].update(is_locked=True); alive("d1"); A["home"].update(is_locked=True)
+    ck("a sign of life is needed only for a held computer that is cloud-only", G["held_without_lane"]() == ["far"], G["held_without_lane"]())
+    A["far"]["lane_seen"] = time.time(); ck("not when the fast lane works", G["held_without_lane"]() == [])
 
 {"rules": rules, "student": student, "teacher": teacher}[sys.argv[1]]() if len(sys.argv) > 1 else None
 if len(sys.argv) == 1:

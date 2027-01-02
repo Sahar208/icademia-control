@@ -99,7 +99,7 @@ jobs:
         env:
           SHOTS_IN_LOG: "1"
 
-  # StudentAgent.exe בנוי ומותקן עם install_silent.bat: עונה גם בפורט של Veyon, ולא נוגע בו כש-Veyon מותקן
+  # StudentAgent.exe בנוי ומותקן עם install_silent.bat: עונה ברשת, ולא נוגע בפורט של Veyon
   link:
     runs-on: windows-latest
     timeout-minutes: 12

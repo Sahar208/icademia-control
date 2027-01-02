@@ -217,28 +217,22 @@ try:
 
     # תלמידים שיצאו מרשת בית הספר לאינטרנט של טלפון
     app.update(); G["active_students"].clear(); G["sticky_help_active"].clear(); sent.clear(); G["MY_TEACHER_IP"] = "10.57.132.254"; G["net_cfg"]["manual"][:] = []
-    G["school_nets"].__init__(); pump(.3)
+    G["core"].note_net("s"); pump(.3)
     def net_tel(c, ip, win="שולחן עבודה", lan=False, cls="ח1", thumb=""):
+        nid = "s" if ip.startswith("10.57.") else "p"
         G["handle_incoming"](json.dumps({"type": "telemetry", "role": "student", "computer": c, "student_name": {"KID": "דני", "FAR": "יוסי"}.get(c, c), "version": "29", "classes": [cls], "net_type": "Wi-Fi",
-            "lan_ip": ip, "active_window": win, "thumb_b64": thumb, "ts": time.time()}), ip if lan else None, lane=not lan)
-    def off_text():
-        return " ".join(str(w.cget("text")) for w in walk(app) if isinstance(w, tk.Label) and "מרשת בית הספר" in str(w.cget("text")) and w.winfo_ismapped())
-    def off_btn(t): return next(b for b in walk(app) if isinstance(b, tk.Button) and t in b.cget("text") and b.winfo_ismapped())
+            "lan_ip": ip, "active_window": win, "thumb_b64": thumb, "net": nid, "ts": time.time()}), ip if lan else None, lane=not lan)
+    def shown(t): return [w for w in walk(app) if isinstance(w, tk.Label) and t in str(w.cget("text")) and w.winfo_ismapped()]
+    for c, k in (("KID", "ח1"), ("OTHER", "ח2")): net_tel(c, "10.57.137.6", cls=k)
     net_tel("FAR", "10.57.137.5"); net_tel("NEAR", "10.57.132.9", lan=True); net_tel("HOME", "192.168.1.7"); pump(1.2)
-    ck("another range of the school network is not an alert", off_text() == "", off_text())
+    ck("another range of the school network is not marked", not shown("יצא מהרשת"))
+    ck("a computer that was not at school today is marked differently", len(shown("לא בבית הספר")) == 1, len(shown("לא בבית הספר")))
     net_tel("NEAR", "172.20.10.4", "Roblox", lan=True); pump(1.2)
-    ck("a student who still reaches the teacher is not an alert", off_text() == "", off_text())
-    net_tel("KID", "172.20.10.6", "Roblox"); net_tel("OTHER", "172.20.10.7", "Roblox", cls="ח2"); pump(1.2)
-    ck("phone network: alert with the name and the app", "דני (Roblox)" in off_text(), off_text())
-    ck("another class's student is not in the alert", "OTHER" not in off_text(), off_text())
-    net_tel("FAR", "10.185.124.235", "Roblox"); pump(1.2)
-    ck("moved from the school network to an unknown one", "יוסי" in off_text() and "HOME" not in off_text(), off_text())
-    shot("off_school")
-    ck("the alert has no lock button: no control outside the school", not any(isinstance(b, tk.Button) and "נעל אותם" in b.cget("text") and b.winfo_ismapped() for b in walk(off_btn("הבנתי").master)))
-    click(*mid(off_btn("הבנתי"))); net_tel("KID", "172.20.10.6", "Roblox"); pump(1.2)
-    ck("dismissed alert stays closed", off_text() == "", off_text())
-    net_tel("KID", "10.57.137.6"); pump(1.2); net_tel("KID", "172.20.10.6", "Roblox"); pump(1.2)
-    ck("back at school and out again: a new alert", "דני" in off_text() and "יוסי" not in off_text(), off_text())
+    ck("a student who still reaches the teacher is not marked", not shown("יצא מהרשת"))
+    net_tel("KID", "172.20.10.6", "Roblox"); pump(1.2); ck("moved to a phone: marked on the card", len(shown("יצא מהרשת")) == 1, len(shown("יצא מהרשת")))
+    ck("and no alert pops up", not shown("יצא מרשת בית הספר") and not shown("יצאו מרשת בית הספר"))
+    net_tel("FAR", "10.185.124.235", "Roblox"); pump(1.2); ck("moved to an unknown network: marked too", len(shown("יצא מהרשת")) == 2, len(shown("יצא מהרשת")))
+    shot("off_school"); net_tel("KID", "10.57.137.6"); pump(1.2); ck("back at school: the mark goes away", len(shown("יצא מהרשת")) == 1, len(shown("יצא מהרשת")))
 except Exception:
     traceback.print_exc(); ck("no exception", False, traceback.format_exc()[-500:]); shot("error")
 print("failed:", fails)
